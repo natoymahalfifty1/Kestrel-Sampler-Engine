@@ -1,7 +1,7 @@
 # Kestrel Roadmap
 
 ## KSE-001 — Portable Core Foundation (verified)
-- [x] Private repository created and verified.
+- [x] GitHub repository created and verified.
 - [x] C++20 CMake baseline.
 - [x] Minimal AudioBuffer abstraction and unit-test executable.
 - [x] Reference findings and architecture captured.
@@ -17,11 +17,14 @@
 - [x] Header, truncation, endian, overflow and malformed-file tests.
 - [x] Sample provenance and local asset path policy.
 
-## KSE-003 — Zone Selector and Velocity Layers (implemented; pending review)
+## KSE-003 — Zone Selector and Velocity Layers (accepted)
 - [x] 88-key map and 9 velocity-layer test fixture.
-- [x] Exact inclusive/exclusive boundary rules documented.
+- [x] Exact inclusive boundary rules documented.
 - [x] Root key (`0..127`) and tuning (`±1200` cents) validation.
 - [x] Separate normal and damper articulations.
+- [x] Full MIDI key-range bucket construction (`0..127`) without counter wraparound.
+- [x] Invalid articulation enum values explicitly rejected during selector construction and lookup.
+- [x] Windows Release CTest (4/4) and Linux GitHub Actions CI verified.
 
 ## KSE-004 — Polyphonic Voice Engine
 - Note-on/off, per-voice IDs, envelopes and sustain CC64.
