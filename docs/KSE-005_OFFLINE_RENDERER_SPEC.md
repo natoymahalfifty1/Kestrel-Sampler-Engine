@@ -1,6 +1,6 @@
 # KSE-005 Offline MIDI Renderer & Golden References Specification
 
-**Status:** Revised Proposal v8 (Design Only — awaiting independent review and acceptance)  
+**Status:** Revised Proposal v9 (Design Only — awaiting independent review and acceptance)  
 **Tracking Issue:** #5  
 **Base Commit:** `41ac9747e12179b9c7fc83be98747add423a1a92`  
 
@@ -8,7 +8,14 @@
 
 ## Resolution Matrix
 
-### Review #7 Findings
+### Review #8 Findings
+| Finding | Summary | Specification Section |
+|---|---|---|
+| R8-1 | Audited `src/zone_selector.cpp` (`group_map`, `zone_ids`, `temp_buckets` 2x growth, `bucket_indices_` coexistence); documented non-portable STL slack limitation and proposed additive backwards-compatible `ZoneSelector::create_bounded()` (sorted index uniqueness + 2-pass flat bucket build + hard byte cap) | Sections 5.1, 5.2 & 8.4 |
+| R8-2 | Replaced `SampleBank` per-string heap allocations and hash-map dedup with sorted `ZonePathRef` dedup (`<= 384 KiB`) + single flat `string_arena_` (`<= 12 MiB`); accounted for actual allocated capacities and overlapping raw-WAV + decoded + arena + dedup RAM | Sections 4.2, 5.1 & 8.2 |
+| R8-Note | Labeled `sizeof(VoiceSnapshot)` (`~176 B` on 64-bit) as a target-ABI planning estimate to be `static_assert`/verified in code, and separated all 6 required memory report categories for default vs. maximum configs | Section 5.1 |
+
+### Review #7 Findings (Previously Resolved)
 | Finding | Summary | Specification Section |
 |---|---|---|
 | R7-1 | Declared `kMaxSampleBankMetadataBytes` (`16 MiB`), `SampleBankConfig::max_metadata_bytes`, per-string ceilings for all `SampleBank`/`ZoneSelector` fields, pre-allocation cumulative accounting, and caller-vs-engine ownership boundaries | Sections 4.2, 5.1 & 8.2 |
@@ -229,7 +236,7 @@ Because C++20 has no standard 128-bit integer and `delta_ticks * 48000 * tempo_u
   - Compute `canon_candidate = std::filesystem::weakly_canonical(candidate)` and verify containment via **path-component comparison** (never raw string prefix): iterate `canon_root` and `canon_candidate` component-by-component (`canon_root` must be a strict component-wise prefix of `canon_candidate`, with `canon_candidate` having at least one additional file component). Component equality is **ordinal case-insensitive on Windows** (`_WIN32`, without relying on `weakly_canonical` for case folding) and **case-sensitive on POSIX**, preventing false matches such as `C:\assets` vs `C:\assets-evil\file.wav`.
   - Any symlink, junction, or out-of-root resolution fails with `SampleBankErrorCode::UnsafeAssetPath`.
 
-### 4.2 Metadata Ceilings, Cumulative Accounting, Single-Read Preflight & Ownership
+### 4.2 Metadata Ceilings, Flat-Arena Accounting, Deduplication & Peak Memory Bound
 - **Hard metadata & string ceilings (`SampleBankConfig` & Renderer Preflight):**
   - `manifest.groups.size() <= config.max_groups <= kMaxSampleBankGroups` (`256U`)
   - `manifest.zones.size() <= config.max_zones <= kMaxSampleBankZones` (`16,384U`)
@@ -241,31 +248,32 @@ Because C++20 has no standard 128-bit integer and `delta_ticks * 48000 * tempo_u
   - `config.max_wav_file_bytes` in `[1, kMaxAllowedWavFileBytes]` (`256 MiB`)
   - `config.max_decoded_bytes` in `[1, kMaxAllowedDecodedBytes]` (`512 MiB`)
   - `config.max_metadata_bytes` in `[1, kMaxSampleBankMetadataBytes]` (`16 MiB`)
-  - Out-of-range `SampleBankConfig` values or exceeded manifest/string ceilings fail immediately with `SampleBankErrorCode::InvalidConfig` / `MetadataLimitExceeded` (and `RenderErrorCode::InvalidConfig` in the renderer).
-- **Overflow-safe cumulative `SampleBank` metadata accounting:**
-  - Before copying or allocating each `instrument_id_`, `zone_ids_[i]`, `zone_bindings_[i]`, or `assets_[k]`, `load_sample_bank()` computes the projected byte increment (`sizeof(std::string) + str.size()` for each retained string, `sizeof(ZoneAssetBinding)` per zone, `sizeof(DecodedSampleAsset) + sample_path.size()` per unique asset) using checked `uint64_t` addition and rejects with `SampleBankErrorCode::MetadataLimitExceeded` if `projected_metadata_bytes > config.max_metadata_bytes`.
-  - Worst-case `SampleBank` metadata at maximum ceilings (`16,384` zones + `16,384` unique assets with max-length strings): `~15.08 MiB < 16 MiB` (`kMaxSampleBankMetadataBytes`).
+  - Out-of-range `SampleBankConfig` values or exceeded manifest/string ceilings fail immediately with `SampleBankErrorCode::InvalidConfig` / `MetadataLimitExceeded` without constructing a partial `SampleBank`.
+- **Bounded Path-Deduplication Strategy (zero hash-node overhead):**
+  - `load_sample_bank()` allocates a single temporary `std::vector<ZonePathRef>` (`struct ZonePathRef { std::string_view path; std::size_t zone_index; };`, `sizeof == 24 B` on 64-bit) with exact `reserve(manifest.zones.size())` (`<= 16,384 * 24 B = 384 KiB`).
+  - Sorts `dedup_table` by `path` in `O(N log N)` to count `unique_asset_count` and map each `zone_index` to its `asset_index` without `std::unordered_map` hash nodes, bucket arrays, or duplicated strings.
+- **Bounded Flat `string_arena_` Storage & Exact Capacity Accounting:**
+  - Rather than `16,384+` independent heap `std::string` allocations with toolchain-dependent SSO/capacity slack, `SampleBank` stores `instrument_id_`, `zone_ids_`, and `asset_paths_` in a single contiguous `std::vector<char> string_arena_` pre-allocated once to the exact `total_string_bytes` summed before allocation (`<= 256 + 16,384 * 256 + 16,384 * 512 = 12,583,168 B ≈ 12.00 MiB`), indexed by `StringSlice { std::uint32_t offset; std::uint32_t length; }` (`8 B`).
+  - `zone_bindings_` (`zone_count * sizeof(ZoneAssetBinding)`), `zone_id_slices_` (`zone_count * 8 B`), `asset_path_slices_` (`unique_assets * 8 B`), and `assets_` (`unique_assets * sizeof(DecodedSampleAsset)`) are each pre-allocated once to their exact final counts (zero `push_back()` geometric doubling).
+  - **Pre-allocation metadata check:** Before allocating `string_arena_` or any asset vector, `load_sample_bank()` sums the exact allocated byte sizes of `string_arena_` + slice/binding/asset vectors + temporary `dedup_table` (`<= 12.00 MiB + 0.125 MiB + 0.125 MiB + 0.64 MiB + 1.00 MiB + 0.375 MiB ≈ 14.26 MiB < 16 MiB = kMaxSampleBankMetadataBytes`). If `projected_metadata_bytes > config.max_metadata_bytes`, it fails immediately with `SampleBankErrorCode::MetadataLimitExceeded` and returns `bank == std::nullopt`.
 - **Ownership distinction:**
   - Caller-owned `InstrumentManifest` is **excluded** from `SampleBank` and renderer memory budgets.
-  - `SampleBank`-owned metadata (`instrument_id_`, `zone_ids_`, `zone_bindings_`, `assets_` headers) is bounded by `config.max_metadata_bytes <= kMaxSampleBankMetadataBytes` (`16 MiB`).
-  - `ZoneSelector`-owned metadata and bucket memory are accounted separately in Section 5.1.
-- **Single-read elimination of TOCTOU gap:**
-  - Shared `sample_path` strings are deduplicated so each unique asset is read **once** offline.
-  - For each unique asset:
-    1. Open `candidate` once (`std::ifstream` binary), verify file size `<= config.max_wav_file_bytes`, and read the exact bytes **once** into a single scoped `std::vector<std::uint8_t> raw_bytes`.
+  - `SampleBank`-owned metadata + temporary `dedup_table` is strictly bounded by `config.max_metadata_bytes <= kMaxSampleBankMetadataBytes` (`16 MiB`).
+- **Single-read elimination of TOCTOU gap & Peak Preflight RAM:**
+  - For each unique asset (while `dedup_table`, `string_arena_`, and already-decoded `AudioBuffer`s are live):
+    1. Open `candidate` once (`std::ifstream` binary), verify file size `<= config.max_wav_file_bytes`, and read the exact bytes **once** into a single scoped `std::vector<std::uint8_t> raw_bytes` (`<= max_wav_file_bytes`).
     2. Call KSE-002 `parse_wav_metadata(raw_bytes)` on those exact in-memory bytes; validate `channel_count` (`1` or `2` only; `> 2` → `UnsupportedChannelCount`), `frame_count > 0`, and manifest metadata match.
-    3. Compute `projected_bytes = total_decoded_bytes + (channel_count * frame_count * sizeof(float))` using overflow-safe `uint64_t` arithmetic. If `projected_bytes > config.max_decoded_bytes`, abort immediately with `SampleBankErrorCode::MemoryBudgetExceeded` **before** allocating the decoded `AudioBuffer`.
-    4. Call KSE-002 `decode_wav(raw_bytes)` on those **exact same** `raw_bytes`, verify all decoded samples are finite (`std::isfinite`), store the asset, and immediately release `raw_bytes` before reading the next file.
-- **Enforceable peak preflight working-set bound:** Peak RAM during `load_sample_bank` is provably bounded by:
-  `max_decoded_bytes + max_wav_file_bytes + max_metadata_bytes`
-  (`512 MiB + 256 MiB + 16 MiB = 784 MiB` worst-case at maximum ceilings).
+    3. Compute `projected_bytes = total_decoded_bytes + (channel_count * frame_count * sizeof(float))` using overflow-safe `uint64_t` arithmetic. If `projected_bytes > config.max_decoded_bytes`, abort immediately with `SampleBankErrorCode::MemoryBudgetExceeded` **before** allocating the decoded `AudioBuffer` (returning `bank == std::nullopt`).
+    4. Call KSE-002 `decode_wav(raw_bytes)` on those **exact same** `raw_bytes`, verify all decoded samples are finite (`std::isfinite`), move the `AudioBuffer` into `assets_[asset_idx]`, and immediately release `raw_bytes` before reading the next file.
+  - **Enforceable `SampleBank` construction peak RAM:**
+    - `max_decoded_bytes + max_wav_file_bytes + max_metadata_bytes` (`512 MiB + 256 MiB + 16 MiB = 784 MiB` worst-case; retained after `dedup_table` and `raw_bytes` are freed: `<= 512 MiB + 15.6 MiB`).
 
 ### 4.3 `SampleBank` / `InstrumentManifest` Identity Compatibility
 - `SampleBank` stores `instrument_id_` (`manifest.instrument.id`), per-zone `zone_ids_` (`manifest.zones[i].id`), and `zone_bindings_` (referencing `assets_[asset_index].sample_path`).
 - Before rendering, `render_midi_to_buffer` and `render_midi_to_wav_file` verify `samples.matches_manifest(manifest)`:
   1. `samples.instrument_id() == manifest.instrument.id`
   2. `samples.zone_count() == manifest.zones.size()`
-  3. For every `i` in `0..manifest.zones.size() - 1`: `samples.zone_id(i) == manifest.zones[i].id` and `samples.asset(samples.zone_binding(i)->asset_index)->sample_path == manifest.zones[i].sample_path` (plus `sample_start`, `effective_end`, and `loop` fields match).
+  3. For every `i` in `0..manifest.zones.size() - 1`: `samples.zone_id(i) == manifest.zones[i].id` and `samples.asset_path(samples.zone_binding(i)->asset_index) == manifest.zones[i].sample_path` (plus `sample_start`, `effective_end`, and `loop` fields match).
 - Any mismatch (reordered zones, swapped manifest, or modified zone path/ID) fails immediately with `RenderErrorCode::SampleBankMismatch`.
 - Optional manifest `sample_rate`, `channel_count`, and `frame_count` must match decoded WAV metadata (`MetadataMismatch`).
 - `sample_start < decoded_frames`, `effective_end = sample_end.value_or(decoded_frames) <= decoded_frames`, `sample_start < effective_end`; if `loop.enabled`, `loop_start_frame >= sample_start`, `loop_end_frame <= effective_end`, `loop_start_frame < loop_end_frame`.
@@ -274,34 +282,42 @@ Because C++20 has no standard 128-bit integer and `delta_ticks * 48000 * tempo_u
 
 ## 5. `VoiceEngine` Integration & Proposed Narrow KSE-004 Extension
 
-### 5.1 Render-Loop Scratch vs. Setup & Peak Working-Set Memory
-Renderer memory is accounted in two distinct phases:
+### 5.1 Complete Memory Report & `ZoneSelector` Construction Accounting
 
-#### A. Steady-State Render-Loop Scratch Memory
-Preallocated once before the block loop; strictly `O(block_size + max_voices)` and independent of song length:
-- `env_scratch`: `block_size * sizeof(float)` (`512 B` at `128`; `16,384 B` at `4096`).
-- `block_stereo_buffer`: `block_size * 2 * sizeof(float)` (`1,024 B` at `128`; `32,768 B` at `4096`).
-- `staging_bytes_` (in `WavFloat32StreamWriter` for `render_midi_to_wav_file`): `block_size * 2 * 4` (`1,024 B` at `128`; `32,768 B` at `4096`).
-- `cursors`: `max_voices * sizeof(SampleCursor)` (`sizeof(SampleCursor) == 48 B` on 64-bit; see Section 6.1).
-- `eot_snapshots` (for `copy_active_snapshots`): `max_voices * sizeof(VoiceSnapshot)` (`sizeof(VoiceSnapshot) ≈ 176 B` on 64-bit).
-- **Exact symbolic render-loop scratch:**
-  - File rendering: `block_size * 20 + max_voices * (sizeof(SampleCursor) + sizeof(VoiceSnapshot))` bytes.
-  - Buffer rendering: `block_size * 12 + max_voices * (sizeof(SampleCursor) + sizeof(VoiceSnapshot))` bytes.
-  - **Default (`block_size = 128`, `max_voices = 64`):** `2,560 + 64 * (48 + 176) = 16,896 B` (`16.5 KiB`).
-  - **Maximum (`block_size = 4096`, `max_voices = 512`):** `81,920 + 512 * (48 + 176) = 196,608 B` (`192 KiB`).
+#### A. Audit of Accepted `ZoneSelector::create()` (`src/zone_selector.cpp`)
+In accepted KSE-003 (`41ac9747e12179b9c7fc83be98747add423a1a92`), `ZoneSelector::create(manifest)` allocates all of the following simultaneously live structures:
+1. `selector.groups_` (`std::vector<GroupDefinition>`, `reserve(N_g)`): `<= 256` entries + copied `id`/`name`/`output_bus` strings.
+2. `selector.zones_` (`std::vector<ZoneEntry>`, `reserve(N_z)`): `<= 16,384` entries + copied `id`/`group_id`/`sample_path`/`sha256` strings.
+3. `group_map` (`std::unordered_map<std::string, std::size_t>`, `reserve(N_g)`): `N_g` heap hash nodes (each copying `group.id`) + bucket pointer array.
+4. `zone_ids` (`std::unordered_set<std::string>`, `reserve(N_z)`): up to `16,384` heap hash nodes (each copying `zone.id` up to `256 B`, `~4.75 MiB` payload+nodes) + bucket pointer array (`~256 KiB`).
+5. `temp_buckets` (`std::array<std::array<std::vector<std::size_t>, 128>, 4>` = 512 vectors grown via `push_back()`): logical `size()` up to `16,384 * 128 = 2,097,152` `std::size_t` indices (`16.0 MiB`), **allocated `capacity()` up to `~2x` = `~32.0 MiB`** under standard geometric growth.
+6. `selector.bucket_indices_` (`std::vector<std::size_t>`, `reserve(total_indices)`): coexists with `temp_buckets`, `group_map`, and `zone_ids` during construction (`>= 16.0 MiB`).
 
-#### B. Setup, Construction-Peak & Total Renderer Working-Set Memory
-Before rendering, `render_midi_to_*` enforces the Section 4.2 string/count ceilings on `manifest`, then constructs:
-1. **`VoiceEngine` (`VoiceEngine::create`):** `voices_` (`max_voices * sizeof(VoiceSlot)`) + `pending_releases_` (`max_voices * sizeof(PendingRelease)`): `~25.6 KiB` at `64` voices, `~200 KiB` at `512` voices.
-2. **`ZoneSelector` (`ZoneSelector::create`):**
-   - `groups_`: up to `256` `GroupDefinition`s (`<= ~192 KiB`).
-   - `zones_`: up to `16,384` `ZoneEntry`s (`<= ~22.4 MiB` at max string lengths; `~3 MiB` typical).
-   - `bucket_indices_`: each zone belongs to 1 articulation and covers up to `128` MIDI keys, so at most `16,384 * 128 = 2,097,152` `std::size_t` indices (`16.0 MiB` on 64-bit).
-   - **Construction peak:** During `ZoneSelector::create()`, `temp_buckets` (holding up to `2,097,152` indices = `16.0 MiB` + `512` vector headers `12 KiB`) **coexists** with `bucket_indices_` (`16.0 MiB`) before `temp_buckets` is destroyed, yielding a worst-case setup peak of `~54.6 MiB` (`~38.6 MiB` steady-state after `create()` returns). For a typical 88-key 9-layer piano (`1,584` single-key zones), `bucket_indices_` is `12.4 KiB` and `ZoneSelector` total is `~500 KiB`.
-- **Total renderer working-set peak:**
-  - **Typical default (`1,584` zones, `block_size = 128`, `max_voices = 64`):** `~0.55 MiB`.
-  - **Absolute worst-case (`16,384` full-range zones with max-length strings, `block_size = 4096`, `max_voices = 512`):** `~55.0 MiB`.
-- **Explicit exclusions:** Caller-owned `InstrumentManifest`, `SampleBank`, and `MidiSequence` (passed by `const&`), and the final output `AudioBuffer` in `render_midi_to_buffer()` (separately capped at `max_buffer_render_frames * 8 B <= 115.2 MB`).
+**Explicit Limitation:** Because `std::unordered_map`, `std::unordered_set`, `std::string`, and `push_back()`-grown `std::vector` capacities are implementation-defined in the C++ standard library, the existing `ZoneSelector::create(manifest)` does **not** guarantee a portable hard compile-time byte cap (toolchain planning estimate on 64-bit MSVC/libstdc++: **`~76 MiB`** construction peak at `16,384` full-range zones).
+
+#### B. Proposed Additive Backwards-Compatible Bounded `ZoneSelector::create_bounded`
+To provide a **genuinely enforceable, portable hard ceiling** without altering KSE-003's existing `ZoneSelector::create(manifest)` or `select(...)` semantics, KSE-005 proposes adding `ZoneSelector::create_bounded(const InstrumentManifest& manifest, const ZoneSelectorLimits& limits)` (used by the offline renderer):
+- **Sorted index uniqueness (no hash maps/sets):** Pre-allocates one `std::vector<std::uint32_t>` of size `max(N_g, N_z)` (`<= 64 KiB`), sorts by `std::string_view` into `manifest` (zero string copies, zero hash nodes), checks adjacent duplicates, and binary-searches `group_id`.
+- **Two-pass flat bucket build (no `temp_buckets`):**
+  - Pass 1: counts per-`(articulation, key)` sizes in a fixed `std::array<std::array<std::size_t, 128>, 4>` (`4 KiB`), computes prefix offsets, and allocates `bucket_indices_` **once** with exact `total_indices` (`<= 2,097,152 * 8 B = 16.0 MiB`).
+  - Pass 2: writes `zone_idx` directly into `bucket_indices_` at its prefix offset (zero `push_back()` slack, zero coexistence of temporary and final bucket arrays).
+- **Hard ceiling check:** Sums exact `groups_`, `zones_`, `bucket_indices_`, and `64 KiB` sort scratch **before** allocating; rejects with `ZoneSelectorErrorCode::MemoryLimitExceeded` if `> limits.max_selector_bytes` (default `48 MiB`), leaving no partially constructed `ZoneSelector`.
+
+#### C. Memory Report (Default vs. Absolute Maximum Configurations)
+*(Symbolic formulas use `sizeof`; illustrative `VoiceSnapshot` planning estimate `~176 B` on 64-bit will be `static_assert`/verified in `voice_engine_tests.cpp`.)*
+
+| Category | Typical / Default (`1,584` single-key zones, `128` block, `64` voices, `16 MiB` samples) | Absolute Maximum (`16,384` full-range zones, `16,384` unique assets, `4096` block, `512` voices) |
+|---|---|---|
+| **1. `SampleBank` construction peak** (logical vs. allocated) | Logical `~16.2 MiB`; Allocated peak `~16.4 MiB` (incl. `38 KiB` dedup + `1` raw WAV) | Logical `~524 MiB`; Allocated peak `<= 784 MiB` (`512 MiB` decoded + `256 MiB` raw WAV + `<= 16 MiB` arena/slices/dedup) |
+| **`SampleBank` retained** | `~16.2 MiB` | `<= 527.6 MiB` (`512 MiB` decoded + `<= 15.6 MiB` arena/bindings) |
+| **2. `ZoneSelector` construction peak** | Existing `create`: `~0.6 MiB`; `create_bounded`: `~0.5 MiB` | Existing `create`: `~76 MiB` (STL estimate); `create_bounded`: `<= 40.5 MiB` (`~24.4 MiB` groups/zones + `16.0 MiB` exact `bucket_indices_` + `64 KiB` sort scratch) |
+| **`ZoneSelector` retained** | `~0.5 MiB` | `<= 40.4 MiB` |
+| **3. `VoiceEngine` allocation** | `64 * (sizeof(VoiceSlot) + sizeof(PendingRelease))` (`~25.6 KiB`) | `512 * (sizeof(VoiceSlot) + sizeof(PendingRelease))` (`~200 KiB`) |
+| **4. Steady-state render-loop scratch** | File: `128*20 + 64*(48 + sizeof(VoiceSnapshot))` (`~16.5 KiB`); Buffer: `~15.5 KiB` | File: `4096*20 + 512*(48 + sizeof(VoiceSnapshot))` (`~192 KiB`); Buffer: `~160 KiB` |
+| **5. Total renderer construction peak** (w/ `create_bounded`, excl. caller `SampleBank`/`Manifest`) | `~0.54 MiB` | `<= 40.9 MiB` |
+| **6. Total retained working-set** (`SampleBank` + renderer during block loop) | `~16.7 MiB` | `<= 568.2 MiB` |
+
+**Explicit exclusions:** Caller-owned `InstrumentManifest` and `MidiSequence`; the final output `AudioBuffer` in `render_midi_to_buffer()` (separately capped at `max_buffer_render_frames * 8 B <= 115.2 MB`).
 
 ### 5.2 Proposed Narrow `VoiceEngine` Extension (Sample-Exact Contract)
 During KSE-005 implementation (not modified before design acceptance), add two `noexcept`, allocation-free methods to `kestrel::VoiceEngine`:
@@ -522,7 +538,6 @@ struct SampleBankConfig final {
 };
 
 struct DecodedSampleAsset final {
-    std::string sample_path;
     std::uint32_t sample_rate{0U};
     std::uint16_t channel_count{0U};
     std::uint64_t frame_count{0U};
@@ -541,6 +556,7 @@ struct ZoneAssetBinding final {
 struct SampleBankLoadResult;
 
 /// Immutable offline decoded sample store owned by caller for the render duration.
+/// Retains all strings in a single pre-sized flat string_arena_ for exact byte accounting.
 /// Move-only to avoid accidental copies of large decoded AudioBuffers.
 class SampleBank final {
 public:
@@ -549,11 +565,13 @@ public:
     SampleBank(const SampleBank&) = delete;
     SampleBank& operator=(const SampleBank&) = delete;
 
-    [[nodiscard]] const std::string& instrument_id() const noexcept;
+    [[nodiscard]] std::string_view instrument_id() const noexcept;
     [[nodiscard]] std::size_t asset_count() const noexcept;
     [[nodiscard]] std::size_t zone_count() const noexcept;
     [[nodiscard]] std::size_t total_decoded_bytes() const noexcept;
+    [[nodiscard]] std::size_t total_metadata_bytes() const noexcept;
     [[nodiscard]] const DecodedSampleAsset* asset(std::size_t asset_index) const noexcept;
+    [[nodiscard]] std::string_view asset_path(std::size_t asset_index) const noexcept;
     [[nodiscard]] const ZoneAssetBinding* zone_binding(std::size_t zone_index) const noexcept;
     [[nodiscard]] std::string_view zone_id(std::size_t zone_index) const noexcept;
     [[nodiscard]] bool matches_manifest(const InstrumentManifest& manifest) const noexcept;
@@ -564,13 +582,21 @@ private:
         const std::filesystem::path& asset_root,
         const SampleBankConfig& config);
 
+    struct StringSlice final {
+        std::uint32_t offset{0U};
+        std::uint32_t length{0U};
+    };
+
     SampleBank() = default;
 
-    std::string instrument_id_;
-    std::vector<std::string> zone_ids_;
+    std::vector<char> string_arena_;
+    StringSlice instrument_id_{};
+    std::vector<StringSlice> zone_id_slices_;
+    std::vector<StringSlice> asset_path_slices_;
     std::vector<DecodedSampleAsset> assets_;
     std::vector<ZoneAssetBinding> zone_bindings_;
     std::size_t total_decoded_bytes_{0U};
+    std::size_t total_metadata_bytes_{0U};
 };
 
 struct SampleBankLoadResult final {
@@ -719,6 +745,16 @@ struct RenderError final {
     std::string message;
 };
 
+inline constexpr std::size_t kDefaultMaxSelectorBytes = 48ULL * 1024ULL * 1024ULL;
+
+// Proposed additive KSE-003 extension (preserves ZoneSelector::create(manifest)):
+struct ZoneSelectorLimits final {
+    std::size_t max_selector_bytes{kDefaultMaxSelectorBytes};
+};
+// ZoneSelectorErrorCode adds MemoryLimitExceeded.
+// [[nodiscard]] static ZoneSelectorBuildResult create_bounded(
+//     const InstrumentManifest& manifest, const ZoneSelectorLimits& limits = {});
+
 struct OfflineRenderConfig final {
     std::size_t block_size{kDefaultRenderBlockSize};
     std::uint64_t max_render_frames{kMaxRenderFrames};
@@ -845,8 +881,9 @@ struct RenderAnalysisReport final {
 ## 9. Golden Reference & Validation Plan
 
 1. **SMF Parser Tests (`tests/midi_file_tests.cpp`):** Format 0 (`track_count == 1` valid; `track_count == 2` rejected), Format 1 valid, Format 2 & SMPTE rejected, 4-byte VLQ & overflow, running status, Note-On vel 0 -> Note-Off, ignored CCs/channel messages, tempo changes & same-tick conflict, cross-track same-tick ordering (`Sustain -> NoteOff -> NoteOn`), missing EOT, post-EOT bytes ignored, truncated/oversized inputs.
-2. **Sample Bank & Preflight Tests (`tests/sample_bank_tests.cpp`):** Lexical traversal, symlink/junction containment rejection, deduplication, >2 channel rejection, metadata/zone ceilings, pre-decode projected memory budget enforcement, manifest-vs-WAV metadata mismatch, sample/loop bounds validation, and `SampleBank`/`InstrumentManifest` identity mismatch (`SampleBankMismatch`).
-3. **`VoiceEngine` Extension & Offline Renderer Tests (`tests/offline_renderer_tests.cpp`):**
+2. **Sample Bank & Preflight Tests (`tests/sample_bank_tests.cpp`):** Lexical traversal, symlink/junction containment rejection, deduplication (up to `16,384` path-dedup entries), >2 channel rejection, metadata/zone/string-length ceilings (with maximum `256`/`512`-byte IDs/paths), `string_arena_` / metadata budget exhaustion (`MetadataLimitExceeded`, verifying `bank == std::nullopt`), pre-decode projected memory budget enforcement (`MemoryBudgetExceeded`), manifest-vs-WAV metadata mismatch, sample/loop bounds validation, and `SampleBank`/`InstrumentManifest` identity mismatch (`SampleBankMismatch`).
+3. **`ZoneSelector` Bounded Construction, `VoiceEngine` Extension & Offline Renderer Tests (`tests/offline_renderer_tests.cpp`):**
+   - `ZoneSelector::create_bounded()` with `16,384` full-range (`0..127`) zones (`2,097,152` bucket indices), maximum group/zone identifier lengths, arena/ceiling exhaustion (`MemoryLimitExceeded`, returning `selector == std::nullopt`), and behavioral equivalence to `ZoneSelector::create()`.
    - `advance_slot_envelope` sample-by-sample equivalence against `advance(1)` + `voice_snapshot_at_slot()` across ADSR & one-shot stage boundaries.
    - Portable `UInt128` tick-to-frame test vectors (max PPQN/tempo/tick + carried remainder across tempo changes).
    - Synthetic golden cases: impulse/ramp, mono-to-stereo pan, stereo unity, pitch/root-key (`+12` = `2x` phase), velocity-zone selection, note-off/release alignment, CC64 sustain, overlapping polyphony, EOT held + sustain-deferred Release-articulation spawning, hard-cut voice stealing, `O(1)` 2-frame short loop at high transposition, tempo changes, cross-track same-tick order.
