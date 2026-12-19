@@ -384,6 +384,64 @@ WavDecodeResult decode_wav(const std::span<const std::uint8_t> bytes) {
     return WavDecodeResult{meta, std::move(buffer), WavError{WavErrorCode::None, ""}};
 }
 
+WavDecodeSpanResult decode_wav_into(
+    const std::span<const std::uint8_t> bytes,
+    const std::span<float> out_planar_samples) noexcept {
+    const WavMetadataResult meta_result = parse_wav_metadata(bytes);
+    if (!meta_result.ok()) {
+        return WavDecodeSpanResult{std::nullopt, meta_result.error};
+    }
+
+    const WavMetadata& meta = *meta_result.metadata;
+    if (meta.frame_count == 0U) {
+        return WavDecodeSpanResult{
+            std::nullopt,
+            WavError{WavErrorCode::TruncatedData, "data chunk contains zero frames"}
+        };
+    }
+    if (meta.frame_count > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+        return WavDecodeSpanResult{
+            std::nullopt,
+            WavError{WavErrorCode::InvalidChunkSize, "frame count exceeds addressable memory"}
+        };
+    }
+
+    const std::size_t frames = static_cast<std::size_t>(meta.frame_count);
+    const std::size_t channels = static_cast<std::size_t>(meta.channel_count);
+    if (channels == 0U || frames > std::numeric_limits<std::size_t>::max() / channels) {
+        return WavDecodeSpanResult{
+            std::nullopt,
+            WavError{WavErrorCode::InvalidChunkSize, "sample count overflows size_t"}
+        };
+    }
+    const std::size_t required_samples = channels * frames;
+    if (out_planar_samples.size() != required_samples) {
+        return WavDecodeSpanResult{
+            std::nullopt,
+            WavError{WavErrorCode::InvalidSampleData, "output span size does not match channel_count * frame_count"}
+        };
+    }
+
+    const std::size_t bytes_per_sample = static_cast<std::size_t>(meta.bits_per_sample / 8U);
+    const std::uint8_t* data_ptr = bytes.data() + meta.data_offset;
+
+    for (std::size_t frame = 0U; frame < frames; ++frame) {
+        const std::uint8_t* frame_ptr = data_ptr + (frame * static_cast<std::size_t>(meta.block_align));
+        for (std::size_t ch = 0U; ch < channels; ++ch) {
+            const float value = decode_sample(frame_ptr + (ch * bytes_per_sample), meta.format);
+            if (meta.format == WavSampleFormat::Float32 && !std::isfinite(value)) {
+                return WavDecodeSpanResult{
+                    std::nullopt,
+                    WavError{WavErrorCode::InvalidSampleData, "non-finite IEEE float32 sample encountered"}
+                };
+            }
+            out_planar_samples[(ch * frames) + frame] = value;
+        }
+    }
+
+    return WavDecodeSpanResult{meta, WavError{WavErrorCode::None, ""}};
+}
+
 WavMetadataResult read_wav_metadata_file(
     const std::filesystem::path& path,
     const std::size_t max_file_bytes) {

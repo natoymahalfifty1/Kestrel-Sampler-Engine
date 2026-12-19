@@ -476,6 +476,261 @@ void test_malformed_and_truncated_files() {
     }
 }
 
+void verify_decode_wav_into_matches(const std::vector<std::uint8_t>& wav, const char* label) {
+    const auto ref = kestrel::decode_wav(wav);
+    require(ref.ok(), label);
+
+    const std::size_t channels = static_cast<std::size_t>(ref.metadata->channel_count);
+    const std::size_t frames = static_cast<std::size_t>(ref.metadata->frame_count);
+    std::vector<float> out(channels * frames, 0.0F);
+
+    const auto direct = kestrel::decode_wav_into(wav, out);
+    require(direct.ok(), "decode_wav_into must succeed for valid WAV");
+    require(direct.error.code == kestrel::WavErrorCode::None, "expected WavErrorCode::None");
+    require(direct.metadata->sample_rate == ref.metadata->sample_rate, "sample_rate mismatch");
+    require(direct.metadata->channel_count == ref.metadata->channel_count, "channel_count mismatch");
+    require(direct.metadata->bits_per_sample == ref.metadata->bits_per_sample, "bits_per_sample mismatch");
+    require(direct.metadata->block_align == ref.metadata->block_align, "block_align mismatch");
+    require(direct.metadata->format == ref.metadata->format, "format mismatch");
+    require(direct.metadata->frame_count == ref.metadata->frame_count, "frame_count mismatch");
+    require(direct.metadata->data_offset == ref.metadata->data_offset, "data_offset mismatch");
+    require(direct.metadata->data_size == ref.metadata->data_size, "data_size mismatch");
+
+    for (std::size_t ch = 0U; ch < channels; ++ch) {
+        for (std::size_t frame = 0U; frame < frames; ++frame) {
+            const float expected = ref.buffer->sample(ch, frame);
+            const float actual = out[(ch * frames) + frame];
+            require(std::memcmp(&expected, &actual, sizeof(float)) == 0,
+                    "decode_wav_into planar sample mismatch");
+        }
+    }
+}
+
+void test_decode_wav_into_valid_formats() {
+    // 1. PCM16 stereo (verify explicit planar layout: L0, L1, R0, R1)
+    {
+        std::vector<std::uint8_t> chunks;
+        append_fmt_chunk(chunks, 1U, 2U, 44100U, 16U, 4U);
+        append_tag(chunks, "data");
+        append_u32_le(chunks, 8U);
+        append_u16_le(chunks, static_cast<std::uint16_t>(16384));
+        append_u16_le(chunks, static_cast<std::uint16_t>(static_cast<std::int16_t>(-16384)));
+        append_u16_le(chunks, static_cast<std::uint16_t>(static_cast<std::int16_t>(-32768)));
+        append_u16_le(chunks, 0U);
+        const auto wav = make_wav(chunks);
+        verify_decode_wav_into_matches(wav, "PCM16 stereo ref");
+    }
+
+    // 2. PCM24 mono with odd-sized JUNK chunk
+    {
+        std::vector<std::uint8_t> chunks;
+        append_tag(chunks, "JUNK");
+        append_u32_le(chunks, 3U);
+        chunks.push_back(0xAAU);
+        chunks.push_back(0xBBU);
+        chunks.push_back(0xCCU);
+        chunks.push_back(0x00U);
+        append_fmt_chunk(chunks, 1U, 1U, 48000U, 24U, 3U);
+        append_tag(chunks, "data");
+        append_u32_le(chunks, 6U);
+        chunks.push_back(0x00U);
+        chunks.push_back(0x00U);
+        chunks.push_back(0x40U);
+        chunks.push_back(0x00U);
+        chunks.push_back(0x00U);
+        chunks.push_back(0xC0U);
+        const auto wav = make_wav(chunks);
+        verify_decode_wav_into_matches(wav, "PCM24 odd JUNK ref");
+    }
+
+    // 3. PCM32 mono
+    {
+        std::vector<std::uint8_t> chunks;
+        append_fmt_chunk(chunks, 1U, 1U, 96000U, 32U, 4U);
+        append_tag(chunks, "data");
+        append_u32_le(chunks, 4U);
+        append_u32_le(chunks, 0x40000000U);
+        const auto wav = make_wav(chunks);
+        verify_decode_wav_into_matches(wav, "PCM32 mono ref");
+    }
+
+    // 4. IEEE Float32 mono
+    {
+        std::vector<std::uint8_t> chunks;
+        append_fmt_chunk(chunks, 3U, 1U, 48000U, 32U, 4U);
+        append_tag(chunks, "data");
+        append_u32_le(chunks, 4U);
+        append_u32_le(chunks, std::bit_cast<std::uint32_t>(-0.375F));
+        const auto wav = make_wav(chunks);
+        verify_decode_wav_into_matches(wav, "Float32 mono ref");
+    }
+
+    // 5. WAVE_FORMAT_EXTENSIBLE Float32
+    {
+        std::vector<std::uint8_t> chunks;
+        append_tag(chunks, "fmt ");
+        append_u32_le(chunks, 40U);
+        append_u16_le(chunks, 0xFFFEU);
+        append_u16_le(chunks, 1U);
+        append_u32_le(chunks, 48000U);
+        append_u32_le(chunks, 48000U * 4U);
+        append_u16_le(chunks, 4U);
+        append_u16_le(chunks, 32U);
+        append_u16_le(chunks, 22U);
+        append_u16_le(chunks, 32U);
+        append_u32_le(chunks, 4U);
+        const std::uint8_t guid[16] = {
+            0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+            0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71
+        };
+        chunks.insert(chunks.end(), std::begin(guid), std::end(guid));
+        append_tag(chunks, "data");
+        append_u32_le(chunks, 4U);
+        append_u32_le(chunks, std::bit_cast<std::uint32_t>(0.75F));
+        const auto wav = make_wav(chunks);
+        verify_decode_wav_into_matches(wav, "Extensible Float32 ref");
+    }
+
+    // 6. data chunk before fmt chunk
+    {
+        std::vector<std::uint8_t> chunks;
+        append_tag(chunks, "data");
+        append_u32_le(chunks, 4U);
+        append_u16_le(chunks, 16384U);
+        append_u16_le(chunks, 0U);
+        append_fmt_chunk(chunks, 1U, 2U, 44100U, 16U, 4U);
+        const auto wav = make_wav(chunks);
+        verify_decode_wav_into_matches(wav, "data-before-fmt ref");
+    }
+}
+
+void test_decode_wav_into_invalid_inputs() {
+    std::vector<float> dummy(4U, 0.0F);
+
+    // 1. Empty / truncated input
+    {
+        const std::vector<std::uint8_t> empty;
+        const auto res = kestrel::decode_wav_into(empty, dummy);
+        require(!res.ok() && !res.metadata.has_value() &&
+                    res.error.code == kestrel::WavErrorCode::TruncatedHeader,
+                "empty buffer must fail decode_wav_into");
+    }
+
+    // 2. Invalid RIFF header
+    {
+        const std::vector<std::uint8_t> bad = {
+            'R', 'I', 'F', 'F', 4, 0, 0, 0, 'A', 'V', 'I', ' '
+        };
+        const auto res = kestrel::decode_wav_into(bad, dummy);
+        require(!res.ok() && !res.metadata.has_value() &&
+                    res.error.code == kestrel::WavErrorCode::InvalidHeader,
+                "invalid RIFF header must fail decode_wav_into");
+    }
+
+    // 3. Missing fmt chunk
+    {
+        std::vector<std::uint8_t> chunks;
+        append_tag(chunks, "data");
+        append_u32_le(chunks, 4U);
+        append_u32_le(chunks, 0U);
+        const auto res = kestrel::decode_wav_into(make_wav(chunks), dummy);
+        require(!res.ok() && res.error.code == kestrel::WavErrorCode::MissingFmtChunk,
+                "missing fmt chunk must fail decode_wav_into");
+    }
+
+    // 4. Missing data chunk
+    {
+        std::vector<std::uint8_t> chunks;
+        append_fmt_chunk(chunks, 1U, 1U, 44100U, 16U, 2U);
+        const auto res = kestrel::decode_wav_into(make_wav(chunks), dummy);
+        require(!res.ok() && res.error.code == kestrel::WavErrorCode::MissingDataChunk,
+                "missing data chunk must fail decode_wav_into");
+    }
+
+    // 5. Unsupported WAV format
+    {
+        std::vector<std::uint8_t> chunks;
+        append_fmt_chunk(chunks, 2U, 1U, 44100U, 4U, 1U);
+        append_tag(chunks, "data");
+        append_u32_le(chunks, 4U);
+        append_u32_le(chunks, 0U);
+        const auto res = kestrel::decode_wav_into(make_wav(chunks), dummy);
+        require(!res.ok() && res.error.code == kestrel::WavErrorCode::UnsupportedFormat,
+                "unsupported format must fail decode_wav_into");
+    }
+
+    // 6. Truncated sample data
+    {
+        std::vector<std::uint8_t> chunks;
+        append_fmt_chunk(chunks, 1U, 1U, 44100U, 16U, 2U);
+        append_tag(chunks, "data");
+        append_u32_le(chunks, 100U);
+        append_u16_le(chunks, 0U);
+        const auto res = kestrel::decode_wav_into(make_wav(chunks), dummy);
+        require(!res.ok() && res.error.code == kestrel::WavErrorCode::TruncatedChunk,
+                "truncated data chunk must fail decode_wav_into");
+    }
+
+    // 7. Non-finite Float32 sample (NaN and +Inf)
+    for (const std::uint32_t bad_bits : {0x7FC00000U, 0x7F800000U}) {
+        std::vector<std::uint8_t> chunks;
+        append_fmt_chunk(chunks, 3U, 1U, 48000U, 32U, 4U);
+        append_tag(chunks, "data");
+        append_u32_le(chunks, 4U);
+        append_u32_le(chunks, bad_bits);
+        std::vector<float> out(1U, 0.0F);
+        const auto res = kestrel::decode_wav_into(make_wav(chunks), out);
+        require(!res.ok() && !res.metadata.has_value() &&
+                    res.error.code == kestrel::WavErrorCode::InvalidSampleData,
+                "non-finite Float32 must fail decode_wav_into with InvalidSampleData");
+    }
+
+    // 8. Zero-frame WAV
+    {
+        std::vector<std::uint8_t> chunks;
+        append_fmt_chunk(chunks, 1U, 1U, 44100U, 16U, 2U);
+        append_tag(chunks, "data");
+        append_u32_le(chunks, 0U);
+        const auto res = kestrel::decode_wav_into(make_wav(chunks), {});
+        require(!res.ok() && res.error.code == kestrel::WavErrorCode::TruncatedData,
+                "zero-frame WAV must fail decode_wav_into with TruncatedData");
+    }
+
+    // 9 & 10. Output span shorter and larger than required
+    {
+        std::vector<std::uint8_t> chunks;
+        append_fmt_chunk(chunks, 1U, 2U, 44100U, 16U, 4U);
+        append_tag(chunks, "data");
+        append_u32_le(chunks, 8U); // 2 frames * 2 channels = 4 samples
+        append_u32_le(chunks, 0U);
+        append_u32_le(chunks, 0U);
+        const auto wav = make_wav(chunks);
+
+        std::vector<float> too_short(3U, 0.0F);
+        const auto res_short = kestrel::decode_wav_into(wav, too_short);
+        require(!res_short.ok() && !res_short.metadata.has_value() &&
+                    res_short.error.code == kestrel::WavErrorCode::InvalidSampleData,
+                "shorter output span must fail with InvalidSampleData");
+
+        std::vector<float> too_long(5U, 0.0F);
+        const auto res_long = kestrel::decode_wav_into(wav, too_long);
+        require(!res_long.ok() && !res_long.metadata.has_value() &&
+                    res_long.error.code == kestrel::WavErrorCode::InvalidSampleData,
+                "larger output span must fail with InvalidSampleData");
+    }
+
+    // 11. Overflowing chunk size rejected safely by parser
+    {
+        std::vector<std::uint8_t> chunks;
+        append_fmt_chunk(chunks, 1U, 1U, 44100U, 16U, 2U);
+        append_tag(chunks, "JUNK");
+        append_u32_le(chunks, 0xFFFFFFFFU);
+        const auto res = kestrel::decode_wav_into(make_wav(chunks), dummy);
+        require(!res.ok() && res.error.code == kestrel::WavErrorCode::TruncatedChunk,
+                "overflowing chunk size must fail safely in decode_wav_into");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -486,6 +741,8 @@ int main() {
         test_extensible_float32();
         test_data_before_fmt_and_non_finite_float_rejection();
         test_malformed_and_truncated_files();
+        test_decode_wav_into_valid_formats();
+        test_decode_wav_into_invalid_inputs();
         std::cout << "All WAV reader tests passed.\n";
         return 0;
     } catch (const std::exception& error) {

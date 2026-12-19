@@ -68,6 +68,15 @@ struct WavDecodeResult final {
     }
 };
 
+struct WavDecodeSpanResult final {
+    std::optional<WavMetadata> metadata;
+    WavError error;
+
+    [[nodiscard]] bool ok() const noexcept {
+        return metadata.has_value();
+    }
+};
+
 /// Non-real-time WAV RIFF metadata parser.
 /// Must only be called on loader/worker threads, never on the audio callback.
 [[nodiscard]] WavMetadataResult parse_wav_metadata(
@@ -77,6 +86,15 @@ struct WavDecodeResult final {
 /// Must only be called on loader/worker threads, never on the audio callback.
 [[nodiscard]] WavDecodeResult decode_wav(
     std::span<const std::uint8_t> bytes);
+
+/// Non-real-time WAV RIFF decoder writing directly into caller-owned planar float storage.
+/// Must only be called on loader/worker threads, never on the audio callback.
+/// Layout: out_planar_samples[ch * meta.frame_count + frame].
+/// `out_planar_samples.size()` must equal `meta.channel_count * meta.frame_count`.
+/// On failure, the caller must treat `out_planar_samples` contents as invalid and discard them.
+[[nodiscard]] WavDecodeSpanResult decode_wav_into(
+    std::span<const std::uint8_t> bytes,
+    std::span<float> out_planar_samples) noexcept;
 
 /// Non-real-time file-based WAV metadata reader with bounded file size check.
 [[nodiscard]] WavMetadataResult read_wav_metadata_file(
