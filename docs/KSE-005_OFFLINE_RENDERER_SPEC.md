@@ -1,6 +1,6 @@
 # KSE-005 Offline MIDI Renderer & Golden References Specification
 
-**Status:** Revised Proposal v3 (Design Only — awaiting independent review and acceptance)  
+**Status:** Revised Proposal v4 (Design Only — awaiting independent review and acceptance)  
 **Tracking Issue:** #5  
 **Base Commit:** `41ac9747e12179b9c7fc83be98747add423a1a92`  
 
@@ -8,7 +8,18 @@
 
 ## Resolution Matrix
 
-### Review #2 Findings
+### Review #3 Findings
+| Finding | Summary | Specification Section |
+|---|---|---|
+| R3-1 | Forward-declared `SampleBankLoadResult` before `class SampleBank` | Section 8.2 |
+| R3-2 | Reordered `WavStreamOpenResult` forward declaration after complete `WavFloat32StreamWriter` | Section 8.3 |
+| R3-3 | Corrected max-bounds remainder to `14,000,000` and required asserting both quotient & remainder | Section 3.2 |
+| R3-4 | Declared `DivModResult`, explicit preconditions (`d > 0`, `n.hi < d`), and loop invariant (`0 <= r < d`) | Section 3.2 |
+| R3-5 | Defined explicit case-insensitive Windows / case-sensitive POSIX path-component comparison | Section 4.1 |
+| R3-6 | Defined combined L/R `ChannelLoudnessMetrics` formulas and `spectral_centroid_hz` formula | Section 8.5 |
+| R3-7 | Enforced hard resource ceilings (reject out-of-range config with `InvalidConfig`) | Sections 3.1 & 8.4 |
+
+### Review #2 Findings (Previously Resolved)
 | Finding | Summary | Specification Section |
 |---|---|---|
 | R2-1 | Concrete `SampleBank` storage, move-only semantics, and ownership | Section 8.2 |
@@ -104,16 +115,21 @@ KSE-005 defines a deterministic, platform-independent offline MIDI-to-WAV render
 
 ## 3. Tick-to-48kHz-Frame Conversion & End-of-Track Policy
 
-### 3.1 Fixed Rate & Limits
+### 3.1 Fixed Rate & Hard Resource Ceilings
 - Fixed output sample rate: `48,000 Hz` (`kOfflineOutputSampleRate = 48000U`).
 - `kMaxRenderFrames = 48000ULL * 3600ULL` (1 hour total = `172,800,000` frames).
 - `kMaxTailFrames = 48000ULL * 60ULL` (60 seconds tail = `2,880,000` frames).
 - `kMaxBufferRenderFrames = 48000ULL * 300ULL` (5 minutes = `14,400,000` frames, `~115.2 MB` stereo float).
+- **Hard ceiling enforcement:** Caller-supplied `OfflineRenderConfig` limits above these published ceilings (`block_size == 0 || block_size > kMaxRenderBlockSize`, `max_render_frames == 0 || max_render_frames > kMaxRenderFrames`, `max_buffer_render_frames == 0 || max_buffer_render_frames > kMaxBufferRenderFrames`, `max_tail_frames > kMaxTailFrames`) are **rejected** with `RenderErrorCode::InvalidConfig` (never silently clamped or bypassed).
 
 ### 3.2 Portable C++20 Two-Limb 128-Bit Arithmetic
 Because C++20 has no standard 128-bit integer and `delta_ticks * 48000 * tempo_us` can reach `10^9 * 48000 * 16777215 ≈ 8.05e20` (exceeding `UINT64_MAX ≈ 1.84e19`), tick-to-frame conversion uses an explicit, standard C++20 two-limb unsigned integer:
-- `struct UInt128 { std::uint64_t hi; std::uint64_t lo; };`
-- **Overflow proof:** `delta_ticks <= 10^9`, `num = 48000 * tempo_us <= 8.053e11`, `carried_rem < den = 10^6 * ppqn <= 3.2767e10`. Thus `delta_ticks * num + carried_rem <= 8.053e20 < 2^70 << 2^128` (no 128-bit overflow is possible). Since `den >= 10^6`, `quotient <= 8.053e14 < 2^50 << 2^64`.
+- `struct UInt128 { std::uint64_t hi{0U}; std::uint64_t lo{0U}; };`
+- `struct DivModResult { std::uint64_t quotient{0U}; std::uint64_t remainder{0U}; };`
+- **Preconditions & overflow proof:**
+  - `divmod_u128_u64(n, d)` requires `d > 0` and `n.hi < d` (guaranteeing the quotient fits in `std::uint64_t`; if violated in any generic call, it must be caught before calling).
+  - Within KSE-005 bounds: `delta_ticks <= 10^9`, `num = 48000 * tempo_us <= 8.053e11`, `carried_rem < den = 10^6 * ppqn <= 3.2767e10`. Thus `delta_ticks * num + carried_rem <= 8.053e20 < 2^70 << 2^128`, `n.hi <= 43,659 < 1,000,000 <= den`, and `quotient <= 8.053e14 < 2^50 << 2^64`.
+- **Loop invariant:** At the start and end of every bit iteration in `divmod_u128_u64`, `0 <= r < d`. Within KSE-005 bounds (`d <= 3.2767e10 < 2^35`), `2 * r + n_bit < 2^36 << 2^64`, so `r` always fits in 64 bits (`r_msb` is `false`), while the `r_msb` branch keeps the helper exact for arbitrary `d <= UINT64_MAX` when `n.hi < d`.
 - **Portable pseudocode:**
   ```cpp
   UInt128 mul_u64(std::uint64_t a, std::uint64_t b) noexcept {
@@ -153,7 +169,7 @@ Because C++20 has no standard 128-bit integer and `delta_ticks * 48000 * tempo_u
   ```
 - **Accumulation across tempo segments:** Because `ppqn` is fixed for the entire `MidiSequence`, `den = 1,000,000ULL * static_cast<std::uint64_t>(ppqn)` is **identical across every tempo segment**. `carried_remainder` (`< den`) is therefore carried **unchanged** across tempo changes (no rescaling needed).
 - **Required test vectors:**
-  1. **Max bounds:** `ppqn = 32767`, `tempo_us = 16777215`, `delta_ticks = 1,000,000,000` (`num = 805,306,320,000`, `den = 32,767,000,000`): `10^9 * num / den = 24,576,748,558` frames, `rem = 2,866,000,000` (proves 128-bit arithmetic handles `> 2^64` intermediates cleanly and triggers `DurationLimitExceeded` against `kMaxRenderFrames`).
+  1. **Max bounds:** `ppqn = 32767`, `tempo_us = 16777215`, `delta_ticks = 1,000,000,000` (`num = 805,306,320,000`, `den = 32,767,000,000`): `10^9 * num / den` yields exact `quotient = 24,576,748,558` and exact `remainder = 14,000,000` (test must assert both exact `quotient` and `remainder` directly on the `UInt128` helper, as well as `DurationLimitExceeded` against `kMaxRenderFrames` in the renderer).
   2. **Carried remainder across tempo change:** `ppqn = 480` (`den = 480,000,000`):
      - Segment 1 (`tick 0 -> 1`, `tempo_us = 333,333`, `num = 15,999,984,000`): `q1 = 33` frames, `rem1 = 159,984,000` (`33.3333` frames/tick).
      - Segment 2 (`tick 1 -> 2`, `tempo_us = 666,667`, `num = 32,000,016,000`): `1 * num + rem1 = 32,160,000,000`; `q2 = 67` frames, `rem2 = 0`. Total at tick 2 = `33 + 67 = 100` frames (exact `33.3333 + 66.6667 = 100.0000`, zero drift).
@@ -181,7 +197,7 @@ Because C++20 has no standard 128-bit integer and `delta_ticks * 48000 * tempo_u
 - Every `zone.sample_path` must pass `is_safe_relative_asset_path(zone.sample_path)` (rejecting empty, leading/trailing slashes, drive letters, UNC paths, `.` / `..` segments, and control chars).
 - Resolve `candidate = asset_root / std::filesystem::path(zone.sample_path)`:
   - Walk every path component from `asset_root` down to `candidate` checking `std::filesystem::symlink_status(p).type() != std::filesystem::file_type::symlink` (and rejecting reparse points/junctions).
-  - Compute `canon_candidate = std::filesystem::weakly_canonical(candidate)` and verify containment via **path-component comparison** (never raw string prefix): iterate `canon_root` and `canon_candidate` component-by-component (`canon_root` must be a strict component-wise prefix of `canon_candidate`, with `canon_candidate` having at least one additional file component). On Windows, `weakly_canonical` normalizes drive-letter/case from the filesystem, and component-wise matching prevents false matches such as `C:\assets` vs `C:\assets-evil\file.wav`.
+  - Compute `canon_candidate = std::filesystem::weakly_canonical(candidate)` and verify containment via **path-component comparison** (never raw string prefix): iterate `canon_root` and `canon_candidate` component-by-component (`canon_root` must be a strict component-wise prefix of `canon_candidate`, with `canon_candidate` having at least one additional file component). Component equality is **ordinal case-insensitive on Windows** (`_WIN32`, without relying on `weakly_canonical` for case folding) and **case-sensitive on POSIX**, preventing false matches such as `C:\assets` vs `C:\assets-evil\file.wav`.
   - Any symlink, junction, or out-of-root resolution fails with `SampleBankErrorCode::UnsafeAssetPath`.
 
 ### 4.2 Deduplication, Memory Budget, Non-Finite Check & Bounds
@@ -394,6 +410,8 @@ struct ZoneAssetBinding final {
     std::uint64_t loop_end_frame{0U};
 };
 
+struct SampleBankLoadResult;
+
 /// Immutable offline decoded sample store owned by caller for the render duration.
 /// Move-only to avoid accidental copies of large decoded AudioBuffers.
 class SampleBank final {
@@ -465,13 +483,7 @@ struct WavWriteResult final {
     [[nodiscard]] bool ok() const noexcept { return success; }
 };
 
-class WavFloat32StreamWriter;
-
-struct WavStreamOpenResult final {
-    std::optional<WavFloat32StreamWriter> writer;
-    WavWriteError error;
-    [[nodiscard]] bool ok() const noexcept { return writer.has_value(); }
-};
+struct WavStreamOpenResult;
 
 /// Bounded-block streaming 32-bit IEEE float WAV writer.
 /// Destructor calls abort_and_remove() if opened and not finalized.
@@ -509,6 +521,12 @@ private:
     std::uint64_t frames_written_{0U};
     bool open_{false};
     bool finalized_{false};
+};
+
+struct WavStreamOpenResult final {
+    std::optional<WavFloat32StreamWriter> writer;
+    WavWriteError error;
+    [[nodiscard]] bool ok() const noexcept { return writer.has_value(); }
 };
 
 [[nodiscard]] WavWriteResult write_wav_float32_file(
@@ -606,8 +624,9 @@ struct OfflineRenderFileResult final {
 
 } // namespace kestrel
 ```
-- **Clock & Release-Articulation Policy (`OfflineRenderConfig`):**
-  - `config.voice_config.sample_rate` **must** equal `static_cast<double>(kOfflineOutputSampleRate)` (`48000.0`). Any other value fails immediately with `RenderErrorCode::InvalidConfig` (preventing ADSR/one-shot duration drift relative to rendered frames).
+- **Clock, Ceiling & Release-Articulation Policy (`OfflineRenderConfig`):**
+  - `config.voice_config.sample_rate` **must** equal `static_cast<double>(kOfflineOutputSampleRate)` (`48000.0`). Any other value fails immediately with `RenderErrorCode::InvalidConfig`.
+  - `config.block_size` must be in `[1, kMaxRenderBlockSize]`, `config.max_render_frames` in `[1, kMaxRenderFrames]`, `config.max_buffer_render_frames` in `[1, kMaxBufferRenderFrames]`, and `config.max_tail_frames` in `[0, kMaxTailFrames]`; any out-of-range ceiling fails immediately with `RenderErrorCode::InvalidConfig`.
   - `config.voice_config.trigger_release_articulation` respects the caller's explicit setting (`false` by default in `VoiceEngineConfig`, no silent override); golden tests for EOT/note-off Release-zone rendering explicitly set it to `true`.
 
 ### 8.5 `include/kestrel/audio_analysis.hpp` (Offline Analysis Only)
@@ -657,7 +676,16 @@ struct RenderAnalysisReport final {
 
 } // namespace kestrel
 ```
-- **FFT Normalization & Units:** Radix-2 Cooley-Tukey FFT (`N = 4096`, `hop = 2048`) on the stereo mid signal `(L + R) * 0.5F` (or mono channel 0 if `channel_count == 1`). Each frame is multiplied by a Hann window `w[n] = 0.5 * (1 - cos(2*pi*n / (N-1)))` and scaled by coherent gain `2.0 / sum(w)` so a unit-amplitude sine wave yields `0.0 dBFS`. Band power sums squared magnitudes in `[low_hz, high_hz)` averaged across `fft_frames_analyzed`, with `energy_dbfs = 10 * log10(max(energy_linear, 1e-14))`.
+- **Combined Loudness Metrics (stereo L/R):**
+  - `combined.peak_linear = std::max(left.peak_linear, right.peak_linear)`
+  - `combined.rms_linear = std::sqrt(0.5 * (sum_sq_L + sum_sq_R) / frame_count)` (`0.0F` if `frame_count == 0`)
+  - `peak_dbfs = 20.0F * std::log10(std::max(peak_linear, 1.0e-7F))` (floored at `-144.0F`)
+  - `rms_dbfs = 20.0F * std::log10(std::max(rms_linear, 1.0e-7F))` (floored at `-144.0F`)
+  - `crest_factor_db = (rms_linear > 0.0F) ? (peak_dbfs - rms_dbfs) : 0.0F`
+  - `combined.clipped_sample_count = left.clipped_sample_count + right.clipped_sample_count` (`|x| > 1.0F`)
+- **FFT Normalization, Units & Spectral Centroid:** Radix-2 Cooley-Tukey FFT (`N = 4096`, `hop = 2048`) on the stereo mid signal `(L + R) * 0.5F` (or mono channel 0 if `channel_count == 1`). Each frame is multiplied by a Hann window `w[n] = 0.5 * (1 - cos(2*pi*n / (N-1)))` and scaled by coherent gain `2.0 / sum(w)` so a unit-amplitude sine wave yields `0.0 dBFS`. Let `P[k]` be the averaged squared magnitude at bin `k` (`1 <= k <= N/2`, `f_k = k * sample_rate / N`):
+  - Band power sums `P[k]` for `f_k` in `[low_hz, high_hz)` with `energy_dbfs = 10 * log10(max(energy_linear, 1e-14))`.
+  - `spectral_centroid_hz = (sum_{k=1}^{N/2} f_k * P[k]) / (sum_{k=1}^{N/2} P[k])` (excluding DC bin `k = 0`; `0.0` if total power `<= 1.0e-20`).
 - **Short buffers (`frame_count < 4096`):** If `frame_count > 0`, zero-pad to `4096` for 1 Hann-windowed frame (`fft_frames_analyzed = 1`). If `frame_count == 0`, `fft_frames_analyzed = 0`, `spectral_centroid_hz = 0.0`, all bands `-144.0 dBFS`.
 
 ---
