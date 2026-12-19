@@ -146,7 +146,7 @@ MidiLoadResult parse_midi_bytes(const std::span<const std::uint8_t> bytes) {
 
     std::size_t offset = 14U;
     std::uint16_t tracks_parsed = 0U;
-    while (tracks_parsed < track_count) {
+    while (offset < bytes.size()) {
         if (bytes.size() - offset < 8U) {
             return make_error(MidiErrorCode::TruncatedChunk, "truncated chunk header while locating MTrk", stats);
         }
@@ -161,6 +161,9 @@ MidiLoadResult parse_midi_bytes(const std::span<const std::uint8_t> bytes) {
 
         if (!is_mtrk) {
             continue;
+        }
+        if (tracks_parsed >= track_count) {
+            return make_error(MidiErrorCode::InvalidHeader, "MTrk chunk count exceeds header track_count", stats);
         }
 
         const std::span<const std::uint8_t> track = bytes.subspan(payload_offset, chunk_len);
@@ -333,6 +336,10 @@ MidiLoadResult parse_midi_bytes(const std::span<const std::uint8_t> bytes) {
         if (!saw_eot) {
             return make_error(MidiErrorCode::MissingEndOfTrack, "MTrk chunk is missing End-of-Track meta event", stats);
         }
+    }
+
+    if (tracks_parsed != track_count) {
+        return make_error(MidiErrorCode::TruncatedChunk, "fewer MTrk chunks than declared in header", stats);
     }
 
     // Resolve tempo map deterministically by (tick, track_index, sequence_in_track);

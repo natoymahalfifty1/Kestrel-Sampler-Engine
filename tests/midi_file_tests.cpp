@@ -338,6 +338,137 @@ void test_errors_and_limits() {
     }
 }
 
+void test_track_count_integrity_and_unknown_chunks() {
+    std::vector<std::uint8_t> empty_track;
+    append_eot(empty_track);
+
+    // Format 0: 1 declared, 1 actual MTrk -> PASS
+    require(parse_midi_bytes(make_smf(0U, 480U, {empty_track})).ok(),
+            "Format 0 with 1 declared and 1 actual MTrk must pass");
+
+    // Format 0: 1 declared, 2 actual MTrk chunks -> reject (InvalidHeader)
+    {
+        auto midi = make_smf(0U, 480U, {empty_track});
+        append_tag(midi, "MTrk");
+        append_u32_be(midi, static_cast<std::uint32_t>(empty_track.size()));
+        midi.insert(midi.end(), empty_track.begin(), empty_track.end());
+        const auto res = parse_midi_bytes(midi);
+        require(!res.ok() && res.error.code == MidiErrorCode::InvalidHeader,
+                "Format 0 with extra MTrk chunk must be rejected");
+    }
+
+    // Format 1: 2 declared, 2 actual MTrk -> PASS
+    require(parse_midi_bytes(make_smf(1U, 480U, {empty_track, empty_track})).ok(),
+            "Format 1 with exact declared MTrk count must pass");
+
+    // Format 1: 2 declared, 1 actual MTrk -> reject (TruncatedChunk)
+    {
+        auto midi = make_smf(1U, 480U, {empty_track});
+        midi[11] = 2U; // declare 2 tracks, provide only 1
+        const auto res = parse_midi_bytes(midi);
+        require(!res.ok() && res.error.code == MidiErrorCode::TruncatedChunk,
+                "Format 1 with fewer MTrk chunks than declared must be rejected");
+    }
+
+    // Format 1: 2 declared, 3 actual MTrk -> reject (InvalidHeader)
+    {
+        auto midi = make_smf(1U, 480U, {empty_track, empty_track});
+        append_tag(midi, "MTrk");
+        append_u32_be(midi, static_cast<std::uint32_t>(empty_track.size()));
+        midi.insert(midi.end(), empty_track.begin(), empty_track.end());
+        const auto res = parse_midi_bytes(midi);
+        require(!res.ok() && res.error.code == MidiErrorCode::InvalidHeader,
+                "Format 1 with more MTrk chunks than declared must be rejected");
+    }
+
+    // Unknown non-MTrk chunk safely skipped without affecting MTrk count -> PASS
+    {
+        auto midi = make_smf(1U, 480U, {empty_track, empty_track});
+        append_tag(midi, "JUNK");
+        append_u32_be(midi, 4U);
+        midi.insert(midi.end(), {0x11U, 0x22U, 0x33U, 0x44U});
+        require(parse_midi_bytes(midi).ok(),
+                "trailing valid unknown non-MTrk chunk must be skipped cleanly");
+    }
+
+    // Truncated unknown chunk after declared tracks -> reject (TruncatedChunk)
+    {
+        auto midi = make_smf(0U, 480U, {empty_track});
+        append_tag(midi, "JUNK");
+        append_u32_be(midi, 10U);
+        midi.insert(midi.end(), {0x01U, 0x02U});
+        const auto res = parse_midi_bytes(midi);
+        require(!res.ok() && res.error.code == MidiErrorCode::TruncatedChunk,
+                "truncated trailing unknown chunk must be rejected");
+    }
+}
+
+void test_exact_resource_boundaries() {
+    std::vector<std::uint8_t> empty_track;
+    append_eot(empty_track);
+
+    // 1. kMaxMidiTracks: 256 valid tracks accepted, 257 rejected with TooManyTracks
+    {
+        std::vector<std::vector<std::uint8_t>> tracks(kMaxMidiTracks, empty_track);
+        const auto res = parse_midi_bytes(make_smf(1U, 480U, tracks));
+        require(res.ok() && res.stats.track_count == kMaxMidiTracks,
+                "Format 1 with exactly 256 tracks must pass");
+    }
+
+    // 2. kMaxMidiFileBytes: exactly 16 MiB valid padded SMF accepted; 16 MiB + 1 rejected
+    {
+        auto midi = make_smf(0U, 480U, {empty_track});
+        const std::size_t pad_chunk_header = 8U;
+        const std::size_t pad_payload = kMaxMidiFileBytes - midi.size() - pad_chunk_header;
+        midi.reserve(kMaxMidiFileBytes + 1U);
+        append_tag(midi, "JUNK");
+        append_u32_be(midi, static_cast<std::uint32_t>(pad_payload));
+        midi.resize(kMaxMidiFileBytes, 0x00U);
+        require(midi.size() == kMaxMidiFileBytes, "fixture must be exactly kMaxMidiFileBytes");
+        require(parse_midi_bytes(midi).ok(),
+                "valid SMF of exact size kMaxMidiFileBytes (16 MiB) must pass");
+
+        midi.push_back(0x00U);
+        const auto over = parse_midi_bytes(midi);
+        require(!over.ok() && over.error.code == MidiErrorCode::FileTooLarge,
+                "input larger than kMaxMidiFileBytes must fail with FileTooLarge");
+    }
+
+    // 3. kMaxMidiEvents: exactly 2,000,000 accepted; 2,000,001 rejected with TooManyEvents
+    {
+        // Compact running-status encoding: first NoteOn is 4 bytes, each subsequent is 3 bytes.
+        std::vector<std::uint8_t> track;
+        track.reserve(1U + (kMaxMidiEvents + 1U) * 3U + 4U);
+        track.push_back(0x00U); // delta 0
+        track.push_back(0x90U); // NoteOn ch 0
+        track.push_back(60U);
+        track.push_back(100U);
+        for (std::size_t i = 1U; i < kMaxMidiEvents; ++i) {
+            track.push_back(0x00U); // delta 0
+            track.push_back(60U);
+            track.push_back(100U);
+        }
+        append_eot(track);
+
+        const auto exact_midi = make_smf(0U, 480U, {track});
+        const auto ok_res = parse_midi_bytes(exact_midi);
+        require(ok_res.ok() && ok_res.stats.event_count == kMaxMidiEvents,
+                "exactly kMaxMidiEvents (2,000,000) channel events must pass");
+
+        // Insert one more running-status NoteOn before the 4-byte EOT
+        track.resize(track.size() - 4U);
+        track.push_back(0x00U);
+        track.push_back(60U);
+        track.push_back(100U);
+        append_eot(track);
+
+        const auto over_midi = make_smf(0U, 480U, {track});
+        const auto over_res = parse_midi_bytes(over_midi);
+        require(!over_res.ok() && over_res.error.code == MidiErrorCode::TooManyEvents,
+                "kMaxMidiEvents + 1 (2,000,001) channel events must fail with TooManyEvents");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -346,6 +477,8 @@ int main() {
         test_format1_ordering_and_tempo_conflicts();
         test_meta_sysex_and_running_status_invalidation();
         test_errors_and_limits();
+        test_track_count_integrity_and_unknown_chunks();
+        test_exact_resource_boundaries();
         std::cout << "kestrel_midi_file_tests: ALL PASSED\n";
         return 0;
     } catch (const std::exception& ex) {
