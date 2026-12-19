@@ -43,8 +43,8 @@
 - [x] IMP-006 — Arena-backed `BoundedZoneSelector` and `VoiceEngine` overload (PR #12 merged).
 - [x] IMP-007 — `SampleCursor` and sample playback core (accepted; PR #13 merged to `main`, merge commit `229069a2fe7dbc17b9f74103959b76a1d39a8349`).
 - [x] IMP-008 — Bounded-block float32 WAV stream writer (accepted; PR #16 merged to `main`, merge commit `955a577dbde62ddc8a15380ed1ab499651434826`).
-- [ ] IMP-009 — Integrated offline MIDI-to-WAV renderer (implemented; pending review).
-- [ ] Peak/RMS/crest factor and spectral report.
+- [x] IMP-009 — Integrated offline MIDI-to-WAV renderer (accepted; PR #18 merged to `main`, merge commit `4775fdbc42345276485b8734891dfc077e074753`).
+- [ ] IMP-010 — Peak/RMS/crest factor and FFT spectral analysis report (in progress; pending review).
 - [ ] Controlled reference renders and matched-loudness listening tests.
 
 ## KSE-006 — Playback Quality and DSP

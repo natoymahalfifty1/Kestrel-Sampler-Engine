@@ -9,6 +9,7 @@ project(KestrelSamplerEngine
 option(KESTREL_BUILD_TESTS "Build Kestrel unit tests" ON)
 
 add_library(kestrel_core
+    src/audio_analysis.cpp
     src/audio_buffer.cpp
     src/instrument_manifest.cpp
     src/json_parser.cpp
@@ -186,4 +187,16 @@ if(KESTREL_BUILD_TESTS)
         target_compile_options(kestrel_offline_renderer_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
     add_test(NAME kestrel_offline_renderer_tests COMMAND kestrel_offline_renderer_tests)
+
+    add_executable(kestrel_audio_analysis_tests
+        tests/audio_analysis_tests.cpp
+    )
+    target_link_libraries(kestrel_audio_analysis_tests PRIVATE kestrel_core)
+    target_compile_features(kestrel_audio_analysis_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(kestrel_audio_analysis_tests PRIVATE /W4 /WX /permissive-)
+    else()
+        target_compile_options(kestrel_audio_analysis_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME kestrel_audio_analysis_tests COMMAND kestrel_audio_analysis_tests)
 endif()
