@@ -884,6 +884,69 @@ void test_slot_voice_id_and_advance_slot_envelope() {
     }
 }
 
+void test_bounded_zone_selector_note_on_integration() {
+    kestrel::InstrumentManifest manifest;
+    manifest.groups.push_back(kestrel::GroupDefinition{"g_norm", "Normal", kestrel::ArticulationType::Normal, -2.0F, 0.1F, "bus_1"});
+    manifest.groups.push_back(kestrel::GroupDefinition{"g_rel", "Release", kestrel::ArticulationType::Release, -4.0F, -0.1F, "bus_1"});
+
+    kestrel::ZoneDefinition z0;
+    z0.id = "z0"; z0.group_id = "g_norm"; z0.key_low = 48U; z0.key_high = 72U; z0.root_key = 60U;
+    z0.velocity_low = 1U; z0.velocity_high = 127U; z0.gain_db = -1.5F; z0.tuning_cents = 5.0F;
+    kestrel::ZoneDefinition z_rel;
+    z_rel.id = "z_rel"; z_rel.group_id = "g_rel"; z_rel.key_low = 48U; z_rel.key_high = 72U; z_rel.root_key = 60U;
+    z_rel.velocity_low = 1U; z_rel.velocity_high = 127U;
+    manifest.zones = {z0, z_rel};
+
+    const auto heap_sel = *kestrel::ZoneSelector::create(manifest).selector;
+    const auto bnd_sel = *kestrel::ZoneSelector::create_bounded(manifest).selector;
+
+    kestrel::VoiceEngineConfig cfg;
+    cfg.sample_rate = 1000.0;
+    cfg.max_voices = 2U;
+    cfg.default_envelope = {5.0F, 0.0F, 1.0F, 5.0F};
+    cfg.trigger_release_articulation = true;
+    cfg.release_articulation_envelope = {2.0F, 4.0F};
+
+    auto heap_engine = *kestrel::VoiceEngine::create(cfg).engine;
+    auto bnd_engine = *kestrel::VoiceEngine::create(cfg).engine;
+
+    const ScopedNoAllocations guard;
+
+    const auto hr = heap_engine.note_on(heap_sel, 0U, 64U, 100U);
+    const auto br = bnd_engine.note_on(bnd_sel, 0U, 64U, 100U);
+    require(hr.status == kestrel::VoiceEventStatus::Ok && br.status == kestrel::VoiceEventStatus::Ok,
+            "both note_on overloads must succeed");
+    const auto hsnap = heap_engine.voice_snapshot_by_id(hr.voice_id);
+    const auto bsnap = bnd_engine.voice_snapshot_by_id(br.voice_id);
+    require(hsnap.has_value() && bsnap.has_value(), "snapshots must exist");
+    require(hsnap->zone.zone_index == bsnap->zone.zone_index &&
+                hsnap->zone.group_index == bsnap->zone.group_index &&
+                hsnap->zone.semitone_offset == bsnap->zone.semitone_offset &&
+                hsnap->zone.zone_gain_db == bsnap->zone.zone_gain_db &&
+                hsnap->zone.group_gain_db == bsnap->zone.group_gain_db &&
+                hsnap->zone.tuning_cents == bsnap->zone.tuning_cents &&
+                hsnap->has_release_zone == bsnap->has_release_zone,
+            "bounded and heap note_on zone snapshots must match identically");
+
+    // NoMatch
+    const auto no_match = bnd_engine.note_on(bnd_sel, 0U, 20U, 100U);
+    require(no_match.status == kestrel::VoiceEventStatus::NoZoneMatch,
+            "bounded note_on outside key range must return NoZoneMatch");
+
+    // Voice steal
+    (void)bnd_engine.note_on(bnd_sel, 0U, 65U, 100U);
+    const auto steal = bnd_engine.note_on(bnd_sel, 0U, 66U, 100U);
+    require(steal.status == kestrel::VoiceEventStatus::Ok && steal.stolen.has_value() &&
+                steal.stolen->stolen_voice_id == br.voice_id,
+            "bounded note_on must steal oldest active voice cleanly");
+
+    // Direct BoundedZoneSelector::select() also allocates zero bytes
+    const auto direct = bnd_sel.select(60U, 100U, kestrel::ArticulationType::Normal);
+    require(direct.status == kestrel::ZoneSelectionStatus::Matched, "direct bounded select");
+    require(g_allocation_count.load() == 0U,
+            "bounded select() and note_on(BoundedZoneSelector) must perform zero allocations");
+}
+
 } // namespace
 
 int main() {
@@ -898,6 +961,7 @@ int main() {
         test_steal_priority_all_notes_off_panic_and_snapshot_truncation();
         test_uint64_max_identity_exhaustion();
         test_slot_voice_id_and_advance_slot_envelope();
+        test_bounded_zone_selector_note_on_integration();
         std::cout << "All VoiceEngine tests passed (0 real-time allocations).\n";
         return 0;
     } catch (const std::exception& error) {

@@ -71,6 +71,41 @@ namespace {
     return snap;
 }
 
+[[nodiscard]] VoiceZoneSnapshot copy_selected_zone(const BoundedSelectedZone& selected) noexcept {
+    VoiceZoneSnapshot snap{};
+    snap.zone_index = selected.zone_index;
+    snap.group_index = selected.group_index;
+    snap.semitone_offset = selected.semitone_offset;
+
+    if (selected.zone != nullptr) {
+        const BoundedZone& z = *selected.zone;
+        snap.root_key = z.root_key;
+        snap.zone_gain_db = z.gain_db;
+        snap.tuning_cents = z.tuning_cents;
+        snap.zone_pan = z.pan;
+        snap.has_sample_rate = z.has_sample_rate;
+        snap.sample_rate = z.sample_rate;
+        snap.has_channel_count = z.has_channel_count;
+        snap.channel_count = z.channel_count;
+        snap.has_frame_count = z.has_frame_count;
+        snap.frame_count = z.frame_count;
+        snap.sample_start = z.sample_start;
+        snap.has_sample_end = z.has_sample_end;
+        snap.sample_end = z.sample_end;
+        snap.loop_enabled = z.loop_enabled;
+        snap.loop_start_frame = z.loop_start_frame;
+        snap.loop_end_frame = z.loop_end_frame;
+    }
+
+    if (selected.group != nullptr) {
+        const BoundedGroup& g = *selected.group;
+        snap.group_gain_db = g.gain_db;
+        snap.group_pan = g.pan;
+        snap.articulation = g.articulation;
+    }
+    return snap;
+}
+
 [[nodiscard]] float sanitize_level_for_compare(const float level) noexcept {
     return std::isfinite(level) ? level : 0.0F;
 }
@@ -300,6 +335,91 @@ NoteOnResult VoiceEngine::note_on(
 
     if (config_.trigger_release_articulation) {
         const ZoneSelectionResult rel =
+            selector.select(midi_key, midi_velocity, ArticulationType::Release);
+        release_status = rel.status;
+        if (rel.status == ZoneSelectionStatus::Matched && rel.selected.has_value()) {
+            has_release_zone = true;
+            release_snap = copy_selected_zone(*rel.selected);
+        }
+    }
+
+    const VoiceId new_id = allocate_voice_id();
+    std::optional<VoiceStealInfo> stolen;
+    const std::size_t slot_idx = acquire_slot(stolen);
+
+    VoiceSlot& slot = voices_[slot_idx];
+    slot = VoiceSlot{};
+    slot.active = true;
+    slot.voice_id = new_id;
+    slot.channel = channel;
+    slot.midi_key = midi_key;
+    slot.note_on_velocity = midi_velocity;
+    slot.sustain_deferred = false;
+    slot.has_release_zone = has_release_zone;
+    slot.is_one_shot = false;
+    slot.zone = primary_snap;
+    slot.release_zone = release_snap;
+    slot.stage_sample_pos = 0U;
+
+    if (compiled_adsr_.attack_samples > 0U) {
+        slot.stage = EnvelopeStage::Attack;
+        slot.envelope_level = 0.0F;
+    } else if (compiled_adsr_.decay_samples > 0U) {
+        slot.stage = EnvelopeStage::Decay;
+        slot.envelope_level = 1.0F;
+    } else {
+        slot.stage = EnvelopeStage::Sustain;
+        slot.envelope_level = compiled_adsr_.sustain_level;
+    }
+
+    return NoteOnResult{VoiceEventStatus::Ok, new_id, slot_idx, stolen, release_status};
+}
+
+NoteOnResult VoiceEngine::note_on(
+    const BoundedZoneSelector& selector,
+    const std::uint8_t channel,
+    const std::uint8_t midi_key,
+    const std::uint8_t midi_velocity,
+    const std::optional<ArticulationType> articulation_override) noexcept {
+    if (channel >= kMidiChannelCount || midi_key > 127U ||
+        midi_velocity == 0U || midi_velocity > 127U) {
+        return NoteOnResult{VoiceEventStatus::InvalidInput, 0U, 0U, std::nullopt, std::nullopt};
+    }
+
+    ArticulationType target_articulation = ArticulationType::Normal;
+    if (articulation_override.has_value()) {
+        if (*articulation_override != ArticulationType::Normal &&
+            *articulation_override != ArticulationType::Damper) {
+            return NoteOnResult{VoiceEventStatus::InvalidInput, 0U, 0U, std::nullopt, std::nullopt};
+        }
+        target_articulation = *articulation_override;
+    } else if (config_.use_damper_when_sustain_down && sustain_down_[channel]) {
+        target_articulation = ArticulationType::Damper;
+    }
+
+    const BoundedZoneSelectionResult primary = selector.select(midi_key, midi_velocity, target_articulation);
+    if (primary.status == ZoneSelectionStatus::NoMatch) {
+        return NoteOnResult{VoiceEventStatus::NoZoneMatch, 0U, 0U, std::nullopt, std::nullopt};
+    }
+    if (primary.status == ZoneSelectionStatus::Ambiguous) {
+        return NoteOnResult{VoiceEventStatus::AmbiguousZone, 0U, 0U, std::nullopt, std::nullopt};
+    }
+    if (primary.status != ZoneSelectionStatus::Matched || !primary.selected.has_value()) {
+        return NoteOnResult{VoiceEventStatus::InvalidInput, 0U, 0U, std::nullopt, std::nullopt};
+    }
+
+    if (voice_id_exhausted_) {
+        return NoteOnResult{VoiceEventStatus::VoiceIdExhausted, 0U, 0U, std::nullopt, std::nullopt};
+    }
+
+    const VoiceZoneSnapshot primary_snap = copy_selected_zone(*primary.selected);
+
+    bool has_release_zone = false;
+    VoiceZoneSnapshot release_snap{};
+    std::optional<ZoneSelectionStatus> release_status;
+
+    if (config_.trigger_release_articulation) {
+        const BoundedZoneSelectionResult rel =
             selector.select(midi_key, midi_velocity, ArticulationType::Release);
         release_status = rel.status;
         if (rel.status == ZoneSelectionStatus::Matched && rel.selected.has_value()) {

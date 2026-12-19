@@ -170,6 +170,15 @@ public:
         std::uint8_t midi_velocity,
         std::optional<ArticulationType> articulation_override = std::nullopt) noexcept;
 
+    /// Real-time safe overload using arena-backed BoundedZoneSelector.
+    /// (no allocation, no locks, bounded O(zones_at_key + max_voices)).
+    [[nodiscard]] NoteOnResult note_on(
+        const BoundedZoneSelector& selector,
+        std::uint8_t channel,
+        std::uint8_t midi_key,
+        std::uint8_t midi_velocity,
+        std::optional<ArticulationType> articulation_override = std::nullopt) noexcept;
+
     /// Real-time safe (no allocation, no locks, bounded O(max_voices)).
     [[nodiscard]] NoteOffResult note_off(
         std::uint8_t channel,
