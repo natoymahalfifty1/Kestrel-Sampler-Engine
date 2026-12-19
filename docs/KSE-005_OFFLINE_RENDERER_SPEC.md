@@ -1,6 +1,6 @@
 # KSE-005 Offline MIDI Renderer & Golden References Specification
 
-**Status:** Revised Proposal v4 (Design Only — awaiting independent review and acceptance)  
+**Status:** Revised Proposal v5 (Design Only — awaiting independent review and acceptance)  
 **Tracking Issue:** #5  
 **Base Commit:** `41ac9747e12179b9c7fc83be98747add423a1a92`  
 
@@ -8,7 +8,14 @@
 
 ## Resolution Matrix
 
-### Review #3 Findings
+### Review #4 Findings
+| Finding | Summary | Specification Section |
+|---|---|---|
+| R4-1 | Narrowed `divmod_u128_u64` to `0 < d <= 32,767,000,000` and removed incorrect `r_msb` branch | Section 3.2 |
+| R4-2 | Defined mono (`channel_count == 1`) combined loudness metrics and rejected `channel_count == 0` / `> 2` | Section 8.5 |
+| R4-3 | Defined host-independent IEEE-754 binary32 little-endian byte serialization (`std::bit_cast<uint32_t>`) | Sections 7 & 8.3 |
+
+### Review #3 Findings (Previously Resolved)
 | Finding | Summary | Specification Section |
 |---|---|---|
 | R3-1 | Forward-declared `SampleBankLoadResult` before `class SampleBank` | Section 8.2 |
@@ -124,12 +131,13 @@ KSE-005 defines a deterministic, platform-independent offline MIDI-to-WAV render
 
 ### 3.2 Portable C++20 Two-Limb 128-Bit Arithmetic
 Because C++20 has no standard 128-bit integer and `delta_ticks * 48000 * tempo_us` can reach `10^9 * 48000 * 16777215 ≈ 8.05e20` (exceeding `UINT64_MAX ≈ 1.84e19`), tick-to-frame conversion uses an explicit, standard C++20 two-limb unsigned integer:
+- `inline constexpr std::uint64_t kMaxTickToFrameDenominator = 32767000000ULL;` (`1,000,000 * 32,767`)
 - `struct UInt128 { std::uint64_t hi{0U}; std::uint64_t lo{0U}; };`
 - `struct DivModResult { std::uint64_t quotient{0U}; std::uint64_t remainder{0U}; };`
 - **Preconditions & overflow proof:**
-  - `divmod_u128_u64(n, d)` requires `d > 0` and `n.hi < d` (guaranteeing the quotient fits in `std::uint64_t`; if violated in any generic call, it must be caught before calling).
+  - `divmod_u128_u64(n, d)` is specialized strictly for KSE-005 tick-to-frame denominators: `0 < d && d <= kMaxTickToFrameDenominator` and `n.hi < d` (guaranteeing the quotient fits in `std::uint64_t`).
   - Within KSE-005 bounds: `delta_ticks <= 10^9`, `num = 48000 * tempo_us <= 8.053e11`, `carried_rem < den = 10^6 * ppqn <= 3.2767e10`. Thus `delta_ticks * num + carried_rem <= 8.053e20 < 2^70 << 2^128`, `n.hi <= 43,659 < 1,000,000 <= den`, and `quotient <= 8.053e14 < 2^50 << 2^64`.
-- **Loop invariant:** At the start and end of every bit iteration in `divmod_u128_u64`, `0 <= r < d`. Within KSE-005 bounds (`d <= 3.2767e10 < 2^35`), `2 * r + n_bit < 2^36 << 2^64`, so `r` always fits in 64 bits (`r_msb` is `false`), while the `r_msb` branch keeps the helper exact for arbitrary `d <= UINT64_MAX` when `n.hi < d`.
+- **Loop invariant:** At the start and end of every bit iteration in `divmod_u128_u64`, `0 <= r < d <= 32,767,000,000 < 2^35`. Therefore `2 * r + n_bit < 2^36 << 2^64`, so `(r << 1U) | n_bit` never overflows 64 bits and no 65-bit carry branch is needed.
 - **Portable pseudocode:**
   ```cpp
   UInt128 mul_u64(std::uint64_t a, std::uint64_t b) noexcept {
@@ -151,16 +159,16 @@ Because C++20 has no standard 128-bit integer and `delta_ticks * 48000 * tempo_u
       return {hi, lo};
   }
 
-  DivModResult divmod_u128_u64(UInt128 n, std::uint64_t d) noexcept { // d > 0
+  // Precondition: 0 < d <= kMaxTickToFrameDenominator && n.hi < d
+  DivModResult divmod_u128_u64(UInt128 n, std::uint64_t d) noexcept {
       std::uint64_t q = 0ULL, r = 0ULL;
       for (int bit = 127; bit >= 0; --bit) {
-          const bool r_msb = (r >> 63U) != 0U;
           const std::uint64_t n_bit = (bit >= 64) ? ((n.hi >> (bit - 64)) & 1ULL)
                                                   : ((n.lo >> bit) & 1ULL);
           r = (r << 1U) | n_bit;
           q <<= 1U;
-          if (r_msb || r >= d) {
-              r -= d; // unsigned wraparound subtraction is exact when r_msb is true
+          if (r >= d) {
+              r -= d;
               q |= 1ULL;
           }
       }
@@ -277,7 +285,8 @@ When `engine.slot_voice_id(i) != cursor[i].voice_id`:
 
 ## 7. Output WAV Format & Bounded-Block Streaming Writer (`include/kestrel/wav_writer.hpp`)
 
-- **Format:** Little-endian `RIFF`/`WAVE`, `WAVE_FORMAT_IEEE_FLOAT` (`0x0003`), `2` channels, `48,000 Hz`, `32-bit` float (`block_align = 8`, `byte_rate = 384,000`), verified round-trip compatible with KSE-002 `decode_wav_file()`.
+- **Format:** Little-endian `RIFF`/`WAVE`, `WAVE_FORMAT_IEEE_FLOAT` (`0x0003`), `2` channels, `48,000 Hz`, `32-bit` float (`block_align = 8`, `byte_rate = 384,000`), round-trip verified compatible with KSE-002 `decode_wav_file()`.
+- **Host-independent IEEE-754 binary32 little-endian serialization:** Requires `static_assert(std::numeric_limits<float>::is_iec559 && sizeof(float) == 4)`. Every `float` sample is serialized via `std::bit_cast<std::uint32_t>(sample)` and emitted as 4 little-endian bytes (`b0 = u & 0xFF`, `b1 = (u >> 8) & 0xFF`, `b2 = (u >> 16) & 0xFF`, `b3 = (u >> 24) & 0xFF`) into a staging byte buffer — never via raw native-memory pointer writes. All 44-byte RIFF/`fmt `/`data` header fields are likewise serialized explicitly in little-endian byte order.
 - **File rendering (`render_midi_to_wav_file`):** Uses `WavFloat32StreamWriter` to stream each `block_size` stereo float block directly to disk (working memory ~`1.5 KiB`, never allocating a full-song `AudioBuffer`), then seeks to finalize `riff_size` (offset 4) and `data_size` (offset 40). On any I/O error or `UINT32_MAX` RIFF size overflow, closes and deletes the partial file (`std::filesystem::remove`) and returns `RenderErrorCode::OutputWriteFailed` / `OutputTooLarge`.
 - **Buffer rendering (`render_midi_to_buffer`):** Enforces `max_buffer_render_frames` (default `14,400,000` frames = 5 minutes ≈ `115.2 MB`). Exceeding it returns `RenderErrorCode::MemoryBudgetExceeded`.
 
@@ -656,6 +665,7 @@ struct SpectralBandReport final {
 };
 
 struct RenderAnalysisReport final {
+    bool valid{false};
     std::uint32_t sample_rate{48000U};
     std::uint16_t channel_count{0U};
     std::uint64_t frame_count{0U};
@@ -676,13 +686,17 @@ struct RenderAnalysisReport final {
 
 } // namespace kestrel
 ```
-- **Combined Loudness Metrics (stereo L/R):**
-  - `combined.peak_linear = std::max(left.peak_linear, right.peak_linear)`
-  - `combined.rms_linear = std::sqrt(0.5 * (sum_sq_L + sum_sq_R) / frame_count)` (`0.0F` if `frame_count == 0`)
-  - `peak_dbfs = 20.0F * std::log10(std::max(peak_linear, 1.0e-7F))` (floored at `-144.0F`)
-  - `rms_dbfs = 20.0F * std::log10(std::max(rms_linear, 1.0e-7F))` (floored at `-144.0F`)
-  - `crest_factor_db = (rms_linear > 0.0F) ? (peak_dbfs - rms_dbfs) : 0.0F`
-  - `combined.clipped_sample_count = left.clipped_sample_count + right.clipped_sample_count` (`|x| > 1.0F`)
+- **Supported Channel Counts & Combined Loudness Metrics:**
+  - `channel_count == 0 || channel_count > 2 || sample_rate == 0`: **rejected** (`report.valid = false`, all metrics remain at zero/default `-144.0 dBFS`).
+  - `channel_count == 1` (mono): `left` holds channel 0 metrics, `right` remains default/zeroed, and `combined` **equals `left`** (`combined.rms_linear = std::sqrt(sum_sq_0 / frame_count)`, never divided by 2).
+  - `channel_count == 2` (stereo):
+    - `combined.peak_linear = std::max(left.peak_linear, right.peak_linear)`
+    - `combined.rms_linear = std::sqrt(0.5 * (sum_sq_L + sum_sq_R) / frame_count)` (`0.0F` if `frame_count == 0`)
+    - `combined.clipped_sample_count = left.clipped_sample_count + right.clipped_sample_count` (`|x| > 1.0F`)
+  - For both mono and stereo:
+    - `peak_dbfs = 20.0F * std::log10(std::max(peak_linear, 1.0e-7F))` (floored at `-144.0F`)
+    - `rms_dbfs = 20.0F * std::log10(std::max(rms_linear, 1.0e-7F))` (floored at `-144.0F`)
+    - `crest_factor_db = (rms_linear > 0.0F) ? (peak_dbfs - rms_dbfs) : 0.0F`
 - **FFT Normalization, Units & Spectral Centroid:** Radix-2 Cooley-Tukey FFT (`N = 4096`, `hop = 2048`) on the stereo mid signal `(L + R) * 0.5F` (or mono channel 0 if `channel_count == 1`). Each frame is multiplied by a Hann window `w[n] = 0.5 * (1 - cos(2*pi*n / (N-1)))` and scaled by coherent gain `2.0 / sum(w)` so a unit-amplitude sine wave yields `0.0 dBFS`. Let `P[k]` be the averaged squared magnitude at bin `k` (`1 <= k <= N/2`, `f_k = k * sample_rate / N`):
   - Band power sums `P[k]` for `f_k` in `[low_hz, high_hz)` with `energy_dbfs = 10 * log10(max(energy_linear, 1e-14))`.
   - `spectral_centroid_hz = (sum_{k=1}^{N/2} f_k * P[k]) / (sum_{k=1}^{N/2} P[k])` (excluding DC bin `k = 0`; `0.0` if total power `<= 1.0e-20`).
