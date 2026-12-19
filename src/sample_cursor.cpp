@@ -107,7 +107,8 @@ PlaybackErrorCode initialize_sample_cursor(
         static_cast<double>(snapshot.zone.semitone_offset) +
         static_cast<double>(snapshot.zone.tuning_cents) / 100.0;
     const double phase_increment =
-        (static_cast<double>(asset->sample_rate) / kOfflineOutputSampleRate) *
+        (static_cast<double>(asset->sample_rate) /
+         static_cast<double>(kOfflineOutputSampleRate)) *
         std::exp2(semitones / 12.0);
     const float linear_gain = std::pow(
         10.0F, (snapshot.zone.zone_gain_db + snapshot.zone.group_gain_db) / 20.0F);
@@ -135,7 +136,7 @@ PlaybackErrorCode render_active_voices_block(
     const std::span<float> envelope_scratch,
     const std::span<float> out_left,
     const std::span<float> out_right) noexcept {
-    if (engine.sample_rate() != kOfflineOutputSampleRate) {
+    if (engine.sample_rate() != static_cast<double>(kOfflineOutputSampleRate)) {
         return PlaybackErrorCode::UnsupportedSampleRate;
     }
 

@@ -1,0 +1,480 @@
+#include "kestrel/offline_renderer.hpp"
+
+#include "kestrel/audio_buffer.hpp"
+#include "kestrel/instrument_manifest.hpp"
+#include "kestrel/midi_file.hpp"
+#include "kestrel/sample_bank.hpp"
+#include "kestrel/wav_reader.hpp"
+
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+void require(const bool condition, const char* message) {
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+void require_near(const double actual, const double expected, const double tol, const char* message) {
+    if (!(std::fabs(actual - expected) <= tol)) {
+        throw std::runtime_error(
+            std::string(message) + " (actual=" + std::to_string(actual) +
+            ", expected=" + std::to_string(expected) + ")");
+    }
+}
+
+struct TempDir final {
+    std::filesystem::path path;
+
+    explicit TempDir(const char* name) {
+        path = std::filesystem::temp_directory_path() / name;
+        std::filesystem::remove_all(path);
+        std::filesystem::create_directories(path);
+    }
+
+    ~TempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
+void append_u16_le(std::vector<std::uint8_t>& out, const std::uint16_t v) {
+    out.push_back(static_cast<std::uint8_t>(v & 0xFFU));
+    out.push_back(static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
+}
+
+void append_u32_le(std::vector<std::uint8_t>& out, const std::uint32_t v) {
+    out.push_back(static_cast<std::uint8_t>(v & 0xFFU));
+    out.push_back(static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
+    out.push_back(static_cast<std::uint8_t>((v >> 16U) & 0xFFU));
+    out.push_back(static_cast<std::uint8_t>((v >> 24U) & 0xFFU));
+}
+
+void write_float32_wav(
+    const std::filesystem::path& file_path,
+    const std::uint32_t sample_rate,
+    const std::uint16_t channels,
+    const std::vector<float>& interleaved_samples) {
+    const std::uint32_t frame_count =
+        static_cast<std::uint32_t>(interleaved_samples.size() / channels);
+    const std::uint32_t data_bytes =
+        static_cast<std::uint32_t>(interleaved_samples.size() * 4U);
+    const std::uint32_t block_align = static_cast<std::uint32_t>(channels) * 4U;
+    const std::uint32_t byte_rate = sample_rate * block_align;
+    const std::uint32_t riff_size = 48U + data_bytes;
+
+    std::vector<std::uint8_t> bytes;
+    bytes.reserve(56U + data_bytes);
+    bytes.insert(bytes.end(), {'R', 'I', 'F', 'F'});
+    append_u32_le(bytes, riff_size);
+    bytes.insert(bytes.end(), {'W', 'A', 'V', 'E'});
+    bytes.insert(bytes.end(), {'f', 'm', 't', ' '});
+    append_u32_le(bytes, 16U);
+    append_u16_le(bytes, 0x0003U);
+    append_u16_le(bytes, channels);
+    append_u32_le(bytes, sample_rate);
+    append_u32_le(bytes, byte_rate);
+    append_u16_le(bytes, static_cast<std::uint16_t>(block_align));
+    append_u16_le(bytes, 32U);
+    bytes.insert(bytes.end(), {'f', 'a', 'c', 't'});
+    append_u32_le(bytes, 4U);
+    append_u32_le(bytes, frame_count);
+    bytes.insert(bytes.end(), {'d', 'a', 't', 'a'});
+    append_u32_le(bytes, data_bytes);
+    for (const float s : interleaved_samples) {
+        append_u32_le(bytes, std::bit_cast<std::uint32_t>(s));
+    }
+
+    std::ofstream ofs(file_path, std::ios::binary | std::ios::trunc);
+    require(ofs.good(), "failed to open temp WAV file");
+    ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    require(ofs.good(), "failed to write temp WAV file");
+}
+
+kestrel::InstrumentManifest make_manifest(
+    const std::string& id,
+    std::vector<kestrel::GroupDefinition> groups,
+    std::vector<kestrel::ZoneDefinition> zones) {
+    kestrel::InstrumentManifest manifest;
+    manifest.schema_version = 1U;
+    manifest.instrument.id = id;
+    manifest.groups = std::move(groups);
+    manifest.zones = std::move(zones);
+    return manifest;
+}
+
+kestrel::GroupDefinition make_group(
+    const std::string& id,
+    const kestrel::ArticulationType art = kestrel::ArticulationType::Normal,
+    const float gain_db = 0.0F,
+    const float pan = 0.0F) {
+    kestrel::GroupDefinition group;
+    group.id = id;
+    group.name = id;
+    group.articulation = art;
+    group.gain_db = gain_db;
+    group.pan = pan;
+    return group;
+}
+
+kestrel::ZoneDefinition make_zone(
+    const std::string& id,
+    const std::string& group_id,
+    const std::string& sample_path,
+    const std::uint8_t key_low,
+    const std::uint8_t key_high,
+    const std::uint8_t root_key,
+    const std::uint8_t vel_low = 1U,
+    const std::uint8_t vel_high = 127U) {
+    kestrel::ZoneDefinition zone;
+    zone.id = id;
+    zone.group_id = group_id;
+    zone.sample_path = sample_path;
+    zone.key_low = key_low;
+    zone.key_high = key_high;
+    zone.root_key = root_key;
+    zone.velocity_low = vel_low;
+    zone.velocity_high = vel_high;
+    return zone;
+}
+
+kestrel::MidiSequence make_midi(
+    const std::uint16_t ppqn,
+    const std::uint64_t end_tick,
+    std::vector<kestrel::MidiEvent> events,
+    const std::uint32_t tempo_us = 500000U) {
+    kestrel::MidiSequence seq;
+    seq.ppqn = ppqn;
+    seq.end_tick = end_tick;
+    seq.tempo_events = {kestrel::MidiTempoEvent{0U, tempo_us}};
+    seq.events = std::move(events);
+    return seq;
+}
+
+kestrel::MidiEvent note_on(
+    const std::uint64_t tick,
+    const std::uint8_t ch,
+    const std::uint8_t key,
+    const std::uint8_t vel,
+    const std::uint64_t seq = 0U) {
+    return kestrel::MidiEvent{tick, 0U, seq, kestrel::MidiEventType::NoteOn, ch, key, vel};
+}
+
+kestrel::MidiEvent note_off(
+    const std::uint64_t tick,
+    const std::uint8_t ch,
+    const std::uint8_t key,
+    const std::uint64_t seq = 0U) {
+    return kestrel::MidiEvent{tick, 0U, seq, kestrel::MidiEventType::NoteOff, ch, key, 0U};
+}
+
+kestrel::MidiEvent cc64(
+    const std::uint64_t tick,
+    const std::uint8_t ch,
+    const std::uint8_t val,
+    const std::uint64_t seq = 0U) {
+    return kestrel::MidiEvent{tick, 0U, seq, kestrel::MidiEventType::SustainPedal, ch, 64U, val};
+}
+
+void test_config_and_mismatch(const std::filesystem::path& root) {
+    write_float32_wav(root / "c.wav", 48000U, 1U, {0.5F, 0.5F});
+    const auto m = make_manifest("inst-cfg", {make_group("g")}, {make_zone("z", "g", "c.wav", 60U, 60U, 60U)});
+    const auto bank = kestrel::load_sample_bank(m, root);
+    require(bank.ok(), "load_sample_bank failed");
+    const auto midi = make_midi(480U, 10U, {});
+
+    auto bad_cfg = kestrel::OfflineRenderConfig{};
+    bad_cfg.voice_config.sample_rate = 44100.0;
+    require(
+        kestrel::render_midi_to_buffer(m, *bank.bank, midi, bad_cfg).error.code ==
+            kestrel::RenderErrorCode::InvalidConfig,
+        "44.1 kHz config must fail");
+
+    bad_cfg = {};
+    bad_cfg.block_size = 0U;
+    require(
+        kestrel::render_midi_to_buffer(m, *bank.bank, midi, bad_cfg).error.code ==
+            kestrel::RenderErrorCode::InvalidConfig,
+        "block_size=0 must fail");
+
+    bad_cfg = {};
+    bad_cfg.block_size = kestrel::kMaxRenderBlockSize + 1U;
+    require(
+        kestrel::render_midi_to_buffer(m, *bank.bank, midi, bad_cfg).error.code ==
+            kestrel::RenderErrorCode::InvalidConfig,
+        "block_size>max must fail");
+
+    bad_cfg = {};
+    bad_cfg.max_render_frames = kestrel::kMaxRenderFrames + 1U;
+    require(
+        kestrel::render_midi_to_buffer(m, *bank.bank, midi, bad_cfg).error.code ==
+            kestrel::RenderErrorCode::InvalidConfig,
+        "max_render_frames>max must fail");
+
+    bad_cfg = {};
+    bad_cfg.max_buffer_render_frames = kestrel::kMaxBufferRenderFrames + 1U;
+    require(
+        kestrel::render_midi_to_buffer(m, *bank.bank, midi, bad_cfg).error.code ==
+            kestrel::RenderErrorCode::InvalidConfig,
+        "max_buffer_render_frames>max must fail");
+
+    bad_cfg = {};
+    bad_cfg.max_tail_frames = kestrel::kMaxTailFrames + 1U;
+    require(
+        kestrel::render_midi_to_buffer(m, *bank.bank, midi, bad_cfg).error.code ==
+            kestrel::RenderErrorCode::InvalidConfig,
+        "max_tail_frames>max must fail");
+
+    // SampleBank / manifest mismatch
+    const auto other_m = make_manifest("other-id", {make_group("g")}, {make_zone("z", "g", "c.wav", 60U, 60U, 60U)});
+    require(
+        kestrel::render_midi_to_buffer(other_m, *bank.bank, midi).error.code ==
+            kestrel::RenderErrorCode::SampleBankMismatch,
+        "mismatched manifest must fail with SampleBankMismatch");
+}
+
+void test_scheduling_velocity_pan_pitch_and_loop(const std::filesystem::path& root) {
+    // Soft layer = 0.25F, loud layer = 0.75F, stereo unity = (0.5F, -0.25F), 24 kHz ramp = [0,1,2,3]
+    write_float32_wav(root / "soft.wav", 48000U, 1U, {0.25F, 0.25F, 0.25F, 0.25F});
+    write_float32_wav(root / "loud.wav", 48000U, 1U, {0.75F, 0.75F, 0.75F, 0.75F});
+    write_float32_wav(root / "stereo.wav", 48000U, 2U, {0.5F, -0.25F, 0.5F, -0.25F});
+    write_float32_wav(root / "ramp24.wav", 24000U, 1U, {0.0F, 1.0F, 2.0F, 3.0F});
+
+    auto z_soft = make_zone("zs", "gn", "soft.wav", 60U, 60U, 60U, 1U, 64U);
+    auto z_loud = make_zone("zl", "gn", "loud.wav", 60U, 60U, 60U, 65U, 127U);
+    auto z_st = make_zone("zst", "gn", "stereo.wav", 62U, 62U, 62U);
+    auto z_ramp = make_zone("zr", "gn", "ramp24.wav", 64U, 64U, 64U);
+    z_ramp.loop.enabled = true;
+    z_ramp.loop.start_frame = 0U;
+    z_ramp.loop.end_frame = 4U;
+
+    const auto m = make_manifest(
+        "inst-core", {make_group("gn")}, {z_soft, z_loud, z_st, z_ramp});
+    const auto bank = kestrel::load_sample_bank(m, root);
+    require(bank.ok(), "core fixture bank failed");
+
+    // PPQN=480, tempo=480,000 us => 1 tick = 48 frames exactly!
+    const auto midi = make_midi(
+        480U,
+        4U, // 4 ticks = 192 frames
+        {
+            note_on(0U, 0U, 60U, 50U, 0U),  // soft layer at frame 0
+            note_off(1U, 0U, 60U, 1U),       // off at frame 48
+            note_on(1U, 0U, 60U, 100U, 2U),  // loud layer at frame 48 (same-tick NoteOff->NoteOn)
+            note_off(2U, 0U, 60U, 3U),       // off at frame 96
+            note_on(2U, 0U, 62U, 100U, 4U),  // stereo unity at frame 96
+            note_off(3U, 0U, 62U, 5U),       // off at frame 144
+            note_on(3U, 0U, 64U, 100U, 6U),  // looping 24 kHz ramp at frame 144
+        },
+        480000U);
+
+    kestrel::OfflineRenderConfig cfg{};
+    cfg.block_size = 16U;
+    cfg.max_tail_frames = 10U;
+    cfg.voice_config.sample_rate = 48000.0;
+    cfg.voice_config.max_voices = 8U;
+    cfg.voice_config.default_envelope = {.attack_ms = 0.0F, .decay_ms = 0.0F, .sustain_level = 1.0F, .release_ms = 0.0F};
+
+    const auto buf_res = kestrel::render_midi_to_buffer(m, *bank.bank, midi, cfg);
+    require(buf_res.ok(), "render_midi_to_buffer failed");
+    require(buf_res.report->eot_frame == 192U, "eot_frame must be 192");
+
+    const double pan_c = std::sqrt(0.5);
+    require_near(buf_res.buffer->sample(0U, 0U), 0.25 * pan_c, 1e-6, "soft velocity zone mismatch");
+    require_near(buf_res.buffer->sample(0U, 48U), 0.75 * pan_c, 1e-6, "loud velocity zone mismatch");
+    require_near(buf_res.buffer->sample(0U, 96U), 0.5, 1e-6, "stereo L unity mismatch");
+    require_near(buf_res.buffer->sample(1U, 96U), -0.25, 1e-6, "stereo R unity mismatch");
+    // 24 kHz ramp at root key (phase_increment = 0.5): 144->0.0, 145->0.5, 146->1.0
+    require_near(buf_res.buffer->sample(0U, 144U), 0.0, 1e-6, "ramp frame 144 mismatch");
+    require_near(buf_res.buffer->sample(0U, 145U), 0.5 * pan_c, 1e-6, "ramp frame 145 mismatch");
+    require_near(buf_res.buffer->sample(0U, 146U), 1.0 * pan_c, 1e-6, "ramp frame 146 mismatch");
+
+    // Bit-exact repeat-render determinism
+    const auto buf_res2 = kestrel::render_midi_to_buffer(m, *bank.bank, midi, cfg);
+    require(buf_res2.ok(), "repeat render failed");
+    require(buf_res.buffer->frame_count() == buf_res2.buffer->frame_count(), "repeat frame count mismatch");
+    for (std::size_t f = 0U; f < buf_res.buffer->frame_count(); ++f) {
+        require(
+            std::bit_cast<std::uint32_t>(buf_res.buffer->sample(0U, f)) ==
+                std::bit_cast<std::uint32_t>(buf_res2.buffer->sample(0U, f)),
+            "repeat render L must be bit-exact");
+        require(
+            std::bit_cast<std::uint32_t>(buf_res.buffer->sample(1U, f)) ==
+                std::bit_cast<std::uint32_t>(buf_res2.buffer->sample(1U, f)),
+            "repeat render R must be bit-exact");
+    }
+
+    // Streaming WAV file matches in-memory buffer bit-for-bit after KSE-002 decode round-trip!
+    const std::filesystem::path wav_out = root / "core.wav";
+    const auto file_res = kestrel::render_midi_to_wav_file(m, *bank.bank, midi, wav_out, cfg);
+    require(file_res.ok(), "render_midi_to_wav_file failed");
+    require(file_res.report->rendered_frames == buf_res.report->rendered_frames,
+            "file rendered_frames must match buffer");
+
+    const auto decoded = kestrel::decode_wav_file(wav_out);
+    require(decoded.ok(), "decode_wav_file round-trip failed");
+    require(decoded.metadata->frame_count == buf_res.buffer->frame_count(), "WAV frame_count mismatch");
+    for (std::size_t f = 0U; f < buf_res.buffer->frame_count(); ++f) {
+        require(
+            std::bit_cast<std::uint32_t>(decoded.buffer->sample(0U, f)) ==
+                std::bit_cast<std::uint32_t>(buf_res.buffer->sample(0U, f)),
+            "WAV L must be bit-identical to buffer render");
+        require(
+            std::bit_cast<std::uint32_t>(decoded.buffer->sample(1U, f)) ==
+                std::bit_cast<std::uint32_t>(buf_res.buffer->sample(1U, f)),
+            "WAV R must be bit-identical to buffer render");
+    }
+}
+
+void test_sustain_eot_release_articulation_and_stealing(const std::filesystem::path& root) {
+    write_float32_wav(root / "main.wav", 48000U, 1U, {0.4F, 0.4F, 0.4F, 0.4F});
+    write_float32_wav(root / "rel.wav", 48000U, 1U, {-0.6F, -0.6F, -0.6F, -0.6F});
+
+    auto zm = make_zone("zm", "gm", "main.wav", 60U, 60U, 60U);
+    zm.loop.enabled = true;
+    zm.loop.start_frame = 0U;
+    zm.loop.end_frame = 4U;
+    auto zr = make_zone("zr", "gr", "rel.wav", 60U, 60U, 60U);
+    zr.loop.enabled = true;
+    zr.loop.start_frame = 0U;
+    zr.loop.end_frame = 4U;
+
+    const auto m = make_manifest(
+        "inst-eot",
+        {make_group("gm", kestrel::ArticulationType::Normal),
+         make_group("gr", kestrel::ArticulationType::Release)},
+        {zm, zr});
+    const auto bank = kestrel::load_sample_bank(m, root);
+    require(bank.ok(), "EOT fixture bank failed");
+
+    // Hold CC64 down at tick 0, note_on at tick 0, note_off at tick 1 (deferred by sustain!).
+    // EOT at tick 2 (96 frames) releases sustain and spawns one-shot Release-articulation voice!
+    const auto midi = make_midi(
+        480U,
+        2U,
+        {
+            cc64(0U, 0U, 127U, 0U),
+            note_on(0U, 0U, 60U, 100U, 1U),
+            note_off(1U, 0U, 60U, 2U),
+        },
+        480000U);
+
+    kestrel::OfflineRenderConfig cfg{};
+    cfg.block_size = 32U;
+    cfg.max_tail_frames = 200U;
+    cfg.voice_config.sample_rate = 48000.0;
+    cfg.voice_config.max_voices = 4U;
+    cfg.voice_config.trigger_release_articulation = true;
+    cfg.voice_config.default_envelope = {.attack_ms = 0.0F, .decay_ms = 0.0F, .sustain_level = 1.0F, .release_ms = 0.0F};
+    cfg.voice_config.release_articulation_envelope = {.attack_ms = 0.0F, .release_ms = 1.0F}; // 48 frames
+
+    const auto res = kestrel::render_midi_to_buffer(m, *bank.bank, midi, cfg);
+    require(res.ok(), "EOT release-articulation render failed");
+    require(res.report->eot_frame == 96U, "EOT frame mismatch");
+    require(res.report->tail_frames >= 48U && res.report->tail_frames <= 64U,
+            "expected 48-frame one-shot release tail rounded up to block boundary (32)");
+    // Before EOT, main voice is positive. After EOT, negative release-articulation voice plays for 48 frames.
+    require(res.buffer->sample(0U, 50U) > 0.0F, "sustain-deferred main voice must stay active before EOT");
+    require(res.buffer->sample(0U, 96U) < 0.0F, "release-articulation voice must trigger at EOT");
+    require(res.buffer->sample(0U, 96U + 46U) < 0.0F, "release-articulation voice must still be audible before end");
+    require(res.buffer->sample(0U, 96U + 47U) == 0.0F, "release-articulation voice must reach zero at frame 48");
+    require(res.buffer->sample(0U, 96U + 48U) == 0.0F, "tail after Idle must be silent");
+
+    // Overlapping polyphony & hard-cut voice stealing
+    const auto steal_midi = make_midi(
+        480U,
+        1U,
+        {
+            note_on(0U, 0U, 60U, 100U, 0U),
+            note_on(0U, 0U, 60U, 100U, 1U),
+            note_on(0U, 0U, 60U, 100U, 2U),
+        },
+        480000U);
+    cfg.voice_config.max_voices = 2U;
+    cfg.voice_config.trigger_release_articulation = false;
+    const auto steal_res = kestrel::render_midi_to_buffer(m, *bank.bank, steal_midi, cfg);
+    require(steal_res.ok(), "voice steal render failed");
+    require(steal_res.report->peak_active_voices == 2U, "peak_active_voices must cap at 2");
+    require(steal_res.report->stolen_voice_count == 1U, "expected 1 stolen voice");
+}
+
+void test_limits_nonfinite_and_cleanup(const std::filesystem::path& root) {
+    write_float32_wav(root / "one.wav", 48000U, 1U, {1.0F, 1.0F});
+    auto z = make_zone("z", "g", "one.wav", 60U, 60U, 60U);
+    z.gain_db = 760.0F; // 6 voices overflow float32 -> NonFiniteOutput
+    const auto m = make_manifest("inst-lim", {make_group("g")}, {z});
+    const auto bank = kestrel::load_sample_bank(m, root);
+    require(bank.ok(), "limits fixture bank failed");
+
+    // DurationLimitExceeded
+    kestrel::OfflineRenderConfig cfg{};
+    cfg.max_render_frames = 10U;
+    cfg.voice_config.sample_rate = 48000.0;
+    const auto long_midi = make_midi(480U, 10U, {}, 480000U); // 480 frames > 10
+    require(
+        kestrel::render_midi_to_buffer(m, *bank.bank, long_midi, cfg).error.code ==
+            kestrel::RenderErrorCode::DurationLimitExceeded,
+        "expected DurationLimitExceeded");
+
+    // MemoryBudgetExceeded for in-memory buffer render
+    cfg = {};
+    cfg.max_buffer_render_frames = 10U;
+    cfg.voice_config.sample_rate = 48000.0;
+    const auto buf_lim_midi = make_midi(480U, 1U, {}, 480000U); // 48 frames > 10
+    require(
+        kestrel::render_midi_to_buffer(m, *bank.bank, buf_lim_midi, cfg).error.code ==
+            kestrel::RenderErrorCode::MemoryBudgetExceeded,
+        "expected MemoryBudgetExceeded");
+
+    // NonFiniteOutput removes partial WAV file
+    cfg = {};
+    cfg.block_size = 4U;
+    cfg.max_tail_frames = 0U;
+    cfg.voice_config.sample_rate = 48000.0;
+    cfg.voice_config.max_voices = 6U;
+    cfg.voice_config.default_envelope = {.attack_ms = 0.0F, .decay_ms = 0.0F, .sustain_level = 1.0F, .release_ms = 0.0F};
+    std::vector<kestrel::MidiEvent> six;
+    for (std::uint64_t i = 0U; i < 6U; ++i) {
+        six.push_back(note_on(0U, 0U, 60U, 100U, i));
+    }
+    const auto ovf_midi = make_midi(480U, 1U, std::move(six), 480000U);
+    const std::filesystem::path ovf_path = root / "overflow.wav";
+    const auto ovf_res = kestrel::render_midi_to_wav_file(m, *bank.bank, ovf_midi, ovf_path, cfg);
+    require(ovf_res.error.code == kestrel::RenderErrorCode::NonFiniteOutput,
+            "expected NonFiniteOutput on 6-voice float32 sum overflow");
+    require(!std::filesystem::exists(ovf_path), "partial WAV file must be removed on NonFiniteOutput");
+
+    // Missing output directory -> OutputWriteFailed
+    const std::filesystem::path bad_path = root / "no_such_dir" / "out.wav";
+    const auto bad_res = kestrel::render_midi_to_wav_file(m, *bank.bank, make_midi(480U, 1U, {}, 480000U), bad_path, cfg);
+    require(bad_res.error.code == kestrel::RenderErrorCode::OutputWriteFailed,
+            "expected OutputWriteFailed for missing directory");
+}
+
+} // namespace
+
+int main() {
+    try {
+        TempDir tmp("kestrel-offline-renderer-tests");
+        test_config_and_mismatch(tmp.path);
+        test_scheduling_velocity_pan_pitch_and_loop(tmp.path);
+        test_sustain_eot_release_articulation_and_stealing(tmp.path);
+        test_limits_nonfinite_and_cleanup(tmp.path);
+        std::cout << "kestrel_offline_renderer_tests: all tests passed\n";
+        return 0;
+    } catch (const std::exception& ex) {
+        std::cerr << "kestrel_offline_renderer_tests FAILED: " << ex.what() << "\n";
+        return 1;
+    }
+}

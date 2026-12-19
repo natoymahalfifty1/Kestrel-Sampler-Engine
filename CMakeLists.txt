@@ -14,6 +14,7 @@ add_library(kestrel_core
     src/json_parser.cpp
     src/midi_file.cpp
     src/midi_scheduler.cpp
+    src/offline_renderer.cpp
     src/sample_bank.cpp
     src/sample_cursor.cpp
     src/voice_engine.cpp
@@ -173,4 +174,16 @@ if(KESTREL_BUILD_TESTS)
         target_compile_options(kestrel_wav_writer_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
     add_test(NAME kestrel_wav_writer_tests COMMAND kestrel_wav_writer_tests)
+
+    add_executable(kestrel_offline_renderer_tests
+        tests/offline_renderer_tests.cpp
+    )
+    target_link_libraries(kestrel_offline_renderer_tests PRIVATE kestrel_core)
+    target_compile_features(kestrel_offline_renderer_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(kestrel_offline_renderer_tests PRIVATE /W4 /WX /permissive-)
+    else()
+        target_compile_options(kestrel_offline_renderer_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME kestrel_offline_renderer_tests COMMAND kestrel_offline_renderer_tests)
 endif()
