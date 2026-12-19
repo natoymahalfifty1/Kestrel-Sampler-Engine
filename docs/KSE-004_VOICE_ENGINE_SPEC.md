@@ -1,6 +1,6 @@
 # KSE-004 Polyphonic Voice Engine & Note Lifecycle Specification
 
-**Status:** Revised Proposal v2 (Design Only — awaiting independent review and acceptance)  
+**Status:** Revised Proposal v3 (Design Only — awaiting independent review and acceptance)  
 **Tracking Issue:** #4  
 **Base Commit:** `b6f18045f417d5fa3222311696dc52a2085a744a`  
 
@@ -89,13 +89,20 @@ struct EnvelopeParameters final {
     float release_ms{10.0F};   // finite, [0.0, kMaxEnvelopeStageMs]
 };
 
+/// Dedicated finite one-shot envelope for internally spawned auxiliary Release voices.
+/// Never enters Decay or Sustain; guaranteed to reach Idle without a MIDI note_off.
+struct OneShotEnvelopeParameters final {
+    float attack_ms{0.0F};   // finite, [0.0, kMaxEnvelopeStageMs]
+    float release_ms{10.0F}; // finite, [0.0, kMaxEnvelopeStageMs]
+};
+
 struct VoiceEngineConfig final {
     double sample_rate{48000.0};                  // finite, [kMinVoiceSampleRate, kMaxVoiceSampleRate]
     std::size_t max_voices{kDefaultMaxVoices};    // [1, kMaxConfiguredVoices]
     EnvelopeParameters default_envelope{};
     bool use_damper_when_sustain_down{false};
     bool trigger_release_articulation{false};
-    EnvelopeParameters release_articulation_envelope{};
+    OneShotEnvelopeParameters release_articulation_envelope{};
 };
 
 struct VoiceEngineError final {
@@ -177,9 +184,19 @@ struct VoiceSnapshot final {
     std::uint8_t note_on_velocity{0U};
     bool sustain_deferred{false};
     bool has_release_zone{false};
+    bool is_one_shot{false};
     EnvelopeStage stage{EnvelopeStage::Idle};
     float envelope_level{0.0F};
     VoiceZoneSnapshot zone{};
+};
+
+/// Internal bounded POD record stored in preallocated pending_releases_ during pedal-up
+/// and passed directly to the shared spawn helper for both note_off() and set_sustain().
+struct PendingRelease final {
+    std::uint8_t channel{0U};
+    std::uint8_t midi_key{0U};
+    std::uint8_t note_on_velocity{0U};
+    VoiceZoneSnapshot release_zone{};
 };
 
 struct VoiceEngineCreateResult;
@@ -319,14 +336,25 @@ struct VoiceEngineCreateResult final {
   - `note_off(0, 60)` -> matches Voice 2.
   - `note_off(0, 60)` -> no candidate; returns `status = Ok`, `released_voice_id = 0`.
 
-### 3.4 Release-Articulation Trigger Contract
+### 3.4 Release-Articulation Trigger & Finite One-Shot Lifecycle
 - **Preselection at `note_on`:** When `config.trigger_release_articulation == true` and the resolved `note_on` articulation is `Normal` or `Damper`, `note_on` synchronously calls:
   `selector.select(midi_key, midi_velocity, ArticulationType::Release)`
   using the original positive `note_on` velocity (`1..127`).
 - **Matched Release zone:** Copied into `slot.release_zone` (`slot.has_release_zone = true`).
 - **Missing or ambiguous Release zone:** Sets `slot.has_release_zone = false`, records the selector status in `NoteOnResult::release_zone_status`, and suppresses only the auxiliary Release voice. The main voice still triggers and runs its normal Release envelope later.
 - **No selector dependency after `note_on`:** Neither `note_off()` nor `set_sustain()` accepts or stores a `ZoneSelector*`.
-- **Non-recursion & note-off exclusion:** Any voice with `zone.articulation == ArticulationType::Release` always sets `has_release_zone = false`, uses `config.release_articulation_envelope`, and is excluded from `note_off` candidate matching.
+- **Finite one-shot lifetime (never enters `Sustain`):**
+  - Auxiliary Release voices use `OneShotEnvelopeParameters` (`attack_ms`, `release_ms`), converted once in `create()` to `attack_samples` and `release_samples` using the same `llround` rule and `kMaxEnvelopeStageSamples` cap (zero-after-rounding applies identically).
+  - **On spawn:**
+    - If `attack_samples > 0`: enter `Attack` (`pos = 0`, `level = 0.0F`, `is_one_shot = true`).
+    - Else if `release_samples > 0`: enter `Release` directly (`pos = 0`, `release_start_level = 1.0F`, `level = 1.0F`, `is_one_shot = true`).
+    - Else (`attack_samples == 0 && release_samples == 0`): the one-shot has zero duration and completes immediately without occupying a slot or consuming a `VoiceId` (`release_trigger_voice_id = std::nullopt`, `release_trigger_spawned_count` not incremented).
+  - **On `Attack` completion (`pos == attack_samples`):**
+    - If `release_samples > 0`: reset `pos = 0`, set `release_start_level = 1.0F`, `level = 1.0F`, enter `Release` (counts down linearly to `0.0F` and frees the slot to `Idle`).
+    - Else (`release_samples == 0`): immediately transition to `Idle` (`level = 0.0F`, `active = false`).
+  - **Large-frame `advance(frames)`:** At most **2** stage transitions (`Attack -> Release -> Idle`), overflow-safe even for `frames == UINT64_MAX`, with zero reliance on any sample renderer or MIDI `note_off`.
+- **Non-recursion & note-off exclusion:** Auxiliary Release voices always have `zone.articulation == ArticulationType::Release`, `has_release_zone = false`, `is_one_shot = true`, and are excluded from `note_off` candidate matching.
+- **Note on `channel_all_notes_off` / `all_notes_off` / `panic`:** One-shot Release voices already have a finite countdown, so `channel_all_notes_off` and `all_notes_off` leave them undisturbed (and they remain Tier 0 stealable). `panic()` immediately resets them to `Idle`.
 
 ### 3.5 Voice-Zone Snapshot & Lifetime Contract
 - `VoiceZoneSnapshot` (listed field-by-field in Section 2) copies only bounded scalar/enum values; `std::optional` fields are flattened into explicit `bool has_*` + value fields.
@@ -368,7 +396,7 @@ struct VoiceEngineCreateResult final {
   - Clears `sustain_down` on the affected channel(s).
   - Does **NOT** spawn auxiliary `Release`-articulation voices (keeps bulk cleanup single-pass, avoids steal cascades, and never depends on `VoiceId` availability).
   - Target set: every active voice on affected channel(s) with `stage != Idle && stage != Release && zone.articulation != ArticulationType::Release` (**includes** both held and previously `sustain_deferred` voices). Clears `sustain_deferred` and triggers normal `Release` (or immediate `Idle` if `release_samples == 0`).
-  - Existing `Release`-articulation voices continue running their `release_articulation_envelope` undisturbed.
+  - Existing auxiliary one-shot `Release` voices already have a finite countdown and continue running their `OneShotEnvelopeParameters` undisturbed.
   - `affected_count`: exact count of voices transitioned into `Release` (or immediate `Idle`).
 - **`panic()`:**
   - Clears `sustain_down[0..15] = false`.
@@ -380,12 +408,15 @@ struct VoiceEngineCreateResult final {
 ### 3.9 Articulation Policy Boundaries
 - **Observed vs. engine policy:** Separate `Normal`, `Damper`, and `Release` groups are observed requirements from `docs/FORENSIC_FINDINGS.md` and `docs/KSP_BEHAVIOR_MAP.md`. Exact Kontakt/KSP trigger rules are not inferred or copied.
 - **`use_damper_when_sustain_down` (default `false`):** Applies **only to new `note_on` events** received while `sustain_down[channel] == true`. Never modifies existing voices.
-- **`articulation_override` precedence:**
-  1. If `articulation_override.has_value()`: allows `Normal`, `Damper`, `Release`. Rejects `RoundRobin` and invalid cast enum values with `VoiceEventStatus::InvalidInput`.
+- **`articulation_override` precedence & allowed values:**
+  1. If `articulation_override.has_value()`:
+     - **Allowed:** `ArticulationType::Normal` and `ArticulationType::Damper` **only**.
+     - **Rejected with `VoiceEventStatus::InvalidInput`:** `ArticulationType::Release` (reserved strictly for internally spawned one-shot Release voices), `ArticulationType::RoundRobin`, and any unsupported/cast enum value. Never silently mapped to `Normal`.
+     - On rejection, `note_on()` returns immediately: **no primary `ZoneSelector::select` call, no Release preselection lookup, no `VoiceId` consumption, no steal, and no state mutation**.
   2. Else if `config.use_damper_when_sustain_down && sustain_down[channel]`: `Damper`.
   3. Else: `Normal`.
 
-### 3.10 Voice-Steal Comparison & Release-Trigger Ordering
+### 3.10 Voice-Steal Comparison, `PendingRelease` & Release-Trigger Ordering
 - **Steal total order (lower key = stolen first):**
   1. Tier 0: `stage == EnvelopeStage::Release`
   2. Tier 1: `sustain_deferred == true`
@@ -393,12 +424,23 @@ struct VoiceEngineCreateResult final {
   4. Within tier: lowest `envelope_level` (defensive guard: non-finite treated as `0.0F`).
   5. Tie-break: smallest `voice_id` (strictly unique).
 - **Failed `note_on` lookups:** `InvalidInput`, `NoZoneMatch`, `AmbiguousZone`, and `VoiceIdExhausted` never steal a voice or mutate state.
+- **Shared initialization contract for auxiliary Release voices (`spawn_release_voice(const PendingRelease&)`):**
+  - If both `release_articulation_envelope` `attack_samples == 0` and `release_samples == 0`: return immediately (no slot occupied, no `VoiceId` consumed).
+  - Allocate via `allocate_voice_id()`; if exhausted, abort spawn and flag `release_trigger_id_exhausted = true`.
+  - Select first free (`Idle`) slot; if pool is full, steal using the uniform total order above and record `VoiceStealInfo`.
+  - Initialize slot fields:
+    - `active = true`, `voice_id = allocated_id`, `slot_index = chosen_slot`
+    - `channel = pending.channel`, `midi_key = pending.midi_key`, `note_on_velocity = pending.note_on_velocity`
+    - `sustain_deferred = false`, `has_release_zone = false`, `is_one_shot = true`
+    - `zone = pending.release_zone` (`zone.articulation == ArticulationType::Release`)
+    - Envelope initialized from `config.release_articulation_envelope` per Section 3.4.
 - **`note_off` with `trigger_release_articulation`:**
-  1. Transition the matched main voice to `Release` (or immediate `Idle` if `release_samples == 0`).
-  2. If `main_voice.has_release_zone`: allocate via `allocate_voice_id()`. If exhausted, set `release_trigger_id_exhausted = true` and skip spawning. Otherwise acquire a free slot (reusing main voice's slot if `release_samples == 0`) or steal using the uniform rule above (recording `release_trigger_stolen`), and initialize the `Release` voice with `config.release_articulation_envelope` and `has_release_zone = false`.
+  1. Copy `PendingRelease{slot.channel, slot.midi_key, slot.note_on_velocity, slot.release_zone}` if `slot.has_release_zone`.
+  2. Transition the matched main voice to `Release` (or immediate `Idle` if `release_samples == 0`).
+  3. If `has_release_zone`, call `spawn_release_voice(pending)`.
 - **`set_sustain` pedal-up (`true -> false`):**
-  - **Pass 1 (slots `0..max_voices-1` ascending):** Transition each deferred voice on `channel` to `Release` (or `Idle` if `release_samples == 0`), pushing any `release_zone` into preallocated `pending_releases_` (sized to `max_voices` in `create()`).
-  - **Pass 2 (`0..pending_count-1` ascending):** For each pending release, spawn the auxiliary `Release` voice using the exact same `allocate_voice_id()` and uniform free-slot/steal rules.
+  - **Pass 1 (slots `0..max_voices-1` ascending):** For every deferred voice on `channel`, if `slot.has_release_zone`, push `PendingRelease{slot.channel, slot.midi_key, slot.note_on_velocity, slot.release_zone}` into preallocated `pending_releases_` (sized to `max_voices` in `create()`). Then clear `sustain_deferred` and transition the voice to `Release` (or `Idle` if `release_samples == 0`).
+  - **Pass 2 (`0..pending_count-1` ascending):** For each `PendingRelease` entry, call `spawn_release_voice(pending)`. Because all `PendingRelease` records are copied out in Pass 1 before Pass 2 mutates any slot, Pass 2 can never overwrite unprocessed source metadata.
 
 ### 3.11 Snapshot Buffer Semantics & Thread-Affinity Contract
 - **`copy_active_snapshots(std::span<VoiceSnapshot> out)`:**
@@ -420,6 +462,22 @@ struct VoiceEngineCreateResult final {
   - `note_off`: `O(max_voices)`
   - `set_sustain`: `O(max_voices)`
   - `channel_all_notes_off` / `all_notes_off` / `panic`: `O(max_voices)`
-  - `advance(frames)`: **`O(max_voices)`** (at most 3 stage transitions per voice, independent of `frames`)
+  - `advance(frames)`: **`O(max_voices)`** (at most 3 stage transitions per ADSR voice, at most 2 per one-shot voice, independent of `frames`)
   - `copy_active_snapshots` / `voice_snapshot_by_id`: `O(max_voices)`
   - `voice_snapshot_at_slot`: `O(1)`
+
+---
+
+## 5. Testing & Real-Time Allocation Verification Plan
+
+1. **Zero-allocation proof:** `tests/voice_engine_tests.cpp` will include a test-binary-local scoped `operator new` / `operator delete` allocation counter toggled around every real-time call (`note_on`, `note_off`, `set_sustain`, `channel_all_notes_off`, `all_notes_off`, `panic`, `advance`, and all snapshot APIs), asserting `allocations == 0`.
+2. **Required unit test coverage:**
+   - One-shot auxiliary `Release` lifetime: `Attack -> Release -> Idle`, `attack == 0` -> `Release -> Idle`, `release == 0` after `Attack` -> `Idle`, both `0` -> immediate no-op (no slot/ID consumed), large `advance(UINT64_MAX)` reaches `Idle`, never enters `Sustain`, non-recursive, excluded from `note_off`.
+   - `articulation_override` policy: `Normal` and `Damper` accepted; `Release`, `RoundRobin`, and invalid cast enum rejected with `InvalidInput` with zero selector calls, zero Release preselection, and zero state mutation.
+   - Pedal-up multi-release handling: multiple deferred voices on one channel spawn auxiliary `Release` voices in Pass 2 preserving every source voice's `channel`, `midi_key`, `note_on_velocity`, and `release_zone`, without overwriting unprocessed metadata when the pool is full, and leaving other channels unaffected.
+   - `UINT64_MAX` identity exhaustion: full range `1..UINT64_MAX` issuable (tested via internal/friend test hook or deterministic seam), subsequent `note_on` and auxiliary Release trigger fail with `VoiceIdExhausted`, and `panic()` never resets `next_voice_id_` or `voice_id_exhausted_`.
+   - Repeated same-pitch FIFO `note_off` matching, unmatched `note_off` no-op (`Ok`, `released_voice_id == 0`), channel isolation, CC64 threshold/idempotency, invalid inputs (`channel >= 16`, `key > 127`, `velocity == 0 || > 127`, `cc64 > 127`, `is_sustain_down(16) == false`).
+   - ADSR sample-boundary accuracy, zero-duration and zero-after-rounding stage skipping, block-partition determinism (`advance(a); advance(b)` == `advance(a + b)`).
+   - Steal priority total order (Tier 0 -> Tier 1 -> Tier 2, lowest `envelope_level`, smallest `voice_id`) and no-steal on failed `note_on`.
+   - `channel_all_notes_off`, `all_notes_off` (no auxiliary Release spawn, `affected_count`), and `panic()` immediate reset.
+   - `copy_active_snapshots(std::span<VoiceSnapshot>)` ascending slot order and truncation without overrun.
