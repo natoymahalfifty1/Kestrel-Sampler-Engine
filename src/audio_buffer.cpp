@@ -40,12 +40,18 @@ float* AudioBuffer::channel_data(const std::size_t channel) {
     if (channel >= channels_) {
         throw std::out_of_range("AudioBuffer channel out of range");
     }
+    if (frames_ == 0U) {
+        return samples_.data();
+    }
     return samples_.data() + (channel * frames_);
 }
 
 const float* AudioBuffer::channel_data(const std::size_t channel) const {
     if (channel >= channels_) {
         throw std::out_of_range("AudioBuffer channel out of range");
+    }
+    if (frames_ == 0U) {
+        return samples_.data();
     }
     return samples_.data() + (channel * frames_);
 }

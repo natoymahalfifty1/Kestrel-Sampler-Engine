@@ -10,10 +10,13 @@
 1. `include/kestrel/audio_analysis.hpp` (new public header)
 2. `src/audio_analysis.cpp` (new core implementation)
 3. `tests/audio_analysis_tests.cpp` (new unit test suite)
-4. `CMakeLists.txt` (added `src/audio_analysis.cpp` to `kestrel_core` and registered `kestrel_audio_analysis_tests`)
-5. `docs/ROADMAP.md` (marked IMP-009 merged, IMP-010 in progress / pending review)
-6. `docs/KSE-005_OFFLINE_RENDERER_SPEC.md` (updated status paragraph to reflect IMP-001 through IMP-009 merged; audio analysis & golden renders outstanding)
-7. `docs/IMP-010_COMPLETION_REPORT.md` (this report)
+4. `include/kestrel/audio_buffer.hpp` (added `AudioBuffer::make_empty(std::size_t channels)`)
+5. `src/audio_buffer.cpp` (implemented `AudioBuffer::make_empty()` and zero-frame `channel_data()` guard)
+6. `tests/audio_buffer_tests.cpp` (added `test_make_empty()` incl. const/non-const `channel_data()` checks)
+7. `CMakeLists.txt` (added `src/audio_analysis.cpp` to `kestrel_core` and registered `kestrel_audio_analysis_tests`)
+8. `docs/ROADMAP.md` (marked IMP-009 merged, IMP-010 in progress / pending review)
+9. `docs/KSE-005_OFFLINE_RENDERER_SPEC.md` (updated status paragraph to reflect IMP-001 through IMP-009 merged; audio analysis & golden renders outstanding)
+10. `docs/IMP-010_COMPLETION_REPORT.md` (this report)
 
 ## Public API Added
 

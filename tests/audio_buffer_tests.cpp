@@ -64,13 +64,34 @@ void test_invalid_indices() {
 }
 
 void test_make_empty() {
-    const kestrel::AudioBuffer empty_mono = kestrel::AudioBuffer::make_empty(1U);
+    kestrel::AudioBuffer empty_mono = kestrel::AudioBuffer::make_empty(1U);
     require(empty_mono.channel_count() == 1U, "empty mono channel count mismatch");
     require(empty_mono.frame_count() == 0U, "empty mono frame count must be 0");
+    // Exercise const and non-const channel_data() without dereferencing.
+    (void)empty_mono.channel_data(0U);
+    (void)static_cast<const kestrel::AudioBuffer&>(empty_mono).channel_data(0U);
+    bool mono_oob = false;
+    try {
+        (void)empty_mono.channel_data(1U);
+    } catch (const std::out_of_range&) {
+        mono_oob = true;
+    }
+    require(mono_oob, "empty mono channel_data(1) must throw std::out_of_range");
 
-    const kestrel::AudioBuffer empty_stereo = kestrel::AudioBuffer::make_empty(2U);
+    kestrel::AudioBuffer empty_stereo = kestrel::AudioBuffer::make_empty(2U);
     require(empty_stereo.channel_count() == 2U, "empty stereo channel count mismatch");
     require(empty_stereo.frame_count() == 0U, "empty stereo frame count must be 0");
+    (void)empty_stereo.channel_data(0U);
+    (void)empty_stereo.channel_data(1U);
+    (void)static_cast<const kestrel::AudioBuffer&>(empty_stereo).channel_data(0U);
+    (void)static_cast<const kestrel::AudioBuffer&>(empty_stereo).channel_data(1U);
+    bool stereo_oob = false;
+    try {
+        (void)static_cast<const kestrel::AudioBuffer&>(empty_stereo).channel_data(2U);
+    } catch (const std::out_of_range&) {
+        stereo_oob = true;
+    }
+    require(stereo_oob, "empty stereo channel_data(2) must throw std::out_of_range");
 
     auto expect_invalid = [](const std::size_t ch) {
         bool threw = false;
