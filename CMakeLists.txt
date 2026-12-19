@@ -18,6 +18,7 @@ add_library(kestrel_core
     src/sample_cursor.cpp
     src/voice_engine.cpp
     src/wav_reader.cpp
+    src/wav_writer.cpp
     src/zone_selector.cpp
 )
 
@@ -160,4 +161,16 @@ if(KESTREL_BUILD_TESTS)
         target_compile_options(kestrel_sample_cursor_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
     add_test(NAME kestrel_sample_cursor_tests COMMAND kestrel_sample_cursor_tests)
+
+    add_executable(kestrel_wav_writer_tests
+        tests/wav_writer_tests.cpp
+    )
+    target_link_libraries(kestrel_wav_writer_tests PRIVATE kestrel_core)
+    target_compile_features(kestrel_wav_writer_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(kestrel_wav_writer_tests PRIVATE /W4 /WX /permissive-)
+    else()
+        target_compile_options(kestrel_wav_writer_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME kestrel_wav_writer_tests COMMAND kestrel_wav_writer_tests)
 endif()
