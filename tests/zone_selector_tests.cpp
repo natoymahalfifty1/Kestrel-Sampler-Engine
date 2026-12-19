@@ -341,6 +341,147 @@ void test_full_midi_range_and_invalid_articulation() {
     }
 }
 
+void test_bounded_zone_selector() {
+    // Empty manifest
+    {
+        kestrel::InstrumentManifest empty;
+        const auto res = kestrel::ZoneSelector::create_bounded(empty);
+        require(res.ok() && res.selector->group_count() == 0U && res.selector->zone_count() == 0U &&
+                    res.selector->allocated_bytes() == 0U && res.selector->high_water_bytes() == 0U,
+                "empty manifest create_bounded must succeed with zero allocation");
+        require(res.selector->select(60U, 100U, kestrel::ArticulationType::Normal).status ==
+                    kestrel::ZoneSelectionStatus::NoMatch,
+                "empty bounded selector must return NoMatch");
+        require(res.selector->select(128U, 100U, kestrel::ArticulationType::Normal).status ==
+                    kestrel::ZoneSelectionStatus::InvalidInput,
+                "invalid key on empty bounded selector must return InvalidInput");
+    }
+
+    // Build equivalent manifest with multiple articulations, full 0..127 key range, and ambiguous overlap
+    kestrel::InstrumentManifest manifest;
+    manifest.groups.push_back(kestrel::GroupDefinition{"g_norm", "Normal", kestrel::ArticulationType::Normal, -3.0F, -0.25F, "bus_1"});
+    manifest.groups.push_back(kestrel::GroupDefinition{"g_rel", "Release", kestrel::ArticulationType::Release, -6.0F, 0.5F, "bus_2"});
+
+    kestrel::ZoneDefinition z0;
+    z0.id = "low"; z0.group_id = "g_norm"; z0.key_low = 0U; z0.key_high = 60U; z0.root_key = 48U; z0.velocity_low = 1U; z0.velocity_high = 64U; z0.tuning_cents = 12.5F;
+    kestrel::ZoneDefinition z1;
+    z1.id = "high"; z1.group_id = "g_norm"; z1.key_low = 60U; z1.key_high = 127U; z1.root_key = 72U; z1.velocity_low = 65U; z1.velocity_high = 127U; z1.tuning_cents = -7.0F;
+    kestrel::ZoneDefinition z2;
+    z2.id = "overlap"; z2.group_id = "g_norm"; z2.key_low = 60U; z2.key_high = 60U; z2.root_key = 60U; z2.velocity_low = 60U; z2.velocity_high = 70U;
+    kestrel::ZoneDefinition z3;
+    z3.id = "rel_full"; z3.group_id = "g_rel"; z3.key_low = 0U; z3.key_high = 127U; z3.root_key = 60U; z3.velocity_low = 1U; z3.velocity_high = 127U;
+    manifest.zones = {z0, z1, z2, z3};
+
+    const auto heap_build = kestrel::ZoneSelector::create(manifest);
+    const auto bnd_build = kestrel::ZoneSelector::create_bounded(manifest);
+    require(heap_build.ok() && bnd_build.ok(), "both selectors must build");
+    require(bnd_build.selector->group_count() == 2U && bnd_build.selector->zone_count() == 4U,
+            "bounded counts mismatch");
+    require(bnd_build.selector->allocated_bytes() > 0U &&
+                bnd_build.selector->high_water_bytes() <= bnd_build.selector->allocated_bytes(),
+            "bounded arena accounting invalid");
+
+    // Exhaustive equivalence vs heap-backed ZoneSelector across keys, representative velocities, and articulations
+    const std::uint8_t velocities[] = {0U, 1U, 59U, 60U, 64U, 65U, 70U, 71U, 127U, 128U};
+    const kestrel::ArticulationType arts[] = {
+        kestrel::ArticulationType::Normal,
+        kestrel::ArticulationType::Damper,
+        kestrel::ArticulationType::Release,
+        kestrel::ArticulationType::RoundRobin,
+        static_cast<kestrel::ArticulationType>(99U),
+    };
+    for (const auto art : arts) {
+        for (std::uint16_t k = 0U; k <= 128U; ++k) {
+            for (const std::uint8_t v : velocities) {
+                const auto hr = heap_build.selector->select(static_cast<std::uint8_t>(k), v, art);
+                const auto br = bnd_build.selector->select(static_cast<std::uint8_t>(k), v, art);
+                require(hr.status == br.status && hr.match_count == br.match_count,
+                        "bounded vs heap status/match_count mismatch");
+                if (hr.status == kestrel::ZoneSelectionStatus::Matched) {
+                    require(hr.selected->zone_index == br.selected->zone_index &&
+                                hr.selected->group_index == br.selected->group_index &&
+                                hr.selected->semitone_offset == br.selected->semitone_offset &&
+                                kestrel::as_string_view(br.selected->zone->id) == hr.selected->zone->id &&
+                                kestrel::as_string_view(br.selected->group->id) == hr.selected->group->id,
+                            "bounded vs heap matched zone mismatch");
+                }
+            }
+        }
+    }
+
+    // Exact memory-budget boundary succeeds; 1 byte under fails with MemoryLimitExceeded
+    const std::size_t exact = bnd_build.selector->allocated_bytes();
+    require(kestrel::ZoneSelector::create_bounded(manifest, {exact}).ok(),
+            "exact memory budget must succeed");
+    const auto under = kestrel::ZoneSelector::create_bounded(manifest, {exact - 1U});
+    require(!under.ok() && under.error.code == kestrel::ZoneSelectorErrorCode::MemoryLimitExceeded,
+            "1-byte-under memory budget must fail with MemoryLimitExceeded");
+
+    // Lifetime independence after source manifest destroyed and selector moved
+    kestrel::BoundedZoneSelector moved;
+    {
+        kestrel::InstrumentManifest temp = manifest;
+        auto built = kestrel::ZoneSelector::create_bounded(temp);
+        require(built.ok(), "temp bounded build");
+        moved = std::move(*built.selector);
+    }
+    const auto after_move = moved.select(127U, 100U, kestrel::ArticulationType::Normal);
+    require(after_move.status == kestrel::ZoneSelectionStatus::Matched &&
+                kestrel::as_string_view(after_move.selected->zone->id) == "high" &&
+                kestrel::as_string_view(after_move.selected->group->id) == "g_norm",
+            "bounded selector must stay valid after manifest destruction and move");
+
+    // Validation errors match ZoneSelector::create()
+    {
+        auto bad = manifest;
+        bad.groups[0].articulation = static_cast<kestrel::ArticulationType>(42U);
+        require(kestrel::ZoneSelector::create_bounded(bad).error.code ==
+                    kestrel::ZoneSelectorErrorCode::InvalidArticulation, "invalid articulation");
+    }
+    {
+        auto bad = manifest;
+        bad.groups.push_back(bad.groups[0]);
+        require(kestrel::ZoneSelector::create_bounded(bad).error.code ==
+                    kestrel::ZoneSelectorErrorCode::DuplicateIdentifier, "duplicate group id");
+    }
+    {
+        auto bad = manifest;
+        bad.zones.push_back(bad.zones[0]);
+        require(kestrel::ZoneSelector::create_bounded(bad).error.code ==
+                    kestrel::ZoneSelectorErrorCode::DuplicateIdentifier, "duplicate zone id");
+    }
+    {
+        auto bad = manifest;
+        bad.zones[0].group_id = "missing";
+        require(kestrel::ZoneSelector::create_bounded(bad).error.code ==
+                    kestrel::ZoneSelectorErrorCode::UnknownGroupReference, "unknown group");
+    }
+    {
+        auto bad = manifest;
+        bad.zones[0].key_low = 80U; bad.zones[0].key_high = 60U;
+        require(kestrel::ZoneSelector::create_bounded(bad).error.code ==
+                    kestrel::ZoneSelectorErrorCode::InvalidKeyRange, "invalid key range");
+    }
+    {
+        auto bad = manifest;
+        bad.zones[0].root_key = 128U;
+        require(kestrel::ZoneSelector::create_bounded(bad).error.code ==
+                    kestrel::ZoneSelectorErrorCode::InvalidRootKey, "invalid root key");
+    }
+    {
+        auto bad = manifest;
+        bad.zones[0].velocity_low = 90U; bad.zones[0].velocity_high = 50U;
+        require(kestrel::ZoneSelector::create_bounded(bad).error.code ==
+                    kestrel::ZoneSelectorErrorCode::InvalidVelocityRange, "invalid vel range");
+    }
+    {
+        auto bad = manifest;
+        bad.zones[0].tuning_cents = 1500.0F;
+        require(kestrel::ZoneSelector::create_bounded(bad).error.code ==
+                    kestrel::ZoneSelectorErrorCode::InvalidTuning, "invalid tuning");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -350,6 +491,7 @@ int main() {
         test_ambiguous_overlap_and_invalid_inputs();
         test_root_key_and_tuning_validation();
         test_full_midi_range_and_invalid_articulation();
+        test_bounded_zone_selector();
         std::cout << "All ZoneSelector tests passed.\n";
         return 0;
     } catch (const std::exception& error) {
