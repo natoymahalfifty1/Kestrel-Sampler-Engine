@@ -1,0 +1,108 @@
+name: KSE-005 IMP-001 Clang and Sanitizer Validation
+
+on:
+  push:
+    branches:
+      - codex/kse-005-imp-001-toolchain-validation
+
+jobs:
+  clang-release:
+    name: Clang Release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+
+      - name: Record toolchain versions
+        run: |
+          lsb_release -a || cat /etc/os-release
+          which clang++
+          clang++ --version
+          cmake --version
+
+      - name: Configure
+        run: >
+          cmake -S . -B build-clang-release
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_CXX_COMPILER=clang++
+          -DKESTREL_BUILD_TESTS=ON
+
+      - name: Build
+        run: cmake --build build-clang-release --parallel
+
+      - name: Test
+        run: ctest --test-dir build-clang-release --output-on-failure --verbose
+
+  clang-asan:
+    name: Clang ASan
+    runs-on: ubuntu-latest
+    env:
+      ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+
+      - name: Record toolchain versions
+        run: |
+          lsb_release -a || cat /etc/os-release
+          which clang++
+          clang++ --version
+          cmake --version
+
+      - name: Configure
+        run: >
+          cmake -S . -B build-clang-asan
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DCMAKE_CXX_COMPILER=clang++
+          -DCMAKE_CXX_FLAGS="-fsanitize=address -fno-omit-frame-pointer"
+          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address"
+          -DKESTREL_BUILD_TESTS=ON
+
+      - name: Build
+        run: cmake --build build-clang-asan --parallel
+
+      - name: Test
+        run: ctest --test-dir build-clang-asan --output-on-failure --verbose
+
+  clang-ubsan:
+    name: Clang UBSan
+    runs-on: ubuntu-latest
+    env:
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+
+      - name: Record toolchain versions
+        run: |
+          lsb_release -a || cat /etc/os-release
+          which clang++
+          clang++ --version
+          cmake --version
+
+      - name: Configure
+        run: >
+          cmake -S . -B build-clang-ubsan
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DCMAKE_CXX_COMPILER=clang++
+          -DCMAKE_CXX_FLAGS="-fsanitize=undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=undefined"
+          -DKESTREL_BUILD_TESTS=ON
+
+      - name: Build
+        run: cmake --build build-clang-ubsan --parallel
+
+      - name: Test
+        run: ctest --test-dir build-clang-ubsan --output-on-failure --verbose
