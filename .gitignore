@@ -1,0 +1,28 @@
+# Build outputs
+/build/
+/cmake-build-*/
+/out/
+/dist/
+
+# IDE
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+
+# Local audio assets and instrument archives — never commit third-party libraries
+/assets-local/
+/samples-local/
+/Synthage*/
+*.wav
+*.wave
+*.ncw
+*.nki
+*.sf2
+*.sfzpack
+
+# Logs and temporary outputs
+*.log
+*.tmp
+test-output/
