@@ -10,6 +10,9 @@ option(KESTREL_BUILD_TESTS "Build Kestrel unit tests" ON)
 
 add_library(kestrel_core
     src/audio_buffer.cpp
+    src/instrument_manifest.cpp
+    src/json_parser.cpp
+    src/wav_reader.cpp
 )
 
 target_include_directories(kestrel_core
@@ -41,4 +44,28 @@ if(KESTREL_BUILD_TESTS)
     endif()
 
     add_test(NAME kestrel_core_tests COMMAND kestrel_core_tests)
+
+    add_executable(kestrel_wav_reader_tests
+        tests/wav_reader_tests.cpp
+    )
+    target_link_libraries(kestrel_wav_reader_tests PRIVATE kestrel_core)
+    target_compile_features(kestrel_wav_reader_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(kestrel_wav_reader_tests PRIVATE /W4 /WX /permissive-)
+    else()
+        target_compile_options(kestrel_wav_reader_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME kestrel_wav_reader_tests COMMAND kestrel_wav_reader_tests)
+
+    add_executable(kestrel_manifest_tests
+        tests/instrument_manifest_tests.cpp
+    )
+    target_link_libraries(kestrel_manifest_tests PRIVATE kestrel_core)
+    target_compile_features(kestrel_manifest_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(kestrel_manifest_tests PRIVATE /W4 /WX /permissive-)
+    else()
+        target_compile_options(kestrel_manifest_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME kestrel_manifest_tests COMMAND kestrel_manifest_tests)
 endif()

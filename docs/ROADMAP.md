@@ -1,21 +1,21 @@
 # Kestrel Roadmap
 
-## KSE-001 — Portable Core Foundation (current)
+## KSE-001 — Portable Core Foundation (verified)
 - [x] Private repository created and verified.
 - [x] C++20 CMake baseline.
 - [x] Minimal AudioBuffer abstraction and unit-test executable.
 - [x] Reference findings and architecture captured.
-- [ ] Local configure/build/CTest verified on the user's Windows workstation.
-- [ ] Add manifest and WAV metadata model.
+- [x] Local configure/build/CTest verified on the user's Windows workstation.
+- [x] Add manifest and WAV metadata model.
 
 **Exit gate:** Clean Windows build, passing tests, no platform-specific code in the core.
 
-## KSE-002 — WAV Reader and Instrument Manifest
-- Versioned JSON manifest.
-- Safe WAV RIFF parser and decoder.
-- PCM16/24/32 and IEEE float32 coverage.
-- Header, truncation, endian, overflow and malformed-file tests.
-- Sample provenance and local asset path policy.
+## KSE-002 — WAV Reader and Instrument Manifest (implemented)
+- [x] Versioned JSON manifest.
+- [x] Safe WAV RIFF parser and decoder.
+- [x] PCM16/24/32 and IEEE float32 coverage.
+- [x] Header, truncation, endian, overflow and malformed-file tests.
+- [x] Sample provenance and local asset path policy.
 
 ## KSE-003 — Zone Selector and Velocity Layers
 - 88-key map and 9 velocity-layer test fixture.

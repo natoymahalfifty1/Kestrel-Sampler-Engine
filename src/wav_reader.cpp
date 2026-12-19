@@ -1,0 +1,405 @@
+#include "kestrel/wav_reader.hpp"
+
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <vector>
+
+namespace kestrel {
+namespace {
+
+constexpr std::uint16_t kFormatPcm = 0x0001U;
+constexpr std::uint16_t kFormatIeeeFloat = 0x0003U;
+constexpr std::uint16_t kFormatExtensible = 0xFFFEU;
+
+constexpr std::uint16_t kMaxChannels = 64U;
+constexpr std::uint32_t kMaxSampleRate = 384000U;
+
+constexpr std::array<std::uint8_t, 16> kSubformatPcm = {
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+    0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71
+};
+
+constexpr std::array<std::uint8_t, 16> kSubformatIeeeFloat = {
+    0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+    0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71
+};
+
+[[nodiscard]] bool tag_equals(
+    const std::span<const std::uint8_t> bytes,
+    const std::size_t offset,
+    const char (&tag)[5]) noexcept {
+    if (offset + 4U > bytes.size()) {
+        return false;
+    }
+    return bytes[offset] == static_cast<std::uint8_t>(tag[0]) &&
+           bytes[offset + 1U] == static_cast<std::uint8_t>(tag[1]) &&
+           bytes[offset + 2U] == static_cast<std::uint8_t>(tag[2]) &&
+           bytes[offset + 3U] == static_cast<std::uint8_t>(tag[3]);
+}
+
+[[nodiscard]] std::uint16_t read_u16_le(
+    const std::span<const std::uint8_t> bytes,
+    const std::size_t offset) noexcept {
+    return static_cast<std::uint16_t>(bytes[offset]) |
+           static_cast<std::uint16_t>(static_cast<std::uint16_t>(bytes[offset + 1U]) << 8U);
+}
+
+[[nodiscard]] std::uint32_t read_u32_le(
+    const std::span<const std::uint8_t> bytes,
+    const std::size_t offset) noexcept {
+    return static_cast<std::uint32_t>(bytes[offset]) |
+           (static_cast<std::uint32_t>(bytes[offset + 1U]) << 8U) |
+           (static_cast<std::uint32_t>(bytes[offset + 2U]) << 16U) |
+           (static_cast<std::uint32_t>(bytes[offset + 3U]) << 24U);
+}
+
+[[nodiscard]] WavMetadataResult make_meta_error(
+    const WavErrorCode code,
+    const char* message) noexcept {
+    return WavMetadataResult{std::nullopt, WavError{code, message}};
+}
+
+struct ParsedFmt final {
+    WavSampleFormat format{WavSampleFormat::Pcm16};
+    std::uint16_t channel_count{0};
+    std::uint32_t sample_rate{0};
+    std::uint16_t bits_per_sample{0};
+    std::uint16_t block_align{0};
+};
+
+[[nodiscard]] bool parse_fmt_chunk(
+    const std::span<const std::uint8_t> chunk,
+    ParsedFmt& out,
+    WavError& error) noexcept {
+    if (chunk.size() < 16U) {
+        error = WavError{WavErrorCode::InvalidFmtChunk, "fmt chunk smaller than 16 bytes"};
+        return false;
+    }
+
+    const std::uint16_t audio_format = read_u16_le(chunk, 0U);
+    const std::uint16_t channels = read_u16_le(chunk, 2U);
+    const std::uint32_t sample_rate = read_u32_le(chunk, 4U);
+    const std::uint16_t block_align = read_u16_le(chunk, 12U);
+    const std::uint16_t bits_per_sample = read_u16_le(chunk, 14U);
+
+    if (channels == 0U || channels > kMaxChannels) {
+        error = WavError{WavErrorCode::InvalidFmtChunk, "invalid channel count"};
+        return false;
+    }
+    if (sample_rate == 0U || sample_rate > kMaxSampleRate) {
+        error = WavError{WavErrorCode::InvalidFmtChunk, "invalid sample rate"};
+        return false;
+    }
+
+    std::uint16_t resolved_format = audio_format;
+    std::uint16_t valid_bits = bits_per_sample;
+    if (audio_format == kFormatExtensible) {
+        if (chunk.size() < 40U) {
+            error = WavError{WavErrorCode::InvalidFmtChunk, "extensible fmt chunk smaller than 40 bytes"};
+            return false;
+        }
+        const std::uint16_t cb_size = read_u16_le(chunk, 16U);
+        valid_bits = read_u16_le(chunk, 18U);
+        if (cb_size < 22U || valid_bits == 0U || valid_bits > bits_per_sample) {
+            error = WavError{WavErrorCode::InvalidFmtChunk, "invalid extensible fmt parameters"};
+            return false;
+        }
+        std::array<std::uint8_t, 16> subformat{};
+        std::memcpy(subformat.data(), chunk.data() + 24U, subformat.size());
+        if (subformat == kSubformatPcm) {
+            resolved_format = kFormatPcm;
+        } else if (subformat == kSubformatIeeeFloat) {
+            resolved_format = kFormatIeeeFloat;
+            if (valid_bits != 32U) {
+                error = WavError{WavErrorCode::InvalidFmtChunk, "extensible IEEE float requires 32 valid bits"};
+                return false;
+            }
+        } else {
+            error = WavError{WavErrorCode::UnsupportedFormat, "unsupported extensible subformat"};
+            return false;
+        }
+    }
+
+    WavSampleFormat sample_format = WavSampleFormat::Pcm16;
+    if (resolved_format == kFormatPcm) {
+        if (bits_per_sample == 16U) {
+            sample_format = WavSampleFormat::Pcm16;
+        } else if (bits_per_sample == 24U) {
+            sample_format = WavSampleFormat::Pcm24;
+        } else if (bits_per_sample == 32U) {
+            sample_format = WavSampleFormat::Pcm32;
+        } else {
+            error = WavError{WavErrorCode::UnsupportedFormat, "unsupported PCM bit depth"};
+            return false;
+        }
+    } else if (resolved_format == kFormatIeeeFloat) {
+        if (bits_per_sample == 32U) {
+            sample_format = WavSampleFormat::Float32;
+        } else {
+            error = WavError{WavErrorCode::UnsupportedFormat, "unsupported IEEE float bit depth"};
+            return false;
+        }
+    } else {
+        error = WavError{WavErrorCode::UnsupportedFormat, "unsupported WAV audio format"};
+        return false;
+    }
+
+    const std::uint32_t expected_block_align =
+        static_cast<std::uint32_t>(channels) * static_cast<std::uint32_t>(bits_per_sample / 8U);
+    if (block_align == 0U || static_cast<std::uint32_t>(block_align) != expected_block_align) {
+        error = WavError{WavErrorCode::InvalidFmtChunk, "block_align does not match channel count and bit depth"};
+        return false;
+    }
+
+    out.format = sample_format;
+    out.channel_count = channels;
+    out.sample_rate = sample_rate;
+    out.bits_per_sample = bits_per_sample;
+    out.block_align = block_align;
+    return true;
+}
+
+[[nodiscard]] float decode_sample(
+    const std::uint8_t* ptr,
+    const WavSampleFormat format) noexcept {
+    switch (format) {
+        case WavSampleFormat::Pcm16: {
+            const std::uint16_t raw = static_cast<std::uint16_t>(ptr[0]) |
+                                      static_cast<std::uint16_t>(static_cast<std::uint16_t>(ptr[1]) << 8U);
+            const std::int16_t signed_val = static_cast<std::int16_t>(raw);
+            return static_cast<float>(signed_val) / 32768.0F;
+        }
+        case WavSampleFormat::Pcm24: {
+            std::uint32_t raw = static_cast<std::uint32_t>(ptr[0]) |
+                                (static_cast<std::uint32_t>(ptr[1]) << 8U) |
+                                (static_cast<std::uint32_t>(ptr[2]) << 16U);
+            if ((raw & 0x00800000U) != 0U) {
+                raw |= 0xFF000000U;
+            }
+            const std::int32_t signed_val = static_cast<std::int32_t>(raw);
+            return static_cast<float>(signed_val) / 8388608.0F;
+        }
+        case WavSampleFormat::Pcm32: {
+            const std::uint32_t raw = static_cast<std::uint32_t>(ptr[0]) |
+                                      (static_cast<std::uint32_t>(ptr[1]) << 8U) |
+                                      (static_cast<std::uint32_t>(ptr[2]) << 16U) |
+                                      (static_cast<std::uint32_t>(ptr[3]) << 24U);
+            const std::int32_t signed_val = static_cast<std::int32_t>(raw);
+            return static_cast<float>(static_cast<double>(signed_val) / 2147483648.0);
+        }
+        case WavSampleFormat::Float32: {
+            const std::uint32_t raw = static_cast<std::uint32_t>(ptr[0]) |
+                                      (static_cast<std::uint32_t>(ptr[1]) << 8U) |
+                                      (static_cast<std::uint32_t>(ptr[2]) << 16U) |
+                                      (static_cast<std::uint32_t>(ptr[3]) << 24U);
+            return std::bit_cast<float>(raw);
+        }
+    }
+    return 0.0F;
+}
+
+[[nodiscard]] bool read_file_bytes(
+    const std::filesystem::path& path,
+    const std::size_t max_file_bytes,
+    std::vector<std::uint8_t>& out,
+    WavError& error) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file) {
+        error = WavError{WavErrorCode::IoError, "failed to open WAV file"};
+        return false;
+    }
+
+    const std::ifstream::pos_type end_pos = file.tellg();
+    if (end_pos < 0) {
+        error = WavError{WavErrorCode::IoError, "failed to determine WAV file size"};
+        return false;
+    }
+
+    const std::uint64_t size_u64 = static_cast<std::uint64_t>(end_pos);
+    if (size_u64 > static_cast<std::uint64_t>(max_file_bytes)) {
+        error = WavError{WavErrorCode::FileTooLarge, "WAV file exceeds maximum allowed size"};
+        return false;
+    }
+
+    const std::size_t size = static_cast<std::size_t>(size_u64);
+    out.resize(size);
+    file.seekg(0, std::ios::beg);
+    if (size > 0U && !file.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(size))) {
+        error = WavError{WavErrorCode::IoError, "failed to read WAV file bytes"};
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+WavMetadataResult parse_wav_metadata(const std::span<const std::uint8_t> bytes) noexcept {
+    if (bytes.size() < 12U) {
+        return make_meta_error(WavErrorCode::TruncatedHeader, "file smaller than 12-byte RIFF header");
+    }
+
+    if (tag_equals(bytes, 0U, "RIFX")) {
+        return make_meta_error(WavErrorCode::UnsupportedEndianness, "big-endian RIFX container is not supported");
+    }
+
+    if (!tag_equals(bytes, 0U, "RIFF") || !tag_equals(bytes, 8U, "WAVE")) {
+        return make_meta_error(WavErrorCode::InvalidHeader, "missing RIFF/WAVE header");
+    }
+
+    const std::uint32_t riff_size = read_u32_le(bytes, 4U);
+    if (riff_size < 4U) {
+        return make_meta_error(WavErrorCode::InvalidHeader, "RIFF chunk size smaller than 4 bytes");
+    }
+
+    const std::uint64_t declared_riff_end = 8ULL + static_cast<std::uint64_t>(riff_size);
+    const std::uint64_t buffer_size_u64 = static_cast<std::uint64_t>(bytes.size());
+    if (declared_riff_end > buffer_size_u64) {
+        return make_meta_error(WavErrorCode::TruncatedHeader, "RIFF payload is truncated");
+    }
+    const std::size_t riff_end = static_cast<std::size_t>(declared_riff_end);
+
+    bool has_fmt = false;
+    ParsedFmt fmt{};
+    bool has_data = false;
+    std::size_t data_offset = 0U;
+    std::size_t data_size = 0U;
+
+    std::size_t offset = 12U;
+    while (offset < riff_end) {
+        if (riff_end - offset < 8U) {
+            return make_meta_error(WavErrorCode::TruncatedChunk, "truncated RIFF chunk header");
+        }
+
+        const std::uint32_t chunk_size_u32 = read_u32_le(bytes, offset + 4U);
+        const std::uint64_t payload_offset_u64 = static_cast<std::uint64_t>(offset) + 8ULL;
+        const std::uint64_t chunk_size_u64 = static_cast<std::uint64_t>(chunk_size_u32);
+        const std::uint64_t padded_size_u64 = chunk_size_u64 + (chunk_size_u64 & 1ULL);
+
+        if (chunk_size_u64 > static_cast<std::uint64_t>(riff_end) - payload_offset_u64) {
+            return make_meta_error(WavErrorCode::TruncatedChunk, "RIFF chunk payload extends past container boundary");
+        }
+
+        const std::size_t payload_offset = static_cast<std::size_t>(payload_offset_u64);
+        const std::size_t chunk_size = static_cast<std::size_t>(chunk_size_u64);
+
+        if (tag_equals(bytes, offset, "fmt ")) {
+            if (!has_fmt) {
+                WavError fmt_error;
+                if (!parse_fmt_chunk(bytes.subspan(payload_offset, chunk_size), fmt, fmt_error)) {
+                    return WavMetadataResult{std::nullopt, fmt_error};
+                }
+                has_fmt = true;
+            }
+        } else if (tag_equals(bytes, offset, "data")) {
+            if (!has_data) {
+                has_data = true;
+                data_offset = payload_offset;
+                data_size = chunk_size;
+            }
+        }
+
+        if (padded_size_u64 > static_cast<std::uint64_t>(riff_end) - payload_offset_u64) {
+            offset = riff_end;
+        } else {
+            offset = static_cast<std::size_t>(payload_offset_u64 + padded_size_u64);
+        }
+    }
+
+    if (!has_fmt) {
+        return make_meta_error(WavErrorCode::MissingFmtChunk, "missing fmt chunk");
+    }
+    if (!has_data) {
+        return make_meta_error(WavErrorCode::MissingDataChunk, "missing data chunk");
+    }
+    if (data_size % static_cast<std::size_t>(fmt.block_align) != 0U) {
+        return make_meta_error(WavErrorCode::InvalidDataAlignment, "data chunk size is not a multiple of block_align");
+    }
+
+    WavMetadata meta;
+    meta.sample_rate = fmt.sample_rate;
+    meta.channel_count = fmt.channel_count;
+    meta.bits_per_sample = fmt.bits_per_sample;
+    meta.block_align = fmt.block_align;
+    meta.format = fmt.format;
+    meta.frame_count = static_cast<std::uint64_t>(data_size / static_cast<std::size_t>(fmt.block_align));
+    meta.data_offset = data_offset;
+    meta.data_size = data_size;
+    return WavMetadataResult{meta, WavError{WavErrorCode::None, ""}};
+}
+
+WavDecodeResult decode_wav(const std::span<const std::uint8_t> bytes) {
+    const WavMetadataResult meta_result = parse_wav_metadata(bytes);
+    if (!meta_result.ok()) {
+        return WavDecodeResult{std::nullopt, std::nullopt, meta_result.error};
+    }
+
+    const WavMetadata& meta = *meta_result.metadata;
+    if (meta.frame_count == 0U) {
+        return WavDecodeResult{
+            std::nullopt,
+            std::nullopt,
+            WavError{WavErrorCode::TruncatedData, "data chunk contains zero frames"}
+        };
+    }
+    if (meta.frame_count > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+        return WavDecodeResult{
+            std::nullopt,
+            std::nullopt,
+            WavError{WavErrorCode::InvalidChunkSize, "frame count exceeds addressable memory"}
+        };
+    }
+
+    const std::size_t frames = static_cast<std::size_t>(meta.frame_count);
+    const std::size_t channels = static_cast<std::size_t>(meta.channel_count);
+    const std::size_t bytes_per_sample = static_cast<std::size_t>(meta.bits_per_sample / 8U);
+
+    AudioBuffer buffer(channels, frames);
+    const std::uint8_t* data_ptr = bytes.data() + meta.data_offset;
+
+    for (std::size_t frame = 0U; frame < frames; ++frame) {
+        const std::uint8_t* frame_ptr = data_ptr + (frame * static_cast<std::size_t>(meta.block_align));
+        for (std::size_t ch = 0U; ch < channels; ++ch) {
+            const float value = decode_sample(frame_ptr + (ch * bytes_per_sample), meta.format);
+            if (meta.format == WavSampleFormat::Float32 && !std::isfinite(value)) {
+                return WavDecodeResult{
+                    std::nullopt,
+                    std::nullopt,
+                    WavError{WavErrorCode::InvalidSampleData, "non-finite IEEE float32 sample encountered"}
+                };
+            }
+            buffer.set_sample(ch, frame, value);
+        }
+    }
+
+    return WavDecodeResult{meta, std::move(buffer), WavError{WavErrorCode::None, ""}};
+}
+
+WavMetadataResult read_wav_metadata_file(
+    const std::filesystem::path& path,
+    const std::size_t max_file_bytes) {
+    std::vector<std::uint8_t> bytes;
+    WavError io_error;
+    if (!read_file_bytes(path, max_file_bytes, bytes, io_error)) {
+        return WavMetadataResult{std::nullopt, io_error};
+    }
+    return parse_wav_metadata(bytes);
+}
+
+WavDecodeResult decode_wav_file(
+    const std::filesystem::path& path,
+    const std::size_t max_file_bytes) {
+    std::vector<std::uint8_t> bytes;
+    WavError io_error;
+    if (!read_file_bytes(path, max_file_bytes, bytes, io_error)) {
+        return WavDecodeResult{std::nullopt, std::nullopt, io_error};
+    }
+    return decode_wav(bytes);
+}
+
+} // namespace kestrel
