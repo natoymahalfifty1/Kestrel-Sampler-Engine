@@ -5,14 +5,14 @@
 
 ## API Surface (`include/kestrel/zone_selector.hpp`)
 - `ZoneSelector::create(const InstrumentManifest& manifest) -> ZoneSelectorBuildResult`
-  - Validates groups, unique IDs, `group_id` references, key/velocity ranges (`0..127`, `low <= high`), `root_key` (`0..127`), and `tuning_cents` (finite, `[-1200.0f, 1200.0f]`).
-  - Pre-computes immutable `ResolvedZone` entries and `(ArticulationType, midi_key)` bucket slices.
+  - Validates groups, unique IDs, `group_id` references, valid `ArticulationType` values, key/velocity ranges (`0..127`, `low <= high`), `root_key` (`0..127`), and `tuning_cents` (finite, `[-1200.0f, 1200.0f]`).
+  - Pre-computes immutable `ResolvedZone` entries and `(ArticulationType, midi_key)` bucket slices using non-wrapping `std::size_t` key indexing (`0..127`).
 - `ZoneSelector::select(std::uint8_t midi_key, std::uint8_t midi_velocity, ArticulationType articulation) const noexcept -> ZoneSelectionResult`
   - Returns `ZoneSelectionStatus`:
     - `Matched`: exactly 1 zone matched; populates `SelectedZone` (`zone`, `group`, `semitone_offset`).
     - `NoMatch`: 0 zones matched for `(midi_key, midi_velocity, articulation)`.
     - `Ambiguous`: 2 or more zones matched; populates `match_count` and never silently selects the first overlapping zone.
-    - `InvalidInput`: `midi_key > 127` or `midi_velocity == 0` or `midi_velocity > 127`.
+    - `InvalidInput`: `midi_key > 127`, `midi_velocity == 0`, `midi_velocity > 127`, or unsupported `ArticulationType` (never falls back to `Normal`).
 
 ## Matching Policy
 1. **Inclusive Boundaries:** A zone matches if and only if:

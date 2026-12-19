@@ -26,6 +26,7 @@ enum class ZoneSelectorErrorCode : std::uint8_t {
     InvalidVelocityRange,
     InvalidRootKey,
     InvalidTuning,
+    InvalidArticulation,
 };
 
 struct ZoneSelectorError final {

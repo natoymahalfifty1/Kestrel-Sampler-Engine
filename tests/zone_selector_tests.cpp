@@ -272,6 +272,75 @@ void test_root_key_and_tuning_validation() {
             "NaN tuning must fail with InvalidTuning");
 }
 
+void test_full_midi_range_and_invalid_articulation() {
+    // Full MIDI range 0..127 and key_high = 127
+    {
+        kestrel::InstrumentManifest manifest;
+        manifest.groups.push_back(kestrel::GroupDefinition{
+            "g1", "Normal", kestrel::ArticulationType::Normal, 0.0F, 0.0F, "bus_1"
+        });
+
+        kestrel::ZoneDefinition full_range;
+        full_range.id = "full_0_127";
+        full_range.group_id = "g1";
+        full_range.sample_path = "samples/full.wav";
+        full_range.key_low = 0U;
+        full_range.key_high = 127U;
+        full_range.root_key = 60U;
+        full_range.velocity_low = 1U;
+        full_range.velocity_high = 64U;
+        manifest.zones.push_back(full_range);
+
+        kestrel::ZoneDefinition high_only;
+        high_only.id = "high_127";
+        high_only.group_id = "g1";
+        high_only.sample_path = "samples/high127.wav";
+        high_only.key_low = 120U;
+        high_only.key_high = 127U;
+        high_only.root_key = 127U;
+        high_only.velocity_low = 65U;
+        high_only.velocity_high = 127U;
+        manifest.zones.push_back(high_only);
+
+        const auto build = kestrel::ZoneSelector::create(manifest);
+        require(build.ok(), "full MIDI range 0..127 selector build must succeed");
+
+        const auto res_0 = build.selector->select(0U, 64U, kestrel::ArticulationType::Normal);
+        require(res_0.status == kestrel::ZoneSelectionStatus::Matched &&
+                    res_0.selected->zone->id == "full_0_127",
+                "key 0 must match full_0_127");
+
+        const auto res_127_low = build.selector->select(127U, 64U, kestrel::ArticulationType::Normal);
+        require(res_127_low.status == kestrel::ZoneSelectionStatus::Matched &&
+                    res_127_low.selected->zone->id == "full_0_127",
+                "key 127 vel 64 must match full_0_127");
+
+        const auto res_127_high = build.selector->select(127U, 127U, kestrel::ArticulationType::Normal);
+        require(res_127_high.status == kestrel::ZoneSelectionStatus::Matched &&
+                    res_127_high.selected->zone->id == "high_127" &&
+                    res_127_high.selected->semitone_offset == 0,
+                "key 127 vel 127 must match high_127");
+
+        // Invalid articulation passed to select() must return InvalidInput, never Normal
+        const auto invalid_art = static_cast<kestrel::ArticulationType>(99U);
+        const auto bad_sel = build.selector->select(60U, 64U, invalid_art);
+        require(bad_sel.status == kestrel::ZoneSelectionStatus::InvalidInput &&
+                    !bad_sel.selected.has_value(),
+                "invalid articulation in select() must return InvalidInput");
+    }
+
+    // Invalid group articulation rejected during create()
+    {
+        kestrel::InstrumentManifest manifest;
+        manifest.groups.push_back(kestrel::GroupDefinition{
+            "g_bad", "Bad", static_cast<kestrel::ArticulationType>(99U), 0.0F, 0.0F, "bus_1"
+        });
+        const auto build = kestrel::ZoneSelector::create(manifest);
+        require(!build.ok() && build.error.code == kestrel::ZoneSelectorErrorCode::InvalidArticulation,
+                "invalid group articulation must fail with InvalidArticulation");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -280,6 +349,7 @@ int main() {
         test_key_range_endpoints_and_semitone_offset();
         test_ambiguous_overlap_and_invalid_inputs();
         test_root_key_and_tuning_validation();
+        test_full_midi_range_and_invalid_articulation();
         std::cout << "All ZoneSelector tests passed.\n";
         return 0;
     } catch (const std::exception& error) {

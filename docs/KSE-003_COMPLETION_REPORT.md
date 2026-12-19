@@ -26,6 +26,10 @@
 - Invalid inputs (`velocity == 0`, `velocity == 128`, `key == 128`).
 - `root_key` (`0`, `127`, `128`) and `tuning_cents` (`-1200`, `+1200`, `-1200.1`, `+1200.1`, `NaN`) validation.
 
+## KSE-003-R1 Remediation Fixes Applied
+1. **Non-wrapping bucket loop (`src/zone_selector.cpp`):** Replaced `std::uint8_t` loop counter with `std::size_t` when populating `(articulation, key)` buckets, and added regression tests for `key_high = 127`, full `0..127` range, and selection at MIDI key `127`.
+2. **Explicit invalid articulation rejection (`include/kestrel/zone_selector.hpp`, `src/zone_selector.cpp`):** Changed `articulation_index()` to return `std::optional<std::size_t>` with no `Normal` fallback; `ZoneSelector::create()` rejects invalid group articulations with `ZoneSelectorErrorCode::InvalidArticulation`, and `ZoneSelector::select()` returns `ZoneSelectionStatus::InvalidInput`.
+
 ## Clean Windows Build & CTest Output
 - **Compiler:** `MSVC 19.51.36256.0` (Visual Studio 18 2026, Windows SDK `10.0.26100.0`)
 - **CMake / CTest:** `4.4.3`

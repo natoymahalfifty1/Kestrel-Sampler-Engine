@@ -7,14 +7,14 @@
 namespace kestrel {
 namespace {
 
-[[nodiscard]] constexpr std::size_t articulation_index(const ArticulationType art) noexcept {
+[[nodiscard]] constexpr std::optional<std::size_t> articulation_index(const ArticulationType art) noexcept {
     switch (art) {
         case ArticulationType::Normal: return 0U;
         case ArticulationType::Damper: return 1U;
         case ArticulationType::Release: return 2U;
         case ArticulationType::RoundRobin: return 3U;
     }
-    return 0U;
+    return std::nullopt;
 }
 
 [[nodiscard]] ZoneSelectorBuildResult make_build_error(
@@ -33,6 +33,11 @@ ZoneSelectorBuildResult ZoneSelector::create(const InstrumentManifest& manifest)
     group_map.reserve(manifest.groups.size());
 
     for (const GroupDefinition& group : manifest.groups) {
+        if (!articulation_index(group.articulation).has_value()) {
+            return make_build_error(
+                ZoneSelectorErrorCode::InvalidArticulation,
+                "invalid articulation in group: " + group.id);
+        }
         if (!group_map.emplace(group.id, selector.groups_.size()).second) {
             return make_build_error(
                 ZoneSelectorErrorCode::DuplicateIdentifier,
@@ -88,9 +93,15 @@ ZoneSelectorBuildResult ZoneSelector::create(const InstrumentManifest& manifest)
         const std::size_t group_idx = group_it->second;
         selector.zones_.push_back(ZoneEntry{zone, group_idx});
 
-        const std::size_t art_idx = articulation_index(selector.groups_[group_idx].articulation);
-        for (std::uint8_t k = zone.key_low; k <= zone.key_high; ++k) {
-            temp_buckets[art_idx][k].push_back(zone_idx);
+        const std::optional<std::size_t> art_idx =
+            articulation_index(selector.groups_[group_idx].articulation);
+        if (!art_idx.has_value()) {
+            return make_build_error(
+                ZoneSelectorErrorCode::InvalidArticulation,
+                "invalid group articulation for zone: " + zone.id);
+        }
+        for (std::size_t k = zone.key_low; k <= static_cast<std::size_t>(zone.key_high); ++k) {
+            temp_buckets[*art_idx][k].push_back(zone_idx);
         }
     }
 
@@ -122,8 +133,11 @@ ZoneSelectionResult ZoneSelector::select(
         return ZoneSelectionResult{ZoneSelectionStatus::InvalidInput, 0U, std::nullopt};
     }
 
-    const std::size_t art_idx = articulation_index(articulation);
-    const BucketRange range = buckets_[art_idx][midi_key];
+    const std::optional<std::size_t> art_idx = articulation_index(articulation);
+    if (!art_idx.has_value()) {
+        return ZoneSelectionResult{ZoneSelectionStatus::InvalidInput, 0U, std::nullopt};
+    }
+    const BucketRange range = buckets_[*art_idx][midi_key];
 
     std::size_t match_count = 0U;
     std::size_t matched_zone_idx = 0U;
