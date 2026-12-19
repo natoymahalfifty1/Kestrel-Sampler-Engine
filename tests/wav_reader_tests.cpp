@@ -255,6 +255,119 @@ void test_data_before_fmt_and_non_finite_float_rejection() {
         require(!res.ok() && res.error.code == kestrel::WavErrorCode::InvalidFmtChunk,
                 "extensible float32 with 24 valid bits must fail");
     }
+
+    // Extensible PCM24 with valid_bits == 24 succeeds
+    {
+        std::vector<std::uint8_t> chunks;
+        append_tag(chunks, "fmt ");
+        append_u32_le(chunks, 40U);
+        append_u16_le(chunks, 0xFFFEU);
+        append_u16_le(chunks, 1U);
+        append_u32_le(chunks, 48000U);
+        append_u32_le(chunks, 48000U * 3U);
+        append_u16_le(chunks, 3U);
+        append_u16_le(chunks, 24U);
+        append_u16_le(chunks, 22U);
+        append_u16_le(chunks, 24U);
+        append_u32_le(chunks, 4U);
+        const std::uint8_t guid[16] = {
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+            0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71
+        };
+        chunks.insert(chunks.end(), std::begin(guid), std::end(guid));
+        append_tag(chunks, "data");
+        append_u32_le(chunks, 3U);
+        chunks.push_back(0x00U);
+        chunks.push_back(0x00U);
+        chunks.push_back(0x40U);
+        chunks.push_back(0x00U); // pad
+
+        const auto wav = make_wav(chunks);
+        const auto res = kestrel::decode_wav(wav);
+        require(res.ok(), "extensible PCM24 with valid_bits == 24 must succeed");
+        require(std::abs(res.buffer->sample(0U, 0U) - 0.5F) < 1.0e-6F, "extensible PCM24 value mismatch");
+    }
+
+    // Extensible PCM24 with valid_bits == 20 (non-equal valid/container bits) rejected
+    {
+        std::vector<std::uint8_t> chunks;
+        append_tag(chunks, "fmt ");
+        append_u32_le(chunks, 40U);
+        append_u16_le(chunks, 0xFFFEU);
+        append_u16_le(chunks, 1U);
+        append_u32_le(chunks, 48000U);
+        append_u32_le(chunks, 48000U * 3U);
+        append_u16_le(chunks, 3U);
+        append_u16_le(chunks, 24U);
+        append_u16_le(chunks, 22U);
+        append_u16_le(chunks, 20U);
+        append_u32_le(chunks, 4U);
+        const std::uint8_t guid[16] = {
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+            0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71
+        };
+        chunks.insert(chunks.end(), std::begin(guid), std::end(guid));
+        append_tag(chunks, "data");
+        append_u32_le(chunks, 3U);
+        chunks.push_back(0x00U);
+        chunks.push_back(0x00U);
+        chunks.push_back(0x40U);
+        chunks.push_back(0x00U);
+
+        const auto wav = make_wav(chunks);
+        const auto res = kestrel::parse_wav_metadata(wav);
+        require(!res.ok() && res.error.code == kestrel::WavErrorCode::UnsupportedFormat,
+                "extensible PCM with valid_bits < bits_per_sample must be rejected");
+    }
+
+    // Extensible cbSize exceeding fmt chunk size rejected
+    {
+        std::vector<std::uint8_t> chunks;
+        append_tag(chunks, "fmt ");
+        append_u32_le(chunks, 40U);
+        append_u16_le(chunks, 0xFFFEU);
+        append_u16_le(chunks, 1U);
+        append_u32_le(chunks, 48000U);
+        append_u32_le(chunks, 48000U * 4U);
+        append_u16_le(chunks, 4U);
+        append_u16_le(chunks, 32U);
+        append_u16_le(chunks, 30U); // 18 + 30 = 48 > 40
+        append_u16_le(chunks, 32U);
+        append_u32_le(chunks, 4U);
+        const std::uint8_t guid[16] = {
+            0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+            0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71
+        };
+        chunks.insert(chunks.end(), std::begin(guid), std::end(guid));
+        append_tag(chunks, "data");
+        append_u32_le(chunks, 4U);
+        append_u32_le(chunks, 0U);
+
+        const auto wav = make_wav(chunks);
+        const auto res = kestrel::parse_wav_metadata(wav);
+        require(!res.ok() && res.error.code == kestrel::WavErrorCode::InvalidFmtChunk,
+                "extensible cbSize exceeding fmt chunk size must fail");
+    }
+
+    // Odd-sized final RIFF chunk missing required pad byte rejected
+    {
+        std::vector<std::uint8_t> chunks;
+        append_fmt_chunk(chunks, 1U, 1U, 44100U, 16U, 2U);
+        append_tag(chunks, "data");
+        append_u32_le(chunks, 2U);
+        append_u16_le(chunks, 0U);
+        append_tag(chunks, "JUNK");
+        append_u32_le(chunks, 3U);
+        chunks.push_back(1U);
+        chunks.push_back(2U);
+        chunks.push_back(3U);
+        // intentionally omit 4th pad byte
+
+        const auto wav = make_wav(chunks);
+        const auto res = kestrel::parse_wav_metadata(wav);
+        require(!res.ok() && res.error.code == kestrel::WavErrorCode::TruncatedChunk,
+                "odd-sized RIFF chunk missing pad byte must fail with TruncatedChunk");
+    }
 }
 
 void test_malformed_and_truncated_files() {

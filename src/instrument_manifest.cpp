@@ -75,7 +75,12 @@ using detail::JsonValue;
         error = ManifestError{ManifestErrorCode::InvalidFieldType, "field must be a finite number: " + std::string(key)};
         return false;
     }
-    out = static_cast<float>(*d);
+    const float narrowed = static_cast<float>(*d);
+    if (!std::isfinite(narrowed)) {
+        error = ManifestError{ManifestErrorCode::InvalidFieldValue, "field overflows float range: " + std::string(key)};
+        return false;
+    }
+    out = narrowed;
     return true;
 }
 

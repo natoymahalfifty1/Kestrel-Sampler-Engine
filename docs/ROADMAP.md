@@ -10,10 +10,10 @@
 
 **Exit gate:** Clean Windows build, passing tests, no platform-specific code in the core.
 
-## KSE-002 — WAV Reader and Instrument Manifest (implemented)
-- [x] Versioned JSON manifest.
-- [x] Safe WAV RIFF parser and decoder.
-- [x] PCM16/24/32 and IEEE float32 coverage.
+## KSE-002 — WAV Reader and Instrument Manifest (remediated; pending review)
+- [x] Versioned JSON manifest (with float-narrowing overflow checks).
+- [x] Safe WAV RIFF parser and decoder (word-pad enforcement, bounded `cbSize`).
+- [x] PCM16/24/32, IEEE float32, and `WAVE_FORMAT_EXTENSIBLE` (`valid_bits == bits_per_sample`) coverage.
 - [x] Header, truncation, endian, overflow and malformed-file tests.
 - [x] Sample provenance and local asset path policy.
 

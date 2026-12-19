@@ -106,14 +106,22 @@ struct ParsedFmt final {
         }
         const std::uint16_t cb_size = read_u16_le(chunk, 16U);
         valid_bits = read_u16_le(chunk, 18U);
-        if (cb_size < 22U || valid_bits == 0U || valid_bits > bits_per_sample) {
-            error = WavError{WavErrorCode::InvalidFmtChunk, "invalid extensible fmt parameters"};
+        if (cb_size < 22U || static_cast<std::size_t>(cb_size) > chunk.size() - 18U) {
+            error = WavError{WavErrorCode::InvalidFmtChunk, "extensible fmt cbSize inconsistent with chunk size"};
+            return false;
+        }
+        if (valid_bits == 0U || valid_bits > bits_per_sample) {
+            error = WavError{WavErrorCode::InvalidFmtChunk, "invalid extensible valid_bits"};
             return false;
         }
         std::array<std::uint8_t, 16> subformat{};
         std::memcpy(subformat.data(), chunk.data() + 24U, subformat.size());
         if (subformat == kSubformatPcm) {
             resolved_format = kFormatPcm;
+            if (valid_bits != bits_per_sample) {
+                error = WavError{WavErrorCode::UnsupportedFormat, "extensible PCM requires valid_bits equal to bits_per_sample"};
+                return false;
+            }
         } else if (subformat == kSubformatIeeeFloat) {
             resolved_format = kFormatIeeeFloat;
             if (valid_bits != 32U) {
@@ -281,8 +289,8 @@ WavMetadataResult parse_wav_metadata(const std::span<const std::uint8_t> bytes) 
         const std::uint64_t chunk_size_u64 = static_cast<std::uint64_t>(chunk_size_u32);
         const std::uint64_t padded_size_u64 = chunk_size_u64 + (chunk_size_u64 & 1ULL);
 
-        if (chunk_size_u64 > static_cast<std::uint64_t>(riff_end) - payload_offset_u64) {
-            return make_meta_error(WavErrorCode::TruncatedChunk, "RIFF chunk payload extends past container boundary");
+        if (padded_size_u64 > static_cast<std::uint64_t>(riff_end) - payload_offset_u64) {
+            return make_meta_error(WavErrorCode::TruncatedChunk, "RIFF chunk payload or pad byte extends past container boundary");
         }
 
         const std::size_t payload_offset = static_cast<std::size_t>(payload_offset_u64);
@@ -304,11 +312,7 @@ WavMetadataResult parse_wav_metadata(const std::span<const std::uint8_t> bytes) 
             }
         }
 
-        if (padded_size_u64 > static_cast<std::uint64_t>(riff_end) - payload_offset_u64) {
-            offset = riff_end;
-        } else {
-            offset = static_cast<std::size_t>(payload_offset_u64 + padded_size_u64);
-        }
+        offset = static_cast<std::size_t>(payload_offset_u64 + padded_size_u64);
     }
 
     if (!has_fmt) {

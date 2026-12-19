@@ -273,6 +273,40 @@ void test_duplicates_loop_and_sha256() {
     // Trailing slash or dot segment in asset path
     require(!kestrel::is_safe_relative_asset_path("samples/"), "trailing slash must be rejected");
     require(!kestrel::is_safe_relative_asset_path("./a.wav"), "dot segment must be rejected");
+
+    // Finite JSON double overflowing float range rejected
+    {
+        const std::string json = R"({
+            "schema_version": 1,
+            "instrument": { "id": "a", "name": "A" },
+            "groups": [{ "id": "g1", "gain_db": 1e300 }],
+            "zones": []
+        })";
+        const auto res = kestrel::parse_instrument_manifest_json(json);
+        require(!res.ok() && res.error.code == kestrel::ManifestErrorCode::InvalidFieldValue,
+                "finite double overflowing float must be rejected");
+    }
+    {
+        const std::string json = R"({
+            "schema_version": 1,
+            "instrument": { "id": "a", "name": "A" },
+            "groups": [{ "id": "g1" }],
+            "zones": [{
+                "id": "z1",
+                "group_id": "g1",
+                "sample_path": "a.wav",
+                "key_low": 60,
+                "key_high": 60,
+                "root_key": 60,
+                "velocity_low": 1,
+                "velocity_high": 127,
+                "tuning_cents": -1e300
+            }]
+        })";
+        const auto res = kestrel::parse_instrument_manifest_json(json);
+        require(!res.ok() && res.error.code == kestrel::ManifestErrorCode::InvalidFieldValue,
+                "negative finite double overflowing float must be rejected");
+    }
 }
 
 } // namespace

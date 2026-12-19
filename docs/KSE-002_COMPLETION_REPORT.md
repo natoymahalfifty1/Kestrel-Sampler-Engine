@@ -8,8 +8,8 @@
 - **Safe WAV RIFF Parser & Decoder** ([`wav_reader.hpp`](../include/kestrel/wav_reader.hpp), [`wav_reader.cpp`](../src/wav_reader.cpp))
   - Parses RIFF/WAVE headers and chunks with 64-bit bounds arithmetic, word-aligned chunk padding, and `RIFX` big-endian rejection.
   - Supports `PCM16`, `PCM24` (with 24-bit sign extension), `PCM32`, `IEEE float32`, and `WAVE_FORMAT_EXTENSIBLE` (PCM / IEEE float GUIDs).
-  - Supports `data` chunk appearing before or after `fmt `, skips unknown chunks safely, and validates `block_align` and frame alignment.
-  - Rejects non-finite (`NaN`, `±Inf`) IEEE float32 samples (`WavErrorCode::InvalidSampleData`) and extensible IEEE float with `valid_bits != 32`.
+  - Extensible policy: requires `18 + cbSize <= fmt_chunk_size`, requires `valid_bits == bits_per_sample` for PCM (rejects non-equal valid/container bit depths with `WavErrorCode::UnsupportedFormat`), and requires `valid_bits == 32` for IEEE float32 (`WavErrorCode::InvalidFmtChunk`).
+  - Rejects odd-sized RIFF chunks missing their required word-alignment pad byte (`WavErrorCode::TruncatedChunk`) and rejects non-finite (`NaN`, `±Inf`) IEEE float32 samples (`WavErrorCode::InvalidSampleData`).
 - **Bounded Dependency-Free JSON Parser** ([`json_parser.hpp`](../src/json_parser.hpp), [`json_parser.cpp`](../src/json_parser.cpp))
   - Enforces max input size (`16 MiB`) and max nesting depth (`64`).
   - Supports RFC 8259 string escapes including UTF-16 surrogate pairs (and rejects unpaired surrogates).
@@ -30,6 +30,12 @@
 3. Rejected duplicate JSON object keys in `json_parser.cpp` to prevent key-smuggling.
 4. Added UTF-16 surrogate pair decoding and unpaired-surrogate rejection in `json_parser.cpp`.
 5. Hardened `is_safe_relative_asset_path` against `.` segments, trailing slashes, and control characters, and validated `loop` bounds against `[sample_start, sample_end]`.
+
+## KSE-002-R1 Remediation Fixes Applied
+1. **Extensible PCM valid-bit policy:** Explicitly rejected `valid_bits != bits_per_sample` for `WAVE_FORMAT_EXTENSIBLE` PCM (`WavErrorCode::UnsupportedFormat`), and added passing (`24`-in-`24`) and failing (`20`-in-`24`) regression tests.
+2. **Extensible `cbSize` bounds:** Validated `18 + cbSize <= chunk.size()` in `parse_fmt_chunk` (`WavErrorCode::InvalidFmtChunk`) and added a regression test.
+3. **Odd-sized RIFF chunk pad byte:** Required the full word-padded chunk extent (`padded_size_u64`) to fit within the RIFF container (`WavErrorCode::TruncatedChunk`), rejecting odd-sized final chunks missing their pad byte.
+4. **JSON double-to-float overflow:** Validated `std::isfinite(static_cast<float>(*d))` in `get_optional_float` (`ManifestErrorCode::InvalidFieldValue`) and added regression tests for `1e300` / `-1e300`.
 
 ## Clean Windows Build & Test Evidence
 - **Compiler:** `MSVC 19.51.36256.0` (Visual Studio 18 2026, Windows SDK `10.0.26100.0`)
@@ -53,5 +59,5 @@
 
   100% tests passed out of 3
 
-  Total Test time (real) =   0.07 sec
+  Total Test time (real) =   0.08 sec
   ```
