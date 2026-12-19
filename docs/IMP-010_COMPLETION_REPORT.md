@@ -90,10 +90,8 @@ Exact match to KSE-005 v14 Section 8.5:
 Following independent review of PR #20 (`1f7bb2bd89592f390b4b9d7874b693a42d723bf2`):
 
 - **R1 — Empty-buffer contract (`AudioBuffer` vs Section 8.5):**
-  - Confirmed that `AudioBuffer::resize(channels, frames)` (KSE-001) throws `std::invalid_argument` when `channels == 0 || frames == 0`, so a valid mono/stereo zero-frame `AudioBuffer` cannot be constructed via the public API.
-  - Preserved KSE-001 `AudioBuffer` behavior unchanged (no silent API modification, no UB/layout hacks). Retained the defensive `if (frames == 0U)` branch in `src/audio_analysis.cpp` for future compatibility.
-  - Added `test_empty_buffer_contract()` verifying both that `AudioBuffer(2, 0)` still throws `std::invalid_argument` and that a default-constructed `0x0` `AudioBuffer{}` returns `valid == false`, `fft_frames_analyzed == 0`, `spectral_centroid_hz == 0.0`, and all bands `0 / -144.0 dBFS`.
-  - Documented this spec/API limitation honestly under Known Limitations below.
+  - Originally confirmed that `AudioBuffer::resize(channels, frames)` (KSE-001) throws `std::invalid_argument` when `channels == 0 || frames == 0`, so a valid mono/stereo zero-frame `AudioBuffer` could not be constructed via the existing public API (and initially documented that limitation while verifying default-constructed `0x0` `AudioBuffer{}` returns `valid == false`).
+  - **Subsequently resolved** by adding the backward-compatible factory `AudioBuffer::make_empty(std::size_t channels)` (detailed below), making the `if (frames == 0U)` branch in `src/audio_analysis.cpp` cleanly reachable and directly tested for both mono and stereo without modifying existing constructors or `resize()` behavior.
 - **R2 — Multi-frame spectral averaging test (`test_multiframe_spectral_averaging`):**
   - 8,192-frame mono fixture at 48 kHz (`3` overlapping FFT frames, `hop = 2048`): `[0, 4096)` contains a unit-amplitude bin-centered sine at `k0 = 100` (`1171.875 Hz`, band 3); `[4096, 8192)` is silence.
   - Analytical band-3 energies: Frame 0 = `1.50`, Frame 1 (symmetric half-Hann) = `0.75`, Frame 2 = `0.00`. Expected average = `(1.50 + 0.75 + 0.00) / 3 = 0.75` (`-1.249 dBFS`), whereas an unaveraged sum would be `2.25` (`+3.522 dBFS`).
@@ -158,6 +156,14 @@ To satisfy the KSE-005 v14 Section 8.7 valid zero-frame mono/stereo buffer contr
   11. `kestrel_wav_writer_tests` — Passed (0.08s)
   12. `kestrel_offline_renderer_tests` — Passed (0.08s)
   13. `kestrel_audio_analysis_tests` — Passed (0.04s)
+
+### Final Cleanup Validation Evidence (`5db4850d2ee571be2e53404a9b81300b275e5a7e`, Windows Release)
+
+- **Compiler:** `MSVC 19.51.36256.0` (`Visual Studio 18 2026`, Windows SDK `10.0.26100.0`)
+- **Build directory:** `%LOCALAPPDATA%\Temp\kse-build-imp-010-final` (clean configure, Release build, `/W4 /WX /permissive-`)
+- **Compiler warnings:** 0 warnings from project source files (MSBuild emitted `MSB8029` only because the build dir resides under `Temp`).
+- **CTest result:** `100% tests passed out of 13` (`2.26 sec`).
+- **Linux GitHub Actions CI:** Run `50550434281` ([run](https://github.com/natoymahalfifty1/Kestrel-Sampler-Engine/actions/runs/50550434281)), Job `155978120871` (`build-and-test`, [job](https://github.com/natoymahalfifty1/Kestrel-Sampler-Engine/actions/runs/50550434281/job/155978120871)) — `completed` / `success`, `100% tests passed out of 13`.
 
 ## Known Limitations / Unresolved Findings
 
