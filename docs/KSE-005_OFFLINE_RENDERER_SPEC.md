@@ -1,6 +1,6 @@
 # KSE-005 Offline MIDI Renderer & Golden References Specification
 
-**Status:** Revised Proposal v11 (Design Only — awaiting independent review and acceptance)  
+**Status:** Revised Proposal v12 (Design Only — awaiting independent review and acceptance)  
 **Tracking Issue:** #5  
 **Base Commit:** `41ac9747e12179b9c7fc83be98747add423a1a92`  
 
@@ -8,7 +8,13 @@
 
 ## Resolution Matrix
 
-### Review #10 Findings
+### Review #11 Findings
+| Finding | Summary | Specification Section |
+|---|---|---|
+| R11-1 | Added `constructed_sample_arena_count_` and `sample_arena_capacity_`, single authoritative cleanup owner (local `SampleBank`, no competing guard), 7-step failure cleanup table, and step-by-step custom move ctor / move assignment / reverse-order destructor | Sections 4.2 & 8.2 |
+| R11-2 | Removed default member initializers from trivial arena records so `allocate_array<T>()` satisfies `is_trivially_default_constructible_v && is_trivially_copyable_v && is_trivially_destructible_v`; replaced `std::span<BoundedArena>` with `std::byte* sample_arena_storage_` + `std::construct_at` / `std::launder` / `std::destroy_at` (zero array-cookie UB, zero typed pointer arithmetic on non-trivial handles); added full arena-backed span table and `BoundedArena` safety contract | Sections 8.2 & 8.6 |
+
+### Review #10 Findings (Previously Resolved)
 | Finding | Summary | Specification Section |
 |---|---|---|
 | R10-1 | Removed `std::vector<BoundedArena> sample_arenas_` from `SampleBank`; placed `std::span<BoundedArena>` handle array inside `metadata_arena_` (`unique_assets * sizeof(BoundedArena)` + alignment), with explicit `std::construct_at`/`std::destroy` lifecycle, move stability, and failure cleanup | Sections 4.2 & 8.2 |
@@ -275,7 +281,22 @@ Because C++20 has no standard 128-bit integer and `delta_ticks * 48000 * tempo_u
     - `BoundedSampleAsset[]` (`unique_assets * sizeof(BoundedSampleAsset)`, aligned to `8 B`)
     - `BoundedArena[]` handle array (`unique_assets * sizeof(BoundedArena)`, aligned to `alignof(BoundedArena)`, `<= 16,384 * 40 B = 640 KiB`)
     If `exact_metadata_bytes > config.max_metadata_bytes` (or any `BoundedArena::allocate` fails), `load_sample_bank()` immediately returns `SampleBankErrorCode::MetadataLimitExceeded` with `bank == std::nullopt`.
-  - **Lifecycle of `sample_arenas_` inside `metadata_arena_`:** Each `BoundedArena` handle is placement-constructed via `std::construct_at(&sample_arenas_[i])` (`noexcept`). If any subsequent asset fails validation/budget/decode, a RAII guard destroys `sample_arenas_[0..constructed-1]` via `std::destroy_n` (releasing all previously allocated sample arenas) before `metadata_arena_` is freed. `SampleBank(SampleBank&&)` transfers `metadata_arena_` (whose `std::unique_ptr<std::byte[]>` heap address does not move, keeping `sample_arenas_`, `assets_`, and `BoundedSampleAsset::planar_samples` pointers valid!) and clears the moved-from `sample_arenas_ = {}`. `~SampleBank()` calls `std::destroy(sample_arenas_.begin(), sample_arenas_.end())` before `metadata_arena_` is destroyed.
+  - **Single authoritative ownership & exact lifecycle of `BoundedArena` handles inside `metadata_arena_`:**
+    - `SampleBank` stores `std::byte* sample_arena_storage_{nullptr};`, `std::size_t sample_arena_capacity_{0U};`, and `std::size_t constructed_sample_arena_count_{0U};`. We **do not** form a `std::span<BoundedArena>` or perform typed `BoundedArena*` pointer arithmetic over raw storage (avoiding C++20 array-cookie/provenance UB for non-trivially destructible types).
+    - **Class invariant (always holds):** `0 <= constructed_sample_arena_count_ <= sample_arena_capacity_`. Only slots `0..constructed_sample_arena_count_-1` (at byte offset `sample_arena_storage_ + i * sizeof(BoundedArena)`, accessed via `std::launder(reinterpret_cast<BoundedArena*>(...))`) are live objects.
+    - **Single owner:** The local `SampleBank bank;` in `load_sample_bank()` is the **sole** cleanup owner throughout construction. There is **no** separate RAII guard that could double-destroy handles.
+    - **Increment rule:** `constructed_sample_arena_count_` increments from `i` to `i + 1` **only immediately after** `std::construct_at(slot_ptr(i))` succeeds (`noexcept`). It never increments on failed allocation or construction and can never exceed `sample_arena_capacity_`.
+    - **Step-by-step failure cleanup (all return `bank == std::nullopt` with zero leaks/double-destruction):**
+      1. *Failure before `metadata_arena_` allocation:* `bank` is empty (`constructed_sample_arena_count_ == 0`); `~SampleBank()` is a no-op.
+      2. *Failure after `metadata_arena_` allocation, before handle construction:* `constructed_sample_arena_count_ == 0`; `~SampleBank()` destroys 0 handles and releases `metadata_arena_`.
+      3. *Failure during handle construction (at index `i`):* `~SampleBank()` destroys only `[0, i)` in reverse order (`i-1` down to `0`), then releases `metadata_arena_`.
+      4. *Failure creating an individual sample arena (asset `i`):* handle `i` stays default/empty (or is never incremented), `~SampleBank()` destroys `[0, constructed_sample_arena_count_)` (releasing all earlier sample arenas), then releases `metadata_arena_`.
+      5. *Failure during WAV decode (`decode_wav_into`) for asset `i`:* `~SampleBank()` destroys all live handles including asset `i`'s newly allocated sample arena, freeing it cleanly, then releases `metadata_arena_`.
+      6. *Failure while loading a later asset after earlier assets succeeded:* same as (5); every earlier sample arena is destroyed exactly once in reverse order before `metadata_arena_` is freed.
+      7. *Failure while populating metadata records:* `~SampleBank()` destroys `[0, constructed_sample_arena_count_)`, resets state, and frees `metadata_arena_`.
+    - **Custom `~SampleBank()`:** Destroys `i = constructed_sample_arena_count_` down to `1` via `std::destroy_at(slot_ptr(i - 1))`, sets `constructed_sample_arena_count_ = 0`, clears `sample_arena_storage_ = nullptr`, `sample_arena_capacity_ = 0`, and all spans, then lets `metadata_arena_` release its backing `std::unique_ptr<std::byte[]>`.
+    - **Custom move constructor `SampleBank(SampleBank&& other) noexcept`:** Transfers `metadata_arena_` (backing heap pointer does not move, preserving all interior pointers/spans and `BoundedSampleAsset::planar_samples`), copies all spans, `sample_arena_storage_`, `sample_arena_capacity_`, `constructed_sample_arena_count_`, and `total_decoded_bytes_`; then clears `other` (`sample_arena_storage_ = nullptr`, `sample_arena_capacity_ = 0`, `constructed_sample_arena_count_ = 0`, empty spans, `total_decoded_bytes_ = 0`).
+    - **Custom move assignment `SampleBank& operator=(SampleBank&& other) noexcept`:** Guards `if (this == &other) return *this;`. First executes the same reverse-order destruction loop on `*this`'s live handles, clears `*this`'s spans/pointers/counts, and releases `*this`'s old `metadata_arena_`; then performs the exact same ownership transfer from `other` and clears `other`.
 - **Ownership distinction:**
   - Caller-owned `InstrumentManifest` is **excluded** from `SampleBank` and renderer budgets.
   - `SampleBank`-owned `metadata_arena_` is bounded by `config.max_metadata_bytes <= 16 MiB` (`dedup_arena <= 384 KiB` is temporary during `load_sample_bank()`).
@@ -568,27 +589,27 @@ struct SampleBankConfig final {
 };
 
 struct BoundedSampleAsset final {
-    std::uint32_t sample_rate{0U};
-    std::uint16_t channel_count{0U};
-    std::uint64_t frame_count{0U};
-    std::size_t sample_count{0U};
-    float* planar_samples{nullptr}; // points into sample_arenas_[asset_index]
+    std::uint32_t sample_rate;
+    std::uint16_t channel_count;
+    std::uint64_t frame_count;
+    std::size_t sample_count;
+    float* planar_samples; // points into sample_arena_at(asset_index)
 };
 
 struct ZoneAssetBinding final {
-    std::size_t asset_index{0U};
-    std::uint64_t sample_start{0U};
-    std::uint64_t effective_end{0U};
-    bool loop_enabled{false};
-    std::uint64_t loop_start_frame{0U};
-    std::uint64_t loop_end_frame{0U};
+    std::size_t asset_index;
+    std::uint64_t sample_start;
+    std::uint64_t effective_end;
+    bool loop_enabled;
+    std::uint64_t loop_start_frame;
+    std::uint64_t loop_end_frame;
 };
 
 struct SampleBankLoadResult;
 
 /// Immutable offline decoded sample store owned by caller for the render duration.
-/// Retains all metadata, sample_arenas_ handles, and decoded samples in BoundedArena instances
-/// (zero std::vector members). Move-only; custom move/dtor preserve arena stability.
+/// Retains all metadata, BoundedArena handle slots, and decoded samples in BoundedArena
+/// storage (zero std::vector members). Move-only; custom move/dtor guarantee exact lifetime.
 class SampleBank final {
 public:
     SampleBank(SampleBank&& other) noexcept;
@@ -617,19 +638,23 @@ private:
         const SampleBankConfig& config);
 
     struct StringSlice final {
-        std::uint32_t offset{0U};
-        std::uint32_t length{0U};
+        std::uint32_t offset;
+        std::uint32_t length;
     };
 
     SampleBank() = default;
+    [[nodiscard]] BoundedArena* sample_arena_slot(std::size_t index) noexcept;
+    void release_live_handles() noexcept;
 
     BoundedArena metadata_arena_;
-    StringSlice instrument_id_{};
+    StringSlice instrument_id_{0U, 0U};
     std::span<StringSlice> zone_id_slices_;
     std::span<StringSlice> asset_path_slices_;
     std::span<BoundedSampleAsset> assets_;
     std::span<ZoneAssetBinding> zone_bindings_;
-    std::span<BoundedArena> sample_arenas_; // lives inside metadata_arena_
+    std::byte* sample_arena_storage_{nullptr};
+    std::size_t sample_arena_capacity_{0U};
+    std::size_t constructed_sample_arena_count_{0U}; // invariant: 0 <= count <= capacity
     std::size_t total_decoded_bytes_{0U};
 };
 
@@ -892,8 +917,10 @@ struct RenderAnalysisReport final {
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <type_traits>
@@ -912,18 +939,25 @@ public:
 
     [[nodiscard]] static std::optional<BoundedArena> create(std::size_t capacity_bytes) noexcept;
 
-    /// Alignment must be a power of 2. Returns nullptr and increments failed_allocations_
-    /// on overflow or insufficient capacity (never falls back to global new).
+    /// Alignment must be a nonzero power of 2.
+    /// If bytes == 0: validates alignment; leaves offset_/high_water_bytes_ unchanged; returns nullptr.
+    /// Overflow-safe alignment: rem = offset_ % alignment; pad = rem == 0 ? 0 : alignment - rem.
+    /// On invalid alignment, overflow, or insufficient capacity: leaves offset_/high_water_bytes_
+    /// unchanged, increments failed_allocations_, and returns nullptr (no fallback, no rollback).
     [[nodiscard]] void* allocate_bytes(std::size_t bytes, std::size_t alignment) noexcept;
 
-    /// Allocates and value-initializes count trivially destructible T elements.
+    /// Allocates and zero-initializes count implicit-lifetime T elements inside the arena.
+    /// Requires T to be an implicit-lifetime aggregate (trivially default-constructible,
+    /// trivially copyable, trivially destructible) so C++20 P0593R6 permits forming std::span<T>
+    /// over std::launder(reinterpret_cast<T*>(raw)) with zero array-cookie overhead.
     /// Returns empty span on count == 0, or on overflow / insufficient capacity
-    /// (incrementing failed_allocations_ in the error case).
+    /// (incrementing failed_allocations_ and leaving arena usage unchanged).
     template <typename T>
     [[nodiscard]] std::span<T> allocate_array(const std::size_t count) noexcept {
         static_assert(std::is_trivially_default_constructible_v<T> &&
+                          std::is_trivially_copyable_v<T> &&
                           std::is_trivially_destructible_v<T>,
-                      "allocate_array<T> requires trivial construction and destruction");
+                      "allocate_array<T> requires trivial default-constructible, copyable, destructible T");
         if (count == 0U) {
             return {};
         }
@@ -931,12 +965,13 @@ public:
             ++failed_allocations_;
             return {};
         }
-        void* raw = allocate_bytes(count * sizeof(T), alignof(T));
+        const std::size_t bytes = count * sizeof(T);
+        void* raw = allocate_bytes(bytes, alignof(T));
         if (raw == nullptr) {
             return {};
         }
-        T* ptr = static_cast<T*>(raw);
-        std::uninitialized_value_construct_n(ptr, count);
+        std::memset(raw, 0, bytes);
+        T* ptr = std::launder(static_cast<T*>(raw));
         return std::span<T>(ptr, count);
     }
 
@@ -1020,34 +1055,34 @@ struct ZoneSelectorLimits final {
 
 struct BoundedGroup final {
     std::string_view id; // points into BoundedZoneSelector::arena_
-    ArticulationType articulation{ArticulationType::Normal};
-    float gain_db{0.0F};
-    float pan{0.0F};
+    ArticulationType articulation;
+    float gain_db;
+    float pan;
 };
 
 struct BoundedZone final {
     std::string_view id; // points into BoundedZoneSelector::arena_
-    std::size_t group_index{0U};
-    std::uint8_t key_low{0U};
-    std::uint8_t key_high{127U};
-    std::uint8_t root_key{60U};
-    std::uint8_t velocity_low{1U};
-    std::uint8_t velocity_high{127U};
-    float gain_db{0.0F};
-    float tuning_cents{0.0F};
-    float pan{0.0F};
-    bool has_sample_rate{false};
-    std::uint32_t sample_rate{0U};
-    bool has_channel_count{false};
-    std::uint16_t channel_count{0U};
-    bool has_frame_count{false};
-    std::uint64_t frame_count{0U};
-    std::uint64_t sample_start{0U};
-    bool has_sample_end{false};
-    std::uint64_t sample_end{0U};
-    bool loop_enabled{false};
-    std::uint64_t loop_start_frame{0U};
-    std::uint64_t loop_end_frame{0U};
+    std::size_t group_index;
+    std::uint8_t key_low;
+    std::uint8_t key_high;
+    std::uint8_t root_key;
+    std::uint8_t velocity_low;
+    std::uint8_t velocity_high;
+    float gain_db;
+    float tuning_cents;
+    float pan;
+    bool has_sample_rate;
+    std::uint32_t sample_rate;
+    bool has_channel_count;
+    std::uint16_t channel_count;
+    bool has_frame_count;
+    std::uint64_t frame_count;
+    std::uint64_t sample_start;
+    bool has_sample_end;
+    std::uint64_t sample_end;
+    bool loop_enabled;
+    std::uint64_t loop_start_frame;
+    std::uint64_t loop_end_frame;
 };
 
 struct BoundedSelectedZone final {
@@ -1148,6 +1183,22 @@ struct ZoneSelectorBuildResult final {
 ```
 - **Renderer call path:** `render_midi_to_*` validates `config.selector_limits` and calls `ZoneSelector::create_bounded(manifest, config.selector_limits)` (failing with `RenderErrorCode::SelectorBuildFailed` if `!ok()`), then passes the `BoundedZoneSelector` into `VoiceEngine::note_on(const BoundedZoneSelector&, ...)`.
 
+### 8.6.1 Complete Arena-Backed Storage & C++20 Lifetime Table
+
+*(Also add `#include <cstring>` and `#include <new>` directly to `bounded_arena.hpp` for `std::memset` and `std::launder`. Note: `BoundedArena` is safely movable while objects live inside it because moving `std::unique_ptr<std::byte[]>` transfers pointer ownership without relocating the backing bytes.)*
+
+| Member / Storage | Arena Backing | Construction Mechanism | Destruction Mechanism | Alignment / Accounting |
+|---|---|---|---|---|
+| `char` string bytes | `metadata_arena_` / `selector.arena_` | `allocate_array<char>(total_bytes)` | Trivial (arena frees backing) | `alignof(char) == 1`, exact byte count |
+| `StringSlice[]` | `metadata_arena_` | `allocate_array<StringSlice>(N)` (zero-init implicit-lifetime) | Trivial | `alignof(StringSlice) == 4` + padding |
+| `BoundedSampleAsset[]` | `metadata_arena_` | `allocate_array<BoundedSampleAsset>(N)` (zero-init implicit-lifetime) | Trivial | `alignof(BoundedSampleAsset) == 8` + padding |
+| `ZoneAssetBinding[]` | `metadata_arena_` | `allocate_array<ZoneAssetBinding>(N)` (zero-init implicit-lifetime) | Trivial | `alignof(ZoneAssetBinding) == 8` + padding |
+| `BoundedArena` handles (`std::byte*` slots, **no** `std::span<BoundedArena>`) | `metadata_arena_` | `allocate_bytes(N * sizeof(BoundedArena), alignof(BoundedArena))` + per-slot `std::construct_at` | Reverse-order `std::destroy_at` for `[0, constructed_sample_arena_count_)` | `alignof(BoundedArena) == 8` + padding (`sizeof` is a multiple of `alignof`) |
+| `BoundedGroup[]` | `selector.arena_` | `allocate_array<BoundedGroup>(N)` (zero-init implicit-lifetime) | Trivial | `alignof(BoundedGroup) == 8` + padding |
+| `BoundedZone[]` | `selector.arena_` | `allocate_array<BoundedZone>(N)` (zero-init implicit-lifetime) | Trivial | `alignof(BoundedZone) == 8` + padding |
+| `bucket_indices` (`std::uint32_t[]`) | `selector.arena_` | `allocate_array<std::uint32_t>(total_indices)` | Trivial | `alignof(std::uint32_t) == 4` + padding |
+| `sort_scratch` (`std::uint32_t[]`) | scoped `BoundedArena` | `allocate_array<std::uint32_t>(max(N_g, N_z))` | Trivial | `alignof(std::uint32_t) == 4` + padding |
+
 ### 8.7 Additive Extensions to `wav_reader.hpp` & `voice_engine.hpp`
 ```cpp
 // Added to include/kestrel/wav_reader.hpp (existing parse_wav_metadata & decode_wav unchanged):
@@ -1198,12 +1249,12 @@ struct WavDecodeSpanResult final {
 ## 9. Golden Reference & Validation Plan
 
 1. **Standalone Header & Compatibility Checks:** Compile-only TU checks verifying each public header includes its own dependencies directly under C++20, plus full existing KSE-001..004 CTest regression compatibility.
-2. **`BoundedArena` Tests (`tests/bounded_arena_tests.cpp` or in `sample_bank_tests.cpp`):** Exact arena capacity, 1-byte-over-capacity allocation failure (`nullptr` + `failed_allocations() == 1`), `allocate_array<T>()` overflow & alignment/padding accounting, allocation high-water tracking, and zero upstream fallback.
+2. **`BoundedArena` Tests (`tests/bounded_arena_tests.cpp` or in `sample_bank_tests.cpp`):** Exact arena capacity, 1-byte-over-capacity allocation failure (`nullptr` + `failed_allocations() == 1`), `allocate_bytes(0, align)` and non-power-of-two alignment rejection, `allocate_array<T>()` overflow & alignment/padding accounting, allocation high-water tracking, arena move preserving live interior object addresses, zero upstream fallback, and `static_assert` C++20 triviality checks for every `allocate_array<T>` record type.
 3. **SMF Parser Tests (`tests/midi_file_tests.cpp`):** Format 0 (`track_count == 1` valid; `track_count == 2` rejected), Format 1 valid, Format 2 & SMPTE rejected, 4-byte VLQ & overflow, running status, Note-On vel 0 -> Note-Off, ignored CCs/channel messages, tempo changes & same-tick conflict, cross-track same-tick ordering (`Sustain -> NoteOff -> NoteOn`), missing EOT, post-EOT bytes ignored, truncated/oversized inputs.
 4. **Sample Bank & Preflight Tests (`tests/sample_bank_tests.cpp`):**
-   - Maximum unique assets (`16,384`) and maximum decoded-byte budget (`512 MiB` or configured limit), `metadata_arena_` exhaustion (`MetadataLimitExceeded`), `sample_arenas_` decoded exhaustion (`MemoryBudgetExceeded`), and 1-byte-over-limit failures.
-   - Zero `std::vector` allocations for `SampleBank` metadata or `sample_arenas_` handles (verified via scoped allocation hook or structural proof).
-   - `SampleBank` move construction/assignment and destruction preserving `planar_samples` validity; zero partial objects after any allocation failure.
+   - Maximum unique assets (`16,384`) and maximum decoded-byte budget (`512 MiB` or configured limit), `metadata_arena_` exhaustion (`MetadataLimitExceeded`), `sample_arena` decoded exhaustion (`MemoryBudgetExceeded`), and 1-byte-over-limit failures.
+   - Zero `std::vector` allocations for `SampleBank` metadata or `BoundedArena` handle slots.
+   - Failure & lifecycle tests: failure before any handle is constructed, after the first handle is constructed, after several handles are constructed, sample arena creation failure, decode failure after sample allocation, failure loading a later asset, destruction after every failure point, move construction (fully populated and partial internal state), move assignment into a populated destination, move assignment from a moved-from source, exactly-once destruction of each live `BoundedArena` handle, zero destruction of unconstructed storage, zero double destruction or leaks, and `planar_samples` pointer stability across moves.
    - Lexical traversal, symlink/junction containment rejection, deduplication (`16,384` path-dedup entries), >2 channel rejection, metadata/zone/string-length ceilings (`256`/`512`-byte IDs/paths), `decode_wav_into` equivalence with `decode_wav`, manifest-vs-WAV metadata mismatch, sample/loop bounds validation, and `SampleBank`/`InstrumentManifest` identity mismatch (`SampleBankMismatch`).
 4. **`BoundedZoneSelector`, `VoiceEngine` Extension & Offline Renderer Tests (`tests/offline_renderer_tests.cpp`):**
    - `ZoneSelector::create_bounded()` with `16,384` full-range (`0..127`) zones (`2,097,152` bucket indices), maximum group/zone identifier lengths, arena exhaustion (`MemoryLimitExceeded`, returning `selector == std::nullopt` with no partial state), and behavioral equivalence to `ZoneSelector::create()`.
