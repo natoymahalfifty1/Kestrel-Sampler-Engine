@@ -49,12 +49,24 @@ void write_f32_le(std::uint8_t* dst, const float value) noexcept {
     return result;
 }
 
+[[nodiscard]] WavWriteResult make_write_oom_error() noexcept {
+    WavWriteResult result;
+    result.error.code = WavWriteErrorCode::IoError;
+    return result;
+}
+
 [[nodiscard]] WavStreamOpenResult make_open_error(
     const WavWriteErrorCode code,
     std::string message) {
     WavStreamOpenResult result;
     result.error.code = code;
     result.error.message = std::move(message);
+    return result;
+}
+
+[[nodiscard]] WavStreamOpenResult make_open_oom_error() noexcept {
+    WavStreamOpenResult result;
+    result.error.code = WavWriteErrorCode::IoError;
     return result;
 }
 
@@ -192,8 +204,7 @@ WavStreamOpenResult WavFloat32StreamWriter::open(
     try {
         writer.path_ = path;
     } catch (const std::bad_alloc&) {
-        return make_open_error(
-            WavWriteErrorCode::IoError, "Failed to allocate WAV output path");
+        return make_open_oom_error();
     }
     writer.sample_rate_ = sample_rate;
     writer.channel_count_ = channel_count;
@@ -206,8 +217,7 @@ WavStreamOpenResult WavFloat32StreamWriter::open(
     try {
         writer.staging_bytes_.resize(staging_size);
     } catch (const std::bad_alloc&) {
-        return make_open_error(
-            WavWriteErrorCode::IoError, "Failed to allocate WAV staging buffer");
+        return make_open_oom_error();
     }
 
     writer.stream_.open(path, std::ios::binary | std::ios::out | std::ios::trunc);
@@ -431,9 +441,7 @@ WavWriteResult write_wav_float32_file(
             block.resize(std::min(total_frames, kMaxWavStreamBlockFrames) * channels);
         } catch (const std::bad_alloc&) {
             writer.abort_and_remove();
-            return make_write_error(
-                WavWriteErrorCode::IoError,
-                "Failed to allocate interleaved block buffer");
+            return make_write_oom_error();
         }
 
         const float* ch0 = buffer.channel_data(0U);

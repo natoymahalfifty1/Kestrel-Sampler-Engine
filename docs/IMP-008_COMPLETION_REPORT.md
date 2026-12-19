@@ -100,6 +100,31 @@ Following re-review of PR #16 (`497e042940e3eef365394c46731f212b2139c070`):
   10. `kestrel_sample_cursor_tests` — Passed (0.04s)
   11. `kestrel_wav_writer_tests` — Passed (0.06s)
 
+## PR #16 Final R3 Error-Reporting Hardening
+
+- Added `noexcept` non-allocating fallback helpers `make_open_oom_error()` and `make_write_oom_error()` in `src/wav_writer.cpp` returning `WavWriteErrorCode::IoError` with an empty default-constructed `std::string` message (zero dynamic allocation).
+- Updated all three `std::bad_alloc` handlers (`writer.path_ = path`, `writer.staging_bytes_.resize(staging_size)`, and `block.resize(...)` in `write_wav_float32_file()`) to return those helpers while preserving partial-file cleanup.
+- Extended `ScopedFailAlloc` in `tests/wav_writer_tests.cpp` with `keep_failing_after_trigger = true` across all three OOM tests, proving that fallback error construction and cleanup trigger zero subsequent allocations and do not throw another `std::bad_alloc`.
+- Also records the `std::filesystem::exists(long_path, exists_ec)` fix (`c4be2405543bf5494d6394ed16617e97ca450328`) that resolved `ENAMETOOLONG` on Linux CI.
+
+### Final R3 Hardening Local Validation Evidence (Windows Release)
+
+- **Compiler:** `MSVC 19.51.36256.0` (`Visual Studio 18 2026`, Windows SDK `10.0.26100.0`)
+- **Build directory:** `%LOCALAPPDATA%\Temp\kse-build-imp-008-r3-final` (clean configure, Release build, `/W4 /WX /permissive-`)
+- **Compiler warnings:** 0 warnings from project source files (MSBuild emitted `MSB8029` only because the build dir resides under `Temp`).
+- **CTest result:** `100% tests passed out of 11` (`1.09 sec`):
+  1. `kestrel_core_tests` — Passed (0.05s)
+  2. `kestrel_wav_reader_tests` — Passed (0.03s)
+  3. `kestrel_manifest_tests` — Passed (0.03s)
+  4. `kestrel_zone_selector_tests` — Passed (0.13s)
+  5. `kestrel_voice_engine_tests` — Passed (0.04s)
+  6. `kestrel_bounded_arena_tests` — Passed (0.03s)
+  7. `kestrel_sample_bank_tests` — Passed (0.10s)
+  8. `kestrel_midi_file_tests` — Passed (0.51s)
+  9. `kestrel_midi_scheduler_tests` — Passed (0.03s)
+  10. `kestrel_sample_cursor_tests` — Passed (0.05s)
+  11. `kestrel_wav_writer_tests` — Passed (0.05s)
+
 ## Known Limitations / Deferred Scope
 
 - Does not implement `offline_renderer.hpp`, `render_midi_to_buffer()`, `render_midi_to_wav_file()`, audio analysis, FFT, golden MIDI renders, or platform adapters (out of scope per Issue #15).
