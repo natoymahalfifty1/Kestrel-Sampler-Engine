@@ -41,7 +41,7 @@
 - [x] IMP-004 — Portable tick-to-48kHz-frame scheduler (PR #10 merged).
 - [x] IMP-005 — Sample-exact `VoiceEngine::slot_voice_id()` and `advance_slot_envelope()` (PR #11 merged).
 - [x] IMP-006 — Arena-backed `BoundedZoneSelector` and `VoiceEngine` overload (PR #12 merged).
-- [ ] IMP-007 — `SampleCursor` and sample playback core (implemented; pending review).
+- [x] IMP-007 — `SampleCursor` and sample playback core (accepted; PR #13 merged to `main`, merge commit `229069a2fe7dbc17b9f74103959b76a1d39a8349`).
 - [ ] Standard MIDI file offline renderer and WAV float32 streaming writer.
 - [ ] Peak/RMS/crest factor and spectral report.
 - [ ] Controlled reference renders and matched-loudness listening tests.

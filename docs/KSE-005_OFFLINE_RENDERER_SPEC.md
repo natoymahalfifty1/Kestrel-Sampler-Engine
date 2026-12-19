@@ -1,10 +1,10 @@
 # KSE-005 Offline MIDI Renderer & Golden References Specification
 
-**Status:** Revised Proposal v14 (Design Only — awaiting independent review and acceptance)  
+**Status:** Accepted design baseline v14; production implementation in progress. Design acceptance does not mean the full KSE-005 renderer is complete.  
 **Tracking Issue:** #5  
 **Base Commit:** `41ac9747e12179b9c7fc83be98747add423a1a92`  
 **Prior v13 Commit:** `f47ba5177b01b64a1062ce91fb5fc40f170837da`  
-**Prototype Evidence:** Pre-v13 C++20 scratch prototype independently reviewed as `PROTOTYPE PASS` (GCC 14.2 and Clang 17 independently passed all 5 translation units including ASan/UBSan; MSVC 19.51.36256 passed per user-supplied execution report). Validated scratch prototype evidence is distinct from the proposed production architecture and from production implementation/integration tests, which have **not** started. KSE-005 remains design-only and unaccepted.
+**Prototype and implementation status:** Pre-v13 C++20 scratch prototype independently reviewed as `PROTOTYPE PASS` (GCC 14.2 and Clang 17 independently passed all 5 translation units including ASan/UBSan; MSVC 19.51.36256 passed per user-supplied execution report). This prototype evidence is distinct from production implementation evidence. Production implementation has started: IMP-001 through IMP-007 are merged into `main`. The integrated SMF-to-WAV renderer, streaming float32 WAV writer, audio-analysis report, and controlled golden-reference renders remain outstanding.
 
 ---
 
