@@ -77,7 +77,10 @@ Exact match to KSE-005 v14 Section 8.5:
 
 ## Linux GitHub Actions CI
 
-Pending PR push (will be linked in the PR summary and updated after CI completes).
+- **Implementation commit CI (`ed4629484c0aca0c99d07b03925e166e05439422`):**
+  - Run `50546602669` — `completed` / `success` — https://github.com/natoymahalfifty1/Kestrel-Sampler-Engine/actions/runs/50546602669
+  - Job `155966078700` (`build-and-test`) — `completed` / `success` — https://github.com/natoymahalfifty1/Kestrel-Sampler-Engine/actions/runs/50546602669/job/155966078700
+  - Result: `100% tests passed out of 13` (`kestrel_audio_analysis_tests` passed in `0.01 sec`, `-Wall -Wextra -Wpedantic -Werror`).
 
 ## Known Limitations / Unresolved Findings
 
