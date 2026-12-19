@@ -65,4 +65,4 @@
 - **Linux GitHub Actions:** [Run 50441652322](https://github.com/natoymahalfifty1/Kestrel-Sampler-Engine/actions/runs/50441652322) completed successfully on `ubuntu-latest`; Configure, Build, and Test steps all succeeded.
 - **Windows evidence:** The clean Windows Release configure/build/CTest output above was supplied by the Antigravity execution log. This independent GitHub source review did not execute MSVC locally.
 - **Acceptance:** KSE-003 accepted after independent source review. GitHub Issue #3 closed as completed.
-- **Acceptance documentation commit:** `5b0e039f9b75189bf100766c6c49f62a084a5174` updates `docs/ROADMAP.md` and this completion report.
+- **Acceptance documentation commits:** `5b0e039f9b75189bf100766c6c49f62a084a5174` updates `docs/ROADMAP.md`; `25ad6a17ea7e8d54d972b25e3f043d14815785dd` updates this completion report.
