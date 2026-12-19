@@ -33,10 +33,18 @@
 - [x] Zero-allocation real-time verification and 5/5 CTest suites passing.
 
 ## KSE-005 — Offline Renderer and Golden References
-- Standard MIDI file input.
-- Deterministic 48 kHz stereo float render.
-- Peak/RMS/crest factor and spectral report.
-- Controlled reference renders and matched-loudness listening tests.
+- [x] Accepted KSE-005 v14 design specification (`docs/KSE-005_OFFLINE_RENDERER_SPEC.md`, commit `c42a8c706f482c008f0dffccc9b14433e9cd1f27`).
+- [x] IMP-001 — `BoundedArena` and `StringRef` foundation (PR #6 merged).
+- [x] IMP-002A — `decode_wav_into()` direct planar WAV decoder (PR #7 merged).
+- [x] IMP-002B — `SampleBank` bounded metadata and decoded-sample store (PR #8 merged).
+- [x] IMP-003 — Deterministic Standard MIDI File parser (PR #9 merged).
+- [x] IMP-004 — Portable tick-to-48kHz-frame scheduler (PR #10 merged).
+- [x] IMP-005 — Sample-exact `VoiceEngine::slot_voice_id()` and `advance_slot_envelope()` (PR #11 merged).
+- [x] IMP-006 — Arena-backed `BoundedZoneSelector` and `VoiceEngine` overload (PR #12 merged).
+- [ ] IMP-007 — `SampleCursor` and sample playback core (implemented; pending review).
+- [ ] Standard MIDI file offline renderer and WAV float32 streaming writer.
+- [ ] Peak/RMS/crest factor and spectral report.
+- [ ] Controlled reference renders and matched-loudness listening tests.
 
 ## KSE-006 — Playback Quality and DSP
 - Interpolation and resampling evaluation.
