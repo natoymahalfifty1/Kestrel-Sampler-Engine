@@ -6,17 +6,80 @@
 #include "kestrel/sample_bank.hpp"
 #include "kestrel/wav_reader.hpp"
 
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+namespace {
+
+std::atomic<bool> g_track_bytes{false};
+std::atomic<std::size_t> g_largest_alloc{0U};
+
+struct ScopedLargestAllocTracker final {
+    ScopedLargestAllocTracker() noexcept {
+        g_largest_alloc.store(0U, std::memory_order_relaxed);
+        g_track_bytes.store(true, std::memory_order_relaxed);
+    }
+    ~ScopedLargestAllocTracker() noexcept {
+        g_track_bytes.store(false, std::memory_order_relaxed);
+    }
+    [[nodiscard]] std::size_t largest_alloc() const noexcept {
+        return g_largest_alloc.load(std::memory_order_relaxed);
+    }
+};
+
+} // namespace
+
+#if defined(__GNUC__) || defined(__clang__)
+#define KESTREL_NOINLINE __attribute__((noinline))
+#else
+#define KESTREL_NOINLINE
+#endif
+
+KESTREL_NOINLINE void* operator new(const std::size_t size) {
+    if (g_track_bytes.load(std::memory_order_relaxed)) {
+        std::size_t prev = g_largest_alloc.load(std::memory_order_relaxed);
+        while (size > prev && !g_largest_alloc.compare_exchange_weak(
+                                  prev, size, std::memory_order_relaxed)) {
+        }
+    }
+    void* ptr = std::malloc(size == 0U ? 1U : size);
+    if (ptr == nullptr) {
+        throw std::bad_alloc();
+    }
+    return ptr;
+}
+
+KESTREL_NOINLINE void* operator new[](const std::size_t size) {
+    return ::operator new(size);
+}
+
+KESTREL_NOINLINE void operator delete(void* ptr) noexcept {
+    std::free(ptr);
+}
+
+KESTREL_NOINLINE void operator delete(void* ptr, std::size_t) noexcept {
+    std::free(ptr);
+}
+
+KESTREL_NOINLINE void operator delete[](void* ptr) noexcept {
+    std::free(ptr);
+}
+
+KESTREL_NOINLINE void operator delete[](void* ptr, std::size_t) noexcept {
+    std::free(ptr);
+}
 
 namespace {
 
@@ -462,6 +525,65 @@ void test_limits_nonfinite_and_cleanup(const std::filesystem::path& root) {
             "expected OutputWriteFailed for missing directory");
 }
 
+void test_zero_frame_and_single_allocation_output(const std::filesystem::path& root) {
+    write_float32_wav(root / "tone.wav", 48000U, 1U, {0.25F, 0.25F, 0.25F, 0.25F});
+    auto z = make_zone("z", "g", "tone.wav", 60U, 60U, 60U);
+    z.loop.enabled = true;
+    z.loop.start_frame = 0U;
+    z.loop.end_frame = 4U;
+    const auto m = make_manifest("inst-r1", {make_group("g")}, {z});
+    const auto bank = kestrel::load_sample_bank(m, root);
+    require(bank.ok(), "R1 fixture bank failed");
+
+    // R1-02: Zero-duration MIDI sequence must not throw on either API.
+    const auto zero_midi = make_midi(480U, 0U, {}, 500000U);
+    const auto zero_buf = kestrel::render_midi_to_buffer(m, *bank.bank, zero_midi);
+    require(zero_buf.ok(), "zero-frame render_midi_to_buffer must succeed without throwing");
+    require(zero_buf.buffer->frame_count() == 0U && zero_buf.buffer->channel_count() == 0U,
+            "zero-frame AudioBuffer must be default-constructed (0x0)");
+    require(zero_buf.report->rendered_frames == 0U && zero_buf.report->eot_frame == 0U &&
+            zero_buf.report->tail_frames == 0U,
+            "zero-frame report counts must all be zero");
+
+    const std::filesystem::path zero_wav = root / "zero.wav";
+    const auto zero_file = kestrel::render_midi_to_wav_file(m, *bank.bank, zero_midi, zero_wav);
+    require(zero_file.ok(), "zero-frame render_midi_to_wav_file must succeed");
+    require(zero_file.report->rendered_frames == 0U && zero_file.report->eot_frame == 0U &&
+            zero_file.report->tail_frames == 0U,
+            "zero-frame file report counts must all be zero");
+    require(std::filesystem::file_size(zero_wav) == 56U,
+            "zero-frame WAV output must be exactly a 56-byte header");
+
+    // R1-01: Single exact-sized AudioBuffer allocation (zero duplicate full-song vectors).
+    // PPQN=480, tempo=480,000 us => 1 tick = 48 frames. 500 ticks = 24,000 frames => 192,000 B output.
+    const auto big_midi = make_midi(
+        480U,
+        500U,
+        {note_on(0U, 0U, 60U, 100U, 0U), note_off(500U, 0U, 60U, 1U)},
+        480000U);
+    kestrel::OfflineRenderConfig cfg{};
+    cfg.block_size = 128U;
+    cfg.max_tail_frames = 0U;
+    cfg.voice_config.sample_rate = 48000.0;
+    cfg.voice_config.max_voices = 4U;
+    cfg.voice_config.default_envelope = {.attack_ms = 0.0F, .decay_ms = 0.0F, .sustain_level = 1.0F, .release_ms = 0.0F};
+
+    std::size_t largest = 0U;
+    kestrel::OfflineRenderResult big_res;
+    {
+        ScopedLargestAllocTracker tracker;
+        big_res = kestrel::render_midi_to_buffer(m, *bank.bank, big_midi, cfg);
+        largest = tracker.largest_alloc();
+    }
+    require(big_res.ok(), "R1-01 render failed");
+    require(big_res.report->rendered_frames == 24000U, "expected 24,000 rendered frames");
+    require(big_res.buffer->frame_count() == 24000U, "buffer frame count must match rendered_frames");
+    // Exact output = 24,000 * 2 * 4 = 192,000 B. Allow <= 64 B for STL big-alloc padding.
+    constexpr std::size_t kExpectedOutputBytes = 24000U * 2U * 4U;
+    require(largest >= kExpectedOutputBytes && largest <= kExpectedOutputBytes + 64U,
+            "largest allocation must be the single exact-sized AudioBuffer");
+}
+
 } // namespace
 
 int main() {
@@ -471,6 +593,7 @@ int main() {
         test_scheduling_velocity_pan_pitch_and_loop(tmp.path);
         test_sustain_eot_release_articulation_and_stealing(tmp.path);
         test_limits_nonfinite_and_cleanup(tmp.path);
+        test_zero_frame_and_single_allocation_output(tmp.path);
         std::cout << "kestrel_offline_renderer_tests: all tests passed\n";
         return 0;
     } catch (const std::exception& ex) {

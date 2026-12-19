@@ -333,54 +333,81 @@ OfflineRenderResult render_midi_to_buffer(
     const OfflineRenderConfig& config) {
     OfflineRenderResult result;
 
-    std::vector<float> out_left;
-    std::vector<float> out_right;
-    RenderReport report{};
-
-    const RenderError err = run_render_loop(
+    // Pass 1: deterministic dry-run to compute exact rendered frame count while
+    // enforcing max_buffer_render_frames with zero full-song output allocation.
+    RenderReport count_report{};
+    const RenderError count_err = run_render_loop(
         manifest,
         samples,
         midi,
         config,
-        report,
+        count_report,
         [&](const std::uint64_t current_frame,
             const std::span<const float> left_span,
-            const std::span<const float> right_span) -> RenderError {
+            const std::span<const float>) -> RenderError {
             const std::uint64_t chunk = static_cast<std::uint64_t>(left_span.size());
             if (chunk > config.max_buffer_render_frames - current_frame) {
                 return make_render_error(
                     RenderErrorCode::MemoryBudgetExceeded,
                     "Rendered frames exceed max_buffer_render_frames");
             }
-            try {
-                out_left.insert(out_left.end(), left_span.begin(), left_span.end());
-                out_right.insert(out_right.end(), right_span.begin(), right_span.end());
-            } catch (const std::bad_alloc&) {
-                return make_render_oom_error();
-            }
             return RenderError{};
         });
 
-    if (err.code != RenderErrorCode::None) {
-        result.error = err;
+    if (count_err.code != RenderErrorCode::None) {
+        result.error = count_err;
         return result;
     }
 
-    try {
-        AudioBuffer buffer(2U, out_left.size());
-        if (!out_left.empty()) {
-            float* dst_l = buffer.channel_data(0U);
-            float* dst_r = buffer.channel_data(1U);
-            std::copy(out_left.begin(), out_left.end(), dst_l);
-            std::copy(out_right.begin(), out_right.end(), dst_r);
-        }
-        result.buffer.emplace(std::move(buffer));
-        result.report.emplace(report);
-    } catch (const std::bad_alloc&) {
-        result.buffer.reset();
-        result.report.reset();
-        result.error = make_render_oom_error();
+    // R1-02: Zero-frame render returns a valid default-constructed AudioBuffer (0x0) without throwing.
+    if (count_report.rendered_frames == 0U) {
+        result.buffer.emplace();
+        result.report.emplace(count_report);
+        return result;
     }
+
+    // R1-01: Allocate one exact-sized planar stereo AudioBuffer (<= max_buffer_render_frames * 8 B)
+    // and render directly into its channel planes with zero duplicate full-song vectors.
+    AudioBuffer buffer;
+    try {
+        buffer.resize(2U, static_cast<std::size_t>(count_report.rendered_frames));
+    } catch (const std::bad_alloc&) {
+        result.error = make_render_oom_error();
+        return result;
+    }
+
+    float* dst_left = buffer.channel_data(0U);
+    float* dst_right = buffer.channel_data(1U);
+
+    RenderReport render_report{};
+    const RenderError render_err = run_render_loop(
+        manifest,
+        samples,
+        midi,
+        config,
+        render_report,
+        [&](const std::uint64_t current_frame,
+            const std::span<const float> left_span,
+            const std::span<const float> right_span) -> RenderError {
+            const std::uint64_t chunk = static_cast<std::uint64_t>(left_span.size());
+            if (chunk > count_report.rendered_frames - current_frame) {
+                return make_render_error(
+                    RenderErrorCode::MemoryBudgetExceeded,
+                    "Rendered frames exceeded precomputed buffer size");
+            }
+            const std::size_t offset = static_cast<std::size_t>(current_frame);
+            std::copy(left_span.begin(), left_span.end(), dst_left + offset);
+            std::copy(right_span.begin(), right_span.end(), dst_right + offset);
+            return RenderError{};
+        });
+
+    if (render_err.code != RenderErrorCode::None) {
+        result.error = render_err;
+        return result;
+    }
+
+    result.buffer.emplace(std::move(buffer));
+    result.report.emplace(render_report);
     return result;
 }
 
