@@ -1,0 +1,289 @@
+#include "kestrel/zone_selector.hpp"
+
+#include <array>
+#include <cstdint>
+#include <exception>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+namespace {
+
+void require(const bool condition, const char* message) {
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+struct VelocityLayer final {
+    std::uint8_t low;
+    std::uint8_t high;
+};
+
+constexpr std::array<VelocityLayer, 9> kNineLayers = {{
+    {1U, 24U},
+    {25U, 48U},
+    {49U, 61U},
+    {62U, 72U},
+    {73U, 83U},
+    {84U, 94U},
+    {95U, 105U},
+    {106U, 116U},
+    {117U, 127U},
+}};
+
+kestrel::InstrumentManifest make_88_key_manifest() {
+    kestrel::InstrumentManifest manifest;
+    manifest.instrument.id = "synthetic_88_key";
+    manifest.instrument.name = "Synthetic 88-Key Piano";
+
+    kestrel::GroupDefinition normal;
+    normal.id = "normal";
+    normal.name = "Normal";
+    normal.articulation = kestrel::ArticulationType::Normal;
+    manifest.groups.push_back(normal);
+
+    kestrel::GroupDefinition damper;
+    damper.id = "damper";
+    damper.name = "Damper";
+    damper.articulation = kestrel::ArticulationType::Damper;
+    manifest.groups.push_back(damper);
+
+    for (std::uint8_t key = 21U; key <= 108U; ++key) {
+        for (std::size_t layer = 0U; layer < kNineLayers.size(); ++layer) {
+            const VelocityLayer vl = kNineLayers[layer];
+
+            kestrel::ZoneDefinition z_norm;
+            z_norm.id = "norm_k" + std::to_string(key) + "_l" + std::to_string(layer);
+            z_norm.group_id = "normal";
+            z_norm.sample_path = "samples/" + z_norm.id + ".wav";
+            z_norm.key_low = key;
+            z_norm.key_high = key;
+            z_norm.root_key = key;
+            z_norm.velocity_low = vl.low;
+            z_norm.velocity_high = vl.high;
+            manifest.zones.push_back(std::move(z_norm));
+
+            kestrel::ZoneDefinition z_damp;
+            z_damp.id = "damp_k" + std::to_string(key) + "_l" + std::to_string(layer);
+            z_damp.group_id = "damper";
+            z_damp.sample_path = "samples/" + z_damp.id + ".wav";
+            z_damp.key_low = key;
+            z_damp.key_high = key;
+            z_damp.root_key = key;
+            z_damp.velocity_low = vl.low;
+            z_damp.velocity_high = vl.high;
+            manifest.zones.push_back(std::move(z_damp));
+        }
+    }
+    return manifest;
+}
+
+void test_88_key_9_layer_exhaustive_boundaries() {
+    const kestrel::InstrumentManifest manifest = make_88_key_manifest();
+    const auto build = kestrel::ZoneSelector::create(manifest);
+    require(build.ok(), "88-key 9-layer selector build must succeed");
+    require(build.selector->group_count() == 2U, "group count mismatch");
+    require(build.selector->zone_count() == 1584U, "zone count must be 792 * 2 = 1584");
+
+    const kestrel::ZoneSelector& selector = *build.selector;
+
+    for (std::uint8_t key = 21U; key <= 108U; ++key) {
+        for (std::size_t layer = 0U; layer < kNineLayers.size(); ++layer) {
+            const VelocityLayer vl = kNineLayers[layer];
+            const std::uint8_t velocities[2] = {vl.low, vl.high};
+
+            for (const std::uint8_t vel : velocities) {
+                const auto norm_res = selector.select(key, vel, kestrel::ArticulationType::Normal);
+                require(norm_res.status == kestrel::ZoneSelectionStatus::Matched,
+                        "Normal selection must match");
+                require(norm_res.match_count == 1U && norm_res.selected.has_value(),
+                        "Normal selection must have exactly 1 match");
+                require(norm_res.selected->group->articulation == kestrel::ArticulationType::Normal,
+                        "Normal articulation mismatch");
+                require(norm_res.selected->zone->id ==
+                            "norm_k" + std::to_string(key) + "_l" + std::to_string(layer),
+                        "Normal zone ID mismatch");
+                require(norm_res.selected->semitone_offset == 0, "semitone_offset must be 0");
+
+                const auto damp_res = selector.select(key, vel, kestrel::ArticulationType::Damper);
+                require(damp_res.status == kestrel::ZoneSelectionStatus::Matched,
+                        "Damper selection must match");
+                require(damp_res.match_count == 1U && damp_res.selected.has_value(),
+                        "Damper selection must have exactly 1 match");
+                require(damp_res.selected->group->articulation == kestrel::ArticulationType::Damper,
+                        "Damper articulation mismatch");
+                require(damp_res.selected->zone->id ==
+                            "damp_k" + std::to_string(key) + "_l" + std::to_string(layer),
+                        "Damper zone ID mismatch");
+            }
+        }
+    }
+
+    // Out-of-range keys return NoMatch
+    require(selector.select(20U, 64U, kestrel::ArticulationType::Normal).status ==
+                kestrel::ZoneSelectionStatus::NoMatch,
+            "key 20 must return NoMatch");
+    require(selector.select(109U, 64U, kestrel::ArticulationType::Normal).status ==
+                kestrel::ZoneSelectionStatus::NoMatch,
+            "key 109 must return NoMatch");
+
+    // Unmapped articulation returns NoMatch
+    require(selector.select(60U, 64U, kestrel::ArticulationType::Release).status ==
+                kestrel::ZoneSelectionStatus::NoMatch,
+            "unmapped Release articulation must return NoMatch");
+}
+
+void test_key_range_endpoints_and_semitone_offset() {
+    kestrel::InstrumentManifest manifest;
+    manifest.groups.push_back(kestrel::GroupDefinition{
+        "g1", "Normal", kestrel::ArticulationType::Normal, 0.0F, 0.0F, "bus_1"
+    });
+
+    kestrel::ZoneDefinition z;
+    z.id = "c4_span";
+    z.group_id = "g1";
+    z.sample_path = "samples/c4.wav";
+    z.key_low = 58U;
+    z.key_high = 62U;
+    z.root_key = 60U;
+    z.velocity_low = 1U;
+    z.velocity_high = 127U;
+    manifest.zones.push_back(z);
+
+    const auto build = kestrel::ZoneSelector::create(manifest);
+    require(build.ok(), "span selector build must succeed");
+
+    const auto low_res = build.selector->select(58U, 100U, kestrel::ArticulationType::Normal);
+    require(low_res.status == kestrel::ZoneSelectionStatus::Matched, "key_low must match");
+    require(low_res.selected->semitone_offset == -2, "key_low semitone_offset must be -2");
+
+    const auto high_res = build.selector->select(62U, 100U, kestrel::ArticulationType::Normal);
+    require(high_res.status == kestrel::ZoneSelectionStatus::Matched, "key_high must match");
+    require(high_res.selected->semitone_offset == 2, "key_high semitone_offset must be +2");
+
+    require(build.selector->select(57U, 100U, kestrel::ArticulationType::Normal).status ==
+                kestrel::ZoneSelectionStatus::NoMatch,
+            "below key_low must return NoMatch");
+    require(build.selector->select(63U, 100U, kestrel::ArticulationType::Normal).status ==
+                kestrel::ZoneSelectionStatus::NoMatch,
+            "above key_high must return NoMatch");
+}
+
+void test_ambiguous_overlap_and_invalid_inputs() {
+    kestrel::InstrumentManifest manifest;
+    manifest.groups.push_back(kestrel::GroupDefinition{
+        "g1", "Normal", kestrel::ArticulationType::Normal, 0.0F, 0.0F, "bus_1"
+    });
+
+    kestrel::ZoneDefinition z1;
+    z1.id = "z1";
+    z1.group_id = "g1";
+    z1.sample_path = "samples/z1.wav";
+    z1.key_low = 60U;
+    z1.key_high = 60U;
+    z1.root_key = 60U;
+    z1.velocity_low = 1U;
+    z1.velocity_high = 80U;
+    manifest.zones.push_back(z1);
+
+    kestrel::ZoneDefinition z2;
+    z2.id = "z2";
+    z2.group_id = "g1";
+    z2.sample_path = "samples/z2.wav";
+    z2.key_low = 60U;
+    z2.key_high = 60U;
+    z2.root_key = 60U;
+    z2.velocity_low = 60U;
+    z2.velocity_high = 127U;
+    manifest.zones.push_back(z2);
+
+    const auto build = kestrel::ZoneSelector::create(manifest);
+    require(build.ok(), "overlapping manifest build must succeed");
+
+    // Overlapping velocity [60..80] must return Ambiguous
+    const auto amb = build.selector->select(60U, 60U, kestrel::ArticulationType::Normal);
+    require(amb.status == kestrel::ZoneSelectionStatus::Ambiguous, "overlap must return Ambiguous");
+    require(amb.match_count == 2U && !amb.selected.has_value(),
+            "Ambiguous must report match_count=2 and no selected zone");
+
+    // Non-overlapping velocities still match uniquely
+    const auto z1_only = build.selector->select(60U, 59U, kestrel::ArticulationType::Normal);
+    require(z1_only.status == kestrel::ZoneSelectionStatus::Matched && z1_only.selected->zone->id == "z1",
+            "velocity 59 must match z1 uniquely");
+
+    // Invalid inputs
+    require(build.selector->select(60U, 0U, kestrel::ArticulationType::Normal).status ==
+                kestrel::ZoneSelectionStatus::InvalidInput,
+            "velocity 0 must return InvalidInput");
+    require(build.selector->select(60U, 128U, kestrel::ArticulationType::Normal).status ==
+                kestrel::ZoneSelectionStatus::InvalidInput,
+            "velocity 128 must return InvalidInput");
+    require(build.selector->select(128U, 64U, kestrel::ArticulationType::Normal).status ==
+                kestrel::ZoneSelectionStatus::InvalidInput,
+            "key 128 must return InvalidInput");
+}
+
+void test_root_key_and_tuning_validation() {
+    auto make_single_zone = [](const std::uint8_t root_key, const float tuning_cents) {
+        kestrel::InstrumentManifest m;
+        m.groups.push_back(kestrel::GroupDefinition{
+            "g1", "Normal", kestrel::ArticulationType::Normal, 0.0F, 0.0F, "bus_1"
+        });
+        kestrel::ZoneDefinition z;
+        z.id = "z1";
+        z.group_id = "g1";
+        z.sample_path = "samples/z1.wav";
+        z.key_low = 60U;
+        z.key_high = 60U;
+        z.root_key = root_key;
+        z.velocity_low = 1U;
+        z.velocity_high = 127U;
+        z.tuning_cents = tuning_cents;
+        m.zones.push_back(z);
+        return m;
+    };
+
+    // Valid boundaries
+    require(kestrel::ZoneSelector::create(make_single_zone(0U, -1200.0F)).ok(),
+            "root_key=0 and tuning=-1200 must succeed");
+    require(kestrel::ZoneSelector::create(make_single_zone(127U, 1200.0F)).ok(),
+            "root_key=127 and tuning=+1200 must succeed");
+
+    // Invalid root_key
+    const auto bad_root = kestrel::ZoneSelector::create(make_single_zone(128U, 0.0F));
+    require(!bad_root.ok() && bad_root.error.code == kestrel::ZoneSelectorErrorCode::InvalidRootKey,
+            "root_key=128 must fail with InvalidRootKey");
+
+    // Invalid tuning
+    const auto bad_tune_low = kestrel::ZoneSelector::create(make_single_zone(60U, -1200.1F));
+    require(!bad_tune_low.ok() && bad_tune_low.error.code == kestrel::ZoneSelectorErrorCode::InvalidTuning,
+            "tuning=-1200.1 must fail with InvalidTuning");
+
+    const auto bad_tune_high = kestrel::ZoneSelector::create(make_single_zone(60U, 1200.1F));
+    require(!bad_tune_high.ok() && bad_tune_high.error.code == kestrel::ZoneSelectorErrorCode::InvalidTuning,
+            "tuning=+1200.1 must fail with InvalidTuning");
+
+    const auto bad_tune_nan = kestrel::ZoneSelector::create(
+        make_single_zone(60U, std::numeric_limits<float>::quiet_NaN()));
+    require(!bad_tune_nan.ok() && bad_tune_nan.error.code == kestrel::ZoneSelectorErrorCode::InvalidTuning,
+            "NaN tuning must fail with InvalidTuning");
+}
+
+} // namespace
+
+int main() {
+    try {
+        test_88_key_9_layer_exhaustive_boundaries();
+        test_key_range_endpoints_and_semitone_offset();
+        test_ambiguous_overlap_and_invalid_inputs();
+        test_root_key_and_tuning_validation();
+        std::cout << "All ZoneSelector tests passed.\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "TEST FAILURE: " << error.what() << '\n';
+        return 1;
+    }
+}

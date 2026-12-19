@@ -302,6 +302,10 @@ using detail::JsonValue;
         error = ManifestError{ManifestErrorCode::InvalidFieldValue, "zone pan must be in [-1.0, 1.0]"};
         return false;
     }
+    if (out.tuning_cents < kMinTuningCents || out.tuning_cents > kMaxTuningCents) {
+        error = ManifestError{ManifestErrorCode::InvalidFieldValue, "zone tuning_cents must be in [-1200.0, 1200.0]"};
+        return false;
+    }
 
     std::optional<std::uint64_t> sr_opt;
     std::optional<std::uint64_t> ch_opt;

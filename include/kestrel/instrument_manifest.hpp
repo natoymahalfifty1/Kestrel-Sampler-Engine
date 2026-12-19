@@ -10,6 +10,8 @@
 namespace kestrel {
 
 inline constexpr std::uint32_t kCurrentManifestSchemaVersion = 1U;
+inline constexpr float kMinTuningCents = -1200.0F;
+inline constexpr float kMaxTuningCents = 1200.0F;
 
 enum class ArticulationType : std::uint8_t {
     Normal = 0,

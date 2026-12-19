@@ -307,6 +307,29 @@ void test_duplicates_loop_and_sha256() {
         require(!res.ok() && res.error.code == kestrel::ManifestErrorCode::InvalidFieldValue,
                 "negative finite double overflowing float must be rejected");
     }
+
+    // tuning_cents outside [-1200, 1200] rejected
+    {
+        const std::string json = R"({
+            "schema_version": 1,
+            "instrument": { "id": "a", "name": "A" },
+            "groups": [{ "id": "g1" }],
+            "zones": [{
+                "id": "z1",
+                "group_id": "g1",
+                "sample_path": "a.wav",
+                "key_low": 60,
+                "key_high": 60,
+                "root_key": 60,
+                "velocity_low": 1,
+                "velocity_high": 127,
+                "tuning_cents": 1201.0
+            }]
+        })";
+        const auto res = kestrel::parse_instrument_manifest_json(json);
+        require(!res.ok() && res.error.code == kestrel::ManifestErrorCode::InvalidFieldValue,
+                "tuning_cents > 1200 must be rejected");
+    }
 }
 
 } // namespace

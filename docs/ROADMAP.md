@@ -10,18 +10,18 @@
 
 **Exit gate:** Clean Windows build, passing tests, no platform-specific code in the core.
 
-## KSE-002 — WAV Reader and Instrument Manifest (remediated; pending review)
+## KSE-002 — WAV Reader and Instrument Manifest (accepted)
 - [x] Versioned JSON manifest (with float-narrowing overflow checks).
 - [x] Safe WAV RIFF parser and decoder (word-pad enforcement, bounded `cbSize`).
 - [x] PCM16/24/32, IEEE float32, and `WAVE_FORMAT_EXTENSIBLE` (`valid_bits == bits_per_sample`) coverage.
 - [x] Header, truncation, endian, overflow and malformed-file tests.
 - [x] Sample provenance and local asset path policy.
 
-## KSE-003 — Zone Selector and Velocity Layers
-- 88-key map and 9 velocity-layer test fixture.
-- Exact inclusive/exclusive boundary rules documented.
-- Root key and tuning validation.
-- Separate normal and damper articulations.
+## KSE-003 — Zone Selector and Velocity Layers (implemented; pending review)
+- [x] 88-key map and 9 velocity-layer test fixture.
+- [x] Exact inclusive/exclusive boundary rules documented.
+- [x] Root key (`0..127`) and tuning (`±1200` cents) validation.
+- [x] Separate normal and damper articulations.
 
 ## KSE-004 — Polyphonic Voice Engine
 - Note-on/off, per-voice IDs, envelopes and sustain CC64.
