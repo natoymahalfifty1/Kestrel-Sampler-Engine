@@ -1,6 +1,6 @@
 # KSE-005 Offline MIDI Renderer & Golden References Specification
 
-**Status:** Revised Proposal v6 (Design Only — awaiting independent review and acceptance)  
+**Status:** Revised Proposal v7 (Design Only — awaiting independent review and acceptance)  
 **Tracking Issue:** #5  
 **Base Commit:** `41ac9747e12179b9c7fc83be98747add423a1a92`  
 
@@ -8,7 +8,15 @@
 
 ## Resolution Matrix
 
-### Review #5 Findings
+### Review #6 Findings
+| Finding | Summary | Specification Section |
+|---|---|---|
+| R6-1 | Added `max_block_frames` to `WavFloat32StreamWriter::open()`, `staging_bytes_` / `max_block_frames_` members, and explicit append limit | Sections 7 & 8.3 |
+| R6-2 | Corrected scratch-memory accounting using `sizeof` formulas, included `eot_snapshots` (`max_voices * sizeof(VoiceSnapshot)`), and distinguished default vs. max configs | Section 5.1 |
+| R6-3 | Added explicit `SampleBankConfig` metadata/zone/group/path ceilings and single-read in-memory `parse_wav_metadata` -> budget check -> `decode_wav` (no TOCTOU gap) | Sections 4.2 & 8.2 |
+| R6-4 | Defined `SampleBank` / `InstrumentManifest` exact identity compatibility (`instrument_id`, `zone_id[i]`, `sample_path[i]`, and bounds) checked before rendering | Sections 4.3, 8.2 & 8.4 |
+
+### Review #5 Findings (Previously Resolved)
 | Finding | Summary | Specification Section |
 |---|---|---|
 | R5-1 | Added ITU-R BS.2088-1 `fact` chunk (`dwSampleLength`, 56-byte pre-data header, offsets `4`/`44`/`52`, RIFF `48 + data_bytes`) & raw header validation | Sections 7, 8.3 & 9 |
@@ -215,13 +223,34 @@ Because C++20 has no standard 128-bit integer and `delta_ticks * 48000 * tempo_u
   - Compute `canon_candidate = std::filesystem::weakly_canonical(candidate)` and verify containment via **path-component comparison** (never raw string prefix): iterate `canon_root` and `canon_candidate` component-by-component (`canon_root` must be a strict component-wise prefix of `canon_candidate`, with `canon_candidate` having at least one additional file component). Component equality is **ordinal case-insensitive on Windows** (`_WIN32`, without relying on `weakly_canonical` for case folding) and **case-sensitive on POSIX**, preventing false matches such as `C:\assets` vs `C:\assets-evil\file.wav`.
   - Any symlink, junction, or out-of-root resolution fails with `SampleBankErrorCode::UnsafeAssetPath`.
 
-### 4.2 Deduplication, Pre-Decode Projected Check, Peak Memory Bound & Bounds
-- Shared `sample_path` strings are deduplicated so each unique asset is loaded **once** offline and indexed by `zone_index -> asset_index`.
-- **Pre-decode projected-size check:** Before decoding a new unique asset, `load_sample_bank` calls `read_wav_metadata_file(candidate, config.max_wav_file_bytes)` to validate container headers, `channel_count` (`1` or `2` only; `> 2` → `UnsupportedChannelCount`), and `frame_count`. It then computes `projected_bytes = total_decoded_bytes + (channel_count * frame_count * sizeof(float))` using overflow-safe `uint64_t` arithmetic. If `projected_bytes > config.max_decoded_bytes` (default `512 MiB`), it aborts immediately with `SampleBankErrorCode::MemoryBudgetExceeded` **before** allocating the decoded `AudioBuffer`.
-- **Peak preflight working-set bound:** Because `decode_wav_file()` holds the raw file bytes (`<= max_wav_file_bytes`) only while constructing the asset's `AudioBuffer` and frees them upon return, peak preflight RAM across the entire `load_sample_bank` call is strictly bounded by:
-  `max_decoded_bytes + max_wav_file_bytes + fixed_metadata_overhead`
-  (with defaults `512 MiB + 256 MiB = 768 MiB` + bounded per-asset/zone metadata).
-- All decoded samples are verified finite (`std::isfinite(s)` for every sample); any non-finite value fails with `SampleBankErrorCode::WavLoadFailed`.
+### 4.2 Metadata Ceilings, Single-Read Preflight & Peak Memory Bound
+- **Hard metadata ceilings (`SampleBankConfig`):**
+  - `manifest.groups.size() <= config.max_groups <= kMaxSampleBankGroups` (`256U`)
+  - `manifest.zones.size() <= config.max_zones <= kMaxSampleBankZones` (`16,384U`)
+  - `unique_assets <= config.max_assets <= kMaxSampleBankAssets` (`16,384U`)
+  - `zone.sample_path.size() <= kMaxSamplePathBytes` (`512U`)
+  - `config.max_wav_file_bytes` in `[1, kMaxAllowedWavFileBytes]` (`256 MiB`)
+  - `config.max_decoded_bytes` in `[1, kMaxAllowedDecodedBytes]` (`512 MiB`)
+  - Out-of-range `SampleBankConfig` values or exceeded manifest ceilings fail immediately with `SampleBankErrorCode::InvalidConfig` / `MetadataLimitExceeded`.
+  - Bounded metadata overhead for `16,384` zones/assets (paths, zone IDs, `ZoneAssetBinding`, `DecodedSampleAsset` headers) is strictly `< 12 MiB` worst-case.
+- **Single-read elimination of TOCTOU gap:**
+  - Shared `sample_path` strings are deduplicated so each unique asset is read **once** offline.
+  - For each unique asset:
+    1. Open `candidate` once (`std::ifstream` binary), verify file size `<= config.max_wav_file_bytes`, and read the exact bytes **once** into a single scoped `std::vector<std::uint8_t> raw_bytes`.
+    2. Call KSE-002 `parse_wav_metadata(raw_bytes)` on those exact in-memory bytes; validate `channel_count` (`1` or `2` only; `> 2` → `UnsupportedChannelCount`), `frame_count > 0`, and manifest metadata match.
+    3. Compute `projected_bytes = total_decoded_bytes + (channel_count * frame_count * sizeof(float))` using overflow-safe `uint64_t` arithmetic. If `projected_bytes > config.max_decoded_bytes`, abort immediately with `SampleBankErrorCode::MemoryBudgetExceeded` **before** allocating the decoded `AudioBuffer`.
+    4. Call KSE-002 `decode_wav(raw_bytes)` on those **exact same** `raw_bytes`, verify all decoded samples are finite (`std::isfinite`), store the asset, and immediately release `raw_bytes` before reading the next file.
+- **Enforceable peak preflight working-set bound:** Peak RAM during `load_sample_bank` is provably bounded by:
+  `max_decoded_bytes + max_wav_file_bytes + kMaxSampleBankMetadataBytes`
+  (`512 MiB + 256 MiB + 12 MiB = 780 MiB` worst-case at maximum ceilings).
+
+### 4.3 `SampleBank` / `InstrumentManifest` Identity Compatibility
+- `SampleBank` stores `instrument_id_` (`manifest.instrument.id`), per-zone `zone_ids_` (`manifest.zones[i].id`), and `zone_bindings_` (referencing `assets_[asset_index].sample_path`).
+- Before rendering, `render_midi_to_buffer` and `render_midi_to_wav_file` verify `samples.matches_manifest(manifest)`:
+  1. `samples.instrument_id() == manifest.instrument.id`
+  2. `samples.zone_count() == manifest.zones.size()`
+  3. For every `i` in `0..manifest.zones.size() - 1`: `samples.zone_id(i) == manifest.zones[i].id` and `samples.asset(samples.zone_binding(i)->asset_index)->sample_path == manifest.zones[i].sample_path` (plus `sample_start`, `effective_end`, and `loop` fields match).
+- Any mismatch (reordered zones, swapped manifest, or modified zone path/ID) fails immediately with `RenderErrorCode::SampleBankMismatch`.
 - Optional manifest `sample_rate`, `channel_count`, and `frame_count` must match decoded WAV metadata (`MetadataMismatch`).
 - `sample_start < decoded_frames`, `effective_end = sample_end.value_or(decoded_frames) <= decoded_frames`, `sample_start < effective_end`; if `loop.enabled`, `loop_start_frame >= sample_start`, `loop_end_frame <= effective_end`, `loop_start_frame < loop_end_frame`.
 
@@ -229,13 +258,19 @@ Because C++20 has no standard 128-bit integer and `delta_ticks * 48000 * tempo_u
 
 ## 5. `VoiceEngine` Integration & Proposed Narrow KSE-004 Extension
 
-### 5.1 Block-Oriented Render Loop & Scratch Memory Bounds
-Rendering proceeds in sub-blocks of at most `config.block_size` frames (`1..4096`, default `128`), split at exact MIDI event frames. All render-loop scratch buffers are preallocated once before rendering begins, strictly bounded as a function of `block_size` and `max_voices` (independent of song length):
-- `env_scratch`: `block_size * sizeof(float)` bytes (`<= 16 KiB`; `512 B` at default `128`).
-- `block_stereo_buffer` / `interleaved_block`: `block_size * 2 * sizeof(float)` bytes (`<= 32 KiB`; `1 KiB` at default `128`).
-- `cursors`: `max_voices * sizeof(SampleCursor)` (`<= 512 * ~48 B ≈ 24 KiB`).
-- `staging_bytes` (inside `WavFloat32StreamWriter`): `block_size * 2 * 4` bytes (`<= 32 KiB`; `1 KiB` at default `128`).
-- Total render-loop scratch memory is `<= ~104 KiB` worst-case (`~2.5 KiB` at default `block_size = 128`).
+### 5.1 Block-Oriented Render Loop & `sizeof`-Based Scratch Memory Bounds
+Rendering proceeds in sub-blocks of at most `config.block_size` frames (`1..4096`, default `128`), split at exact MIDI event frames. All renderer-owned temporary buffers are preallocated once before rendering begins, strictly bounded as a function of `block_size` and `max_voices` (independent of song length; excludes only the final output `AudioBuffer` in `render_midi_to_buffer`):
+- `env_scratch`: `block_size * sizeof(float)` bytes (`512 B` at `128`; `16,384 B` at `4096`).
+- `block_stereo_buffer` / `interleaved_block`: `block_size * 2 * sizeof(float)` bytes (`1,024 B` at `128`; `32,768 B` at `4096`).
+- `staging_bytes_` (owned by `WavFloat32StreamWriter` for `render_midi_to_wav_file`): `block_size * 2 * 4` bytes (`1,024 B` at `128`; `32,768 B` at `4096`).
+- `cursors`: `max_voices * sizeof(SampleCursor)`.
+- `eot_snapshots` (preallocated for the EOT `copy_active_snapshots(eot_snapshots)` call): `max_voices * sizeof(VoiceSnapshot)`.
+- **Exact symbolic bound:**
+  - File rendering (`render_midi_to_wav_file`): `block_size * 20 + max_voices * (sizeof(SampleCursor) + sizeof(VoiceSnapshot))` bytes.
+  - Buffer rendering (`render_midi_to_buffer`): `block_size * 12 + max_voices * (sizeof(SampleCursor) + sizeof(VoiceSnapshot))` bytes.
+- **Illustrative totals** (assuming `sizeof(SampleCursor) ≈ 48 B`, `sizeof(VoiceSnapshot) ≈ 160 B`):
+  - **Default config (`block_size = 128`, `max_voices = 64`):** `2,560 + 64 * 208 ≈ 15.5 KiB`.
+  - **Maximum config (`block_size = 4096`, `max_voices = 512`):** `81,920 + 512 * 208 ≈ 184 KiB`.
 
 ### 5.2 Proposed Narrow `VoiceEngine` Extension (Sample-Exact Contract)
 During KSE-005 implementation (not modified before design acceptance), add two `noexcept`, allocation-free methods to `kestrel::VoiceEngine`:
@@ -310,7 +345,7 @@ When `engine.slot_voice_id(i) != cursor[i].voice_id`:
   - `56..`: interleaved little-endian binary32 float sample payload (`data_bytes = frames_written * channel_count * 4`).
 - **RIFF & sample-length bounds:** Enforces `48ULL + data_bytes <= UINT32_MAX` and `frames_written <= UINT32_MAX` (`OutputTooLarge` if exceeded).
 - **Host-independent IEEE-754 binary32 little-endian serialization:** Requires `static_assert(std::numeric_limits<float>::is_iec559 && sizeof(float) == 4)`. Every `float` sample is serialized via `std::bit_cast<std::uint32_t>(sample)` and emitted as 4 little-endian bytes (`b0 = u & 0xFF`, `b1 = (u >> 8) & 0xFF`, `b2 = (u >> 16) & 0xFF`, `b3 = (u >> 24) & 0xFF`) into a preallocated `block_size * channel_count * 4` staging byte buffer — never via raw native-memory pointer writes. All 56-byte header integers are likewise serialized explicitly in little-endian byte order.
-- **File rendering (`render_midi_to_wav_file`):** Uses `WavFloat32StreamWriter` to stream each `block_size` stereo float block directly to disk (total block+staging scratch `<= 64 KiB` at `block_size = 4096`, never allocating a full-song `AudioBuffer`), then seeks to `4`, `fact_sample_length_offset_` (`44`), and `data_size_offset_` (`52`) to finalize `riff_size`, `dwSampleLength`, and `data_size`. On any I/O error or `UINT32_MAX` overflow, closes and deletes the partial file (`std::filesystem::remove`) and returns `RenderErrorCode::OutputWriteFailed` / `OutputTooLarge`.
+- **File rendering (`render_midi_to_wav_file`):** Opens `WavFloat32StreamWriter::open(output_wav_path, kOfflineOutputSampleRate, 2U, config.block_size)` (staging buffer `config.block_size * 2 * 4` bytes = `1 KiB` at `128`, `32 KiB` at `4096`; never allocates a full-song `AudioBuffer`), streams each block directly to disk, then seeks to `4`, `fact_sample_length_offset_` (`44`), and `data_size_offset_` (`52`) to finalize `riff_size`, `dwSampleLength`, and `data_size`. On any I/O error or `UINT32_MAX` overflow, closes and deletes the partial file (`std::filesystem::remove`) and returns `RenderErrorCode::OutputWriteFailed` / `OutputTooLarge`.
 - **Buffer rendering (`render_midi_to_buffer`):** Enforces `max_buffer_render_frames` (default `14,400,000` frames = 5 minutes ≈ `115.2 MB`). Exceeding it returns `RenderErrorCode::MemoryBudgetExceeded`.
 
 ---
@@ -409,10 +444,17 @@ struct MidiLoadResult final {
 
 namespace kestrel {
 
+inline constexpr std::size_t kMaxSampleBankGroups = 256U;
+inline constexpr std::size_t kMaxSampleBankZones = 16384U;
+inline constexpr std::size_t kMaxSampleBankAssets = 16384U;
+inline constexpr std::size_t kMaxSamplePathBytes = 512U;
+inline constexpr std::size_t kMaxAllowedWavFileBytes = 256ULL * 1024ULL * 1024ULL;
+inline constexpr std::size_t kMaxAllowedDecodedBytes = 512ULL * 1024ULL * 1024ULL;
+
 enum class SampleBankErrorCode : std::uint8_t {
-    None = 0, InvalidAssetRoot, UnsafeAssetPath, WavLoadFailed,
-    UnsupportedChannelCount, MemoryBudgetExceeded, MetadataMismatch,
-    InvalidSampleBounds,
+    None = 0, InvalidConfig, InvalidAssetRoot, UnsafeAssetPath, WavLoadFailed,
+    UnsupportedChannelCount, MemoryBudgetExceeded, MetadataLimitExceeded,
+    MetadataMismatch, InvalidSampleBounds,
 };
 
 struct SampleBankError final {
@@ -421,8 +463,11 @@ struct SampleBankError final {
 };
 
 struct SampleBankConfig final {
-    std::size_t max_wav_file_bytes{256ULL * 1024ULL * 1024ULL};
-    std::size_t max_decoded_bytes{512ULL * 1024ULL * 1024ULL};
+    std::size_t max_groups{kMaxSampleBankGroups};
+    std::size_t max_zones{kMaxSampleBankZones};
+    std::size_t max_assets{kMaxSampleBankAssets};
+    std::size_t max_wav_file_bytes{kMaxAllowedWavFileBytes};
+    std::size_t max_decoded_bytes{kMaxAllowedDecodedBytes};
 };
 
 struct DecodedSampleAsset final {
@@ -453,11 +498,14 @@ public:
     SampleBank(const SampleBank&) = delete;
     SampleBank& operator=(const SampleBank&) = delete;
 
+    [[nodiscard]] const std::string& instrument_id() const noexcept;
     [[nodiscard]] std::size_t asset_count() const noexcept;
     [[nodiscard]] std::size_t zone_count() const noexcept;
     [[nodiscard]] std::size_t total_decoded_bytes() const noexcept;
     [[nodiscard]] const DecodedSampleAsset* asset(std::size_t asset_index) const noexcept;
     [[nodiscard]] const ZoneAssetBinding* zone_binding(std::size_t zone_index) const noexcept;
+    [[nodiscard]] std::string_view zone_id(std::size_t zone_index) const noexcept;
+    [[nodiscard]] bool matches_manifest(const InstrumentManifest& manifest) const noexcept;
 
 private:
     friend SampleBankLoadResult load_sample_bank(
@@ -467,6 +515,8 @@ private:
 
     SampleBank() = default;
 
+    std::string instrument_id_;
+    std::vector<std::string> zone_ids_;
     std::vector<DecodedSampleAsset> assets_;
     std::vector<ZoneAssetBinding> zone_bindings_;
     std::size_t total_decoded_bytes_{0U};
@@ -517,7 +567,10 @@ struct WavWriteResult final {
 
 struct WavStreamOpenResult;
 
+inline constexpr std::size_t kMaxWavStreamBlockFrames = 4096U;
+
 /// Bounded-block streaming 32-bit IEEE float WAV writer.
+/// Preallocates staging_bytes_ once in open() sized to max_block_frames * channel_count * 4.
 /// Destructor calls abort_and_remove() if opened and not finalized.
 class WavFloat32StreamWriter final {
 public:
@@ -527,13 +580,17 @@ public:
     WavFloat32StreamWriter& operator=(const WavFloat32StreamWriter&) = delete;
     ~WavFloat32StreamWriter();
 
+    /// Requires channel_count in {1, 2}, sample_rate > 0, and
+    /// max_block_frames in [1, kMaxWavStreamBlockFrames].
     [[nodiscard]] static WavStreamOpenResult open(
         const std::filesystem::path& path,
         std::uint32_t sample_rate = 48000U,
-        std::uint16_t channel_count = 2U);
+        std::uint16_t channel_count = 2U,
+        std::size_t max_block_frames = kMaxWavStreamBlockFrames);
 
-    /// Appends interleaved float32 samples (size must be divisible by channel_count).
-    /// Enforces 4 GiB RIFF size limit; on error aborts and removes partial file.
+    /// Appends interleaved float32 samples.
+    /// Rejects (InvalidBuffer) if interleaved_samples.size() % channel_count != 0
+    /// or frame_count > max_block_frames_. Enforces 4 GiB RIFF limit; aborts on error.
     [[nodiscard]] WavWriteResult append_interleaved_block(
         std::span<const float> interleaved_samples);
 
@@ -544,6 +601,8 @@ public:
     void abort_and_remove() noexcept;
 
     [[nodiscard]] std::uint64_t frames_written() const noexcept { return frames_written_; }
+    [[nodiscard]] std::size_t max_block_frames() const noexcept { return max_block_frames_; }
+    [[nodiscard]] std::size_t staging_capacity_bytes() const noexcept { return staging_bytes_.size(); }
 
 private:
     WavFloat32StreamWriter() = default;
@@ -551,6 +610,8 @@ private:
     std::ofstream stream_;
     std::uint32_t sample_rate_{48000U};
     std::uint16_t channel_count_{2U};
+    std::size_t max_block_frames_{0U};
+    std::vector<std::uint8_t> staging_bytes_;
     std::uint64_t frames_written_{0U};
     std::uint64_t fact_sample_length_offset_{44U};
     std::uint64_t data_size_offset_{52U};
@@ -571,7 +632,7 @@ struct WavStreamOpenResult final {
 
 } // namespace kestrel
 ```
-- `render_midi_to_wav_file()` always opens `WavFloat32StreamWriter::open(output_wav_path, kOfflineOutputSampleRate, 2U)` (fixed `48,000 Hz`, `2` channels).
+- `render_midi_to_wav_file()` always opens `WavFloat32StreamWriter::open(output_wav_path, kOfflineOutputSampleRate, 2U, config.block_size)` (fixed `48,000 Hz`, `2` channels).
 
 ### 8.4 `include/kestrel/offline_renderer.hpp`
 ```cpp
@@ -733,7 +794,7 @@ struct RenderAnalysisReport final {
 ## 9. Golden Reference & Validation Plan
 
 1. **SMF Parser Tests (`tests/midi_file_tests.cpp`):** Format 0 (`track_count == 1` valid; `track_count == 2` rejected), Format 1 valid, Format 2 & SMPTE rejected, 4-byte VLQ & overflow, running status, Note-On vel 0 -> Note-Off, ignored CCs/channel messages, tempo changes & same-tick conflict, cross-track same-tick ordering (`Sustain -> NoteOff -> NoteOn`), missing EOT, post-EOT bytes ignored, truncated/oversized inputs.
-2. **Sample Bank & Preflight Tests (`tests/sample_bank_tests.cpp`):** Lexical traversal, symlink/junction containment rejection, deduplication, >2 channel rejection, memory budget enforcement, manifest-vs-WAV metadata mismatch, sample/loop bounds validation.
+2. **Sample Bank & Preflight Tests (`tests/sample_bank_tests.cpp`):** Lexical traversal, symlink/junction containment rejection, deduplication, >2 channel rejection, metadata/zone ceilings, pre-decode projected memory budget enforcement, manifest-vs-WAV metadata mismatch, sample/loop bounds validation, and `SampleBank`/`InstrumentManifest` identity mismatch (`SampleBankMismatch`).
 3. **`VoiceEngine` Extension & Offline Renderer Tests (`tests/offline_renderer_tests.cpp`):**
    - `advance_slot_envelope` sample-by-sample equivalence against `advance(1)` + `voice_snapshot_at_slot()` across ADSR & one-shot stage boundaries.
    - Portable `UInt128` tick-to-frame test vectors (max PPQN/tempo/tick + carried remainder across tempo changes).
