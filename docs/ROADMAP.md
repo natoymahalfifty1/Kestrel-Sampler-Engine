@@ -1,0 +1,60 @@
+# Kestrel Roadmap
+
+## KSE-001 — Portable Core Foundation (current)
+- [x] Private repository created and verified.
+- [x] C++20 CMake baseline.
+- [x] Minimal AudioBuffer abstraction and unit-test executable.
+- [x] Reference findings and architecture captured.
+- [ ] Local configure/build/CTest verified on the user's Windows workstation.
+- [ ] Add manifest and WAV metadata model.
+
+**Exit gate:** Clean Windows build, passing tests, no platform-specific code in the core.
+
+## KSE-002 — WAV Reader and Instrument Manifest
+- Versioned JSON manifest.
+- Safe WAV RIFF parser and decoder.
+- PCM16/24/32 and IEEE float32 coverage.
+- Header, truncation, endian, overflow and malformed-file tests.
+- Sample provenance and local asset path policy.
+
+## KSE-003 — Zone Selector and Velocity Layers
+- 88-key map and 9 velocity-layer test fixture.
+- Exact inclusive/exclusive boundary rules documented.
+- Root key and tuning validation.
+- Separate normal and damper articulations.
+
+## KSE-004 — Polyphonic Voice Engine
+- Note-on/off, per-voice IDs, envelopes and sustain CC64.
+- Voice stealing, repeated notes, panic/all-notes-off.
+- Release-trigger/damper behavior.
+
+## KSE-005 — Offline Renderer and Golden References
+- Standard MIDI file input.
+- Deterministic 48 kHz stereo float render.
+- Peak/RMS/crest factor and spectral report.
+- Controlled reference renders and matched-loudness listening tests.
+
+## KSE-006 — Playback Quality and DSP
+- Interpolation and resampling evaluation.
+- Velocity response and filter modulation.
+- Group/bus/instrument routing.
+- Compressor, EQ and convolution implementation with isolated tests.
+
+## KSE-007 — Live Windows Host and MIDI
+- WASAPI audio adapter.
+- Windows MIDI input adapter.
+- Device selection, buffer configuration, diagnostics and logging outside callback.
+
+## KSE-008 — Instrument Browser and Mixer UI
+- Grouped instrument browser.
+- Per-instrument faders and bus routing.
+- Presets and saved state.
+- UI remains separate from the real-time core.
+
+## KSE-009 — Android Backend
+- Oboe/AAudio integration as a platform adapter.
+- Android MIDI support and device tests.
+- Reuse the same sampler core; no Inpraise APK dependency.
+
+## Milestone policy
+No milestone is accepted solely because code compiles. Every milestone must include tests, exact build evidence, known limitations and a user listening/device test when audio behavior is involved.
