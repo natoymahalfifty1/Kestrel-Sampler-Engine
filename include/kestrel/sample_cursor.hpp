@@ -17,6 +17,7 @@ enum class PlaybackErrorCode : std::uint8_t {
     InvalidAsset,
     InvalidSampleBounds,
     UnsupportedChannelCount,
+    UnsupportedSampleRate,
     InvalidCursorState,
     NonFiniteSample,
     NonFiniteOutput,

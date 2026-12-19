@@ -570,6 +570,70 @@ void test_errors_and_non_finite_output(const std::filesystem::path& root) {
         "expected InvalidCursorState for inactive snapshot");
 }
 
+void test_engine_sample_rate_contract(const std::filesystem::path& root) {
+    write_float32_wav(root / "sr_contract.wav", 48000U, 1U, {0.25F, 0.5F, 0.75F, 1.0F});
+    const auto z = make_zone("z", "g", "sr_contract.wav", 60U, 60U, 60U);
+    const auto m = make_manifest("inst-sr", {make_group("g")}, {z});
+    const auto bank_res = kestrel::load_sample_bank(m, root);
+    const auto sel_res = kestrel::ZoneSelector::create_bounded(m);
+    require(bank_res.ok() && sel_res.ok(), "sample-rate contract fixture failed");
+
+    // 48000 Hz engine is accepted.
+    kestrel::VoiceEngineConfig cfg48{};
+    cfg48.sample_rate = 48000.0;
+    cfg48.max_voices = 2U;
+    cfg48.default_envelope = {.attack_ms = 10.0F, .decay_ms = 0.0F, .sustain_level = 1.0F, .release_ms = 10.0F};
+    auto eng48 = kestrel::VoiceEngine::create(cfg48);
+    require(eng48.ok(), "48 kHz VoiceEngine::create failed");
+    require(eng48.engine->sample_rate() == 48000.0, "VoiceEngine::sample_rate() must return 48000.0");
+    require(eng48.engine->note_on(*sel_res.selector, 0U, 60U, 100U).status == kestrel::VoiceEventStatus::Ok,
+            "48 kHz note_on failed");
+    std::vector<kestrel::SampleCursor> cursors48(cfg48.max_voices);
+    std::vector<float> env48(4U, 0.0F);
+    std::vector<float> out_l48(4U, 0.0F);
+    std::vector<float> out_r48(4U, 0.0F);
+    require(
+        kestrel::render_active_voices_block(*eng48.engine, *bank_res.bank, cursors48, env48, out_l48, out_r48) ==
+            kestrel::PlaybackErrorCode::None,
+        "48 kHz VoiceEngine must be accepted");
+
+    // 44100 Hz engine is rejected without advancing envelope or modifying cursor state.
+    kestrel::VoiceEngineConfig cfg44{};
+    cfg44.sample_rate = 44100.0;
+    cfg44.max_voices = 2U;
+    cfg44.default_envelope = {.attack_ms = 10.0F, .decay_ms = 0.0F, .sustain_level = 1.0F, .release_ms = 10.0F};
+    auto eng44 = kestrel::VoiceEngine::create(cfg44);
+    require(eng44.ok(), "44.1 kHz VoiceEngine::create must remain supported for KSE-004");
+    require(eng44.engine->sample_rate() == 44100.0, "VoiceEngine::sample_rate() must return 44100.0");
+
+    const auto on44 = eng44.engine->note_on(*sel_res.selector, 0U, 60U, 100U);
+    require(on44.status == kestrel::VoiceEventStatus::Ok, "44.1 kHz note_on failed");
+    const auto before_snap = eng44.engine->voice_snapshot_at_slot(on44.slot_index);
+    require(before_snap.has_value(), "expected active 44.1 kHz snapshot");
+
+    std::vector<kestrel::SampleCursor> cursors44(cfg44.max_voices);
+    cursors44[on44.slot_index].voice_id = on44.voice_id;
+    cursors44[on44.slot_index].position_frames = 1.25;
+    std::vector<float> env44(4U, 0.0F);
+    std::vector<float> out_l44(4U, 0.0F);
+    std::vector<float> out_r44(4U, 0.0F);
+
+    require(
+        kestrel::render_active_voices_block(*eng44.engine, *bank_res.bank, cursors44, env44, out_l44, out_r44) ==
+            kestrel::PlaybackErrorCode::UnsupportedSampleRate,
+        "44.1 kHz VoiceEngine must be rejected with UnsupportedSampleRate");
+
+    const auto after_snap = eng44.engine->voice_snapshot_at_slot(on44.slot_index);
+    require(after_snap.has_value(), "44.1 kHz voice must remain active after rejection");
+    require(after_snap->stage == before_snap->stage, "envelope stage must not advance on rejection");
+    require(after_snap->envelope_level == before_snap->envelope_level,
+            "envelope level must not advance on rejection");
+    require(cursors44[on44.slot_index].voice_id == on44.voice_id,
+            "cursor voice_id must not change on rejection");
+    require(cursors44[on44.slot_index].position_frames == 1.25,
+            "cursor position_frames must not change on rejection");
+}
+
 } // namespace
 
 int main() {
@@ -583,6 +647,7 @@ int main() {
         test_mono_and_stereo_pan_laws(tmp.path);
         test_voice_steal_accumulation_and_zero_alloc(tmp.path);
         test_errors_and_non_finite_output(tmp.path);
+        test_engine_sample_rate_contract(tmp.path);
         std::cout << "kestrel_sample_cursor_tests: all tests passed\n";
         return 0;
     } catch (const std::exception& ex) {

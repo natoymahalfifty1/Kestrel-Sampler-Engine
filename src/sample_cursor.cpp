@@ -135,6 +135,10 @@ PlaybackErrorCode render_active_voices_block(
     const std::span<float> envelope_scratch,
     const std::span<float> out_left,
     const std::span<float> out_right) noexcept {
+    if (engine.sample_rate() != kOfflineOutputSampleRate) {
+        return PlaybackErrorCode::UnsupportedSampleRate;
+    }
+
     const std::size_t frame_count = out_left.size();
     if (out_right.size() != frame_count ||
         envelope_scratch.size() < frame_count ||

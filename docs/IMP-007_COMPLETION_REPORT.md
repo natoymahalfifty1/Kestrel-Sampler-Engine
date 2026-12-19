@@ -72,6 +72,35 @@ Following independent review finding **R1**, the configurable `output_sample_rat
   9. `kestrel_midi_scheduler_tests` — Passed (0.04s)
   10. `kestrel_sample_cursor_tests` — Passed (0.04s)
 
+## R2 Remediation — VoiceEngine 48 kHz Timing Compatibility
+
+Following independent review finding **R2**, `render_active_voices_block()` now enforces that the passed `VoiceEngine` is configured at exactly `kOfflineOutputSampleRate` (`48000.0`), while preserving KSE-004's ability to create `VoiceEngine` instances at `1.0..384000.0` Hz:
+
+- Added `VoiceEngine::sample_rate() const noexcept` in `include/kestrel/voice_engine.hpp`.
+- Added `PlaybackErrorCode::UnsupportedSampleRate` in `include/kestrel/sample_cursor.hpp`.
+- Checked `engine.sample_rate() != kOfflineOutputSampleRate` at the entry of `render_active_voices_block()` in `src/sample_cursor.cpp`, before zero-filling outputs, modifying cursors, or advancing any voice envelope.
+- Added `test_engine_sample_rate_contract()` in `tests/sample_cursor_tests.cpp` verifying:
+  - 48000 Hz `VoiceEngine` is accepted and returns `sample_rate() == 48000.0`.
+  - 44100 Hz `VoiceEngine` remains constructible (KSE-004 compatibility) and is rejected with `PlaybackErrorCode::UnsupportedSampleRate`.
+  - On rejection, envelope stage/level and cursor `voice_id`/`position_frames` remain unchanged.
+
+### R2 Local Validation Evidence (Windows Release)
+
+- **Compiler:** `MSVC 19.51.36256.0` (`Visual Studio 18 2026`, Windows SDK `10.0.26100.0`)
+- **Build directory:** `%LOCALAPPDATA%\Temp\kse-build-imp-007-r2` (clean configure, Release build, `/W4 /WX /permissive-`)
+- **Compiler warnings:** 0 warnings from project source files (MSBuild emitted `MSB8029` only because the build dir resides under `Temp`).
+- **CTest result:** `100% tests passed out of 10` (`1.10 sec`):
+  1. `kestrel_core_tests` — Passed (0.05s)
+  2. `kestrel_wav_reader_tests` — Passed (0.04s)
+  3. `kestrel_manifest_tests` — Passed (0.03s)
+  4. `kestrel_zone_selector_tests` — Passed (0.13s)
+  5. `kestrel_voice_engine_tests` — Passed (0.03s)
+  6. `kestrel_bounded_arena_tests` — Passed (0.05s)
+  7. `kestrel_sample_bank_tests` — Passed (0.13s)
+  8. `kestrel_midi_file_tests` — Passed (0.53s)
+  9. `kestrel_midi_scheduler_tests` — Passed (0.03s)
+  10. `kestrel_sample_cursor_tests` — Passed (0.05s)
+
 ## Known Limitations / Deferred Scope
 
 - De-clicking crossfades on stolen voices are explicitly deferred to KSE-006 (hard cut per Section 6.4).

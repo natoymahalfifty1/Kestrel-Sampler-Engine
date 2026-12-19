@@ -214,6 +214,7 @@ public:
         std::size_t slot_index,
         std::span<float> out_levels) noexcept;
 
+    [[nodiscard]] double sample_rate() const noexcept { return config_.sample_rate; }
     [[nodiscard]] std::size_t max_voices() const noexcept { return voices_.size(); }
     [[nodiscard]] std::size_t active_voice_count() const noexcept;
     [[nodiscard]] std::size_t sustain_pending_count() const noexcept;
