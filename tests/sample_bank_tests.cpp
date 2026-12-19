@@ -538,24 +538,63 @@ void test_moves_and_failure_injection() {
         b2 = std::move(self);
         require(b2.asset_channel_data(0U, 0U) == a_ptr, "self-move must preserve state");
 
-        // Move assign into populated destination — verify reverse handle free order + metadata last
+        // Move assign into populated destination — verify exact reverse handle free order + metadata last
+        const std::size_t event_before_b3 = g_event_count;
         auto b3_res = load_sample_bank(m, tmp.path);
         require(b3_res.ok(), "load b3");
+        const std::size_t event_after_b3 = g_event_count;
         SampleBank b3 = std::move(*b3_res.bank);
-        const std::size_t frees_before = g_aligned_free_count;
-        const std::size_t event_before = g_event_count;
-        b3 = std::move(b2);
-        const std::size_t event_after = g_event_count;
-        require(g_aligned_free_count == frees_before + 3U,
-                "move assign must release destination's 2 sample handles + 1 metadata arena");
-        // Verify 3 distinct delete events occurred in the move-assignment window
-        std::size_t deletes_in_window = 0U;
-        for (std::size_t e = event_before; e < event_after; ++e) {
-            if (g_events[e].is_delete && find_free_index(g_events[e].ptr, event_before) == e) {
-                ++deletes_in_window;
+
+        // Identify the 3 retained allocations owned by b3 (allocated in [event_before_b3, event_after_b3)
+        // and not yet freed before move assignment).
+        void* b3_live_ptrs[3]{};
+        std::size_t b3_live_count = 0U;
+        for (std::size_t e = event_before_b3; e < event_after_b3; ++e) {
+            if (g_events[e].is_delete) {
+                continue;
+            }
+            if (find_free_index(g_events[e].ptr, e + 1U) >= event_after_b3) {
+                require(b3_live_count < 3U, "expected at most 3 live allocations for b3");
+                b3_live_ptrs[b3_live_count++] = g_events[e].ptr;
             }
         }
-        require(deletes_in_window == 3U, "expected 3 distinct frees in move-assign window");
+        require(b3_live_count == 3U, "expected exactly 3 live allocations for b3");
+        void* const b3_meta_ptr = b3_live_ptrs[0];
+        void* const b3_handle0_ptr = b3_live_ptrs[1];
+        void* const b3_handle1_ptr = b3_live_ptrs[2];
+
+        // Cross-check sample arena base pointers against decoded channel pointers
+        require(b3_handle0_ptr == static_cast<const void*>(b3.asset_channel_data(0U, 0U)),
+                "b3 handle 0 backing must match decoded asset 0 planar_samples");
+        require(b3_handle1_ptr == static_cast<const void*>(b3.asset_channel_data(1U, 0U)),
+                "b3 handle 1 backing must match decoded asset 1 planar_samples");
+
+        const std::size_t frees_before = g_aligned_free_count;
+        const std::size_t event_before_assign = g_event_count;
+        b3 = std::move(b2);
+        const std::size_t event_after_assign = g_event_count;
+        require(g_aligned_free_count == frees_before + 3U,
+                "move assign must release destination's 2 sample handles + 1 metadata arena");
+
+        const std::size_t b3_h1_free = find_free_index(b3_handle1_ptr, event_before_assign);
+        const std::size_t b3_h0_free = find_free_index(b3_handle0_ptr, event_before_assign);
+        const std::size_t b3_meta_free = find_free_index(b3_meta_ptr, event_before_assign);
+        require(b3_h1_free < event_after_assign &&
+                    b3_h0_free < event_after_assign &&
+                    b3_meta_free < event_after_assign,
+                "all 3 b3 backing pointers must be freed inside move-assignment window");
+        require(b3_h1_free < b3_h0_free,
+                "sample arena handle 1 must be destroyed before sample arena handle 0");
+        require(b3_h0_free < b3_meta_free,
+                "sample arena handle 0 must be destroyed before metadata arena backing");
+
+        std::cout << "  [R1-2] b3 live ptrs: meta=" << b3_meta_ptr
+                  << " handle0=" << b3_handle0_ptr
+                  << " handle1=" << b3_handle1_ptr << '\n';
+        std::cout << "  [R1-2] observed delete order (event idx): handle1=" << b3_h1_free
+                  << " -> handle0=" << b3_h0_free
+                  << " -> meta=" << b3_meta_free << '\n';
+
         require(b3.asset_channel_data(0U, 0U) == a_ptr, "pointer stability on move assign");
 
         // Move assign from moved-from source
