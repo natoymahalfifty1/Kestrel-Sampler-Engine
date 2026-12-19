@@ -42,7 +42,8 @@
 - [x] IMP-005 — Sample-exact `VoiceEngine::slot_voice_id()` and `advance_slot_envelope()` (PR #11 merged).
 - [x] IMP-006 — Arena-backed `BoundedZoneSelector` and `VoiceEngine` overload (PR #12 merged).
 - [x] IMP-007 — `SampleCursor` and sample playback core (accepted; PR #13 merged to `main`, merge commit `229069a2fe7dbc17b9f74103959b76a1d39a8349`).
-- [ ] Standard MIDI file offline renderer and WAV float32 streaming writer.
+- [x] IMP-008 — Bounded-block float32 WAV stream writer (accepted; PR #16 merged to `main`, merge commit `955a577dbde62ddc8a15380ed1ab499651434826`).
+- [ ] IMP-009 — Integrated offline MIDI-to-WAV renderer (implemented; pending review).
 - [ ] Peak/RMS/crest factor and spectral report.
 - [ ] Controlled reference renders and matched-loudness listening tests.
 

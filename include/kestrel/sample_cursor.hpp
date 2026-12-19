@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kestrel/midi_scheduler.hpp"
 #include "kestrel/sample_bank.hpp"
 #include "kestrel/voice_engine.hpp"
 
@@ -8,8 +9,6 @@
 #include <span>
 
 namespace kestrel {
-
-inline constexpr double kOfflineOutputSampleRate = 48000.0;
 
 enum class PlaybackErrorCode : std::uint8_t {
     None = 0,
