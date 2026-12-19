@@ -12,6 +12,7 @@ add_library(kestrel_core
     src/audio_buffer.cpp
     src/instrument_manifest.cpp
     src/json_parser.cpp
+    src/voice_engine.cpp
     src/wav_reader.cpp
     src/zone_selector.cpp
 )
@@ -81,4 +82,16 @@ if(KESTREL_BUILD_TESTS)
         target_compile_options(kestrel_zone_selector_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
     add_test(NAME kestrel_zone_selector_tests COMMAND kestrel_zone_selector_tests)
+
+    add_executable(kestrel_voice_engine_tests
+        tests/voice_engine_tests.cpp
+    )
+    target_link_libraries(kestrel_voice_engine_tests PRIVATE kestrel_core)
+    target_compile_features(kestrel_voice_engine_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(kestrel_voice_engine_tests PRIVATE /W4 /WX /permissive-)
+    else()
+        target_compile_options(kestrel_voice_engine_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME kestrel_voice_engine_tests COMMAND kestrel_voice_engine_tests)
 endif()

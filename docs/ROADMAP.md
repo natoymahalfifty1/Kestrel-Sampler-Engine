@@ -26,10 +26,11 @@
 - [x] Invalid articulation enum values explicitly rejected during selector construction and lookup.
 - [x] Windows Release CTest (4/4) and Linux GitHub Actions CI verified.
 
-## KSE-004 — Polyphonic Voice Engine
-- Note-on/off, per-voice IDs, envelopes and sustain CC64.
-- Voice stealing, repeated notes, panic/all-notes-off.
-- Release-trigger/damper behavior.
+## KSE-004 — Polyphonic Voice Engine (implemented; pending review)
+- [x] Note-on/off, per-voice IDs (`1..UINT64_MAX`), ADSR envelopes and sustain CC64.
+- [x] Deterministic voice stealing, repeated notes, panic/all-notes-off.
+- [x] Damper selection policy and finite one-shot Release-trigger behavior.
+- [x] Zero-allocation real-time verification and 5/5 CTest suites passing.
 
 ## KSE-005 — Offline Renderer and Golden References
 - Standard MIDI file input.

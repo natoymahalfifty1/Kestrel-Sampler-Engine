@@ -1,0 +1,686 @@
+#include "kestrel/voice_engine.hpp"
+
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <exception>
+#include <iostream>
+#include <limits>
+#include <new>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+std::atomic<bool> g_track_allocations{false};
+std::atomic<std::size_t> g_allocation_count{0U};
+
+struct ScopedNoAllocations final {
+    ScopedNoAllocations() noexcept {
+        g_allocation_count.store(0U, std::memory_order_relaxed);
+        g_track_allocations.store(true, std::memory_order_relaxed);
+    }
+    ~ScopedNoAllocations() noexcept {
+        g_track_allocations.store(false, std::memory_order_relaxed);
+    }
+};
+
+} // namespace
+
+void* operator new(const std::size_t size) {
+    if (g_track_allocations.load(std::memory_order_relaxed)) {
+        g_allocation_count.fetch_add(1U, std::memory_order_relaxed);
+    }
+    void* ptr = std::malloc(size == 0U ? 1U : size);
+    if (ptr == nullptr) {
+        throw std::bad_alloc();
+    }
+    return ptr;
+}
+
+void operator delete(void* ptr) noexcept {
+    std::free(ptr);
+}
+
+void operator delete(void* ptr, std::size_t) noexcept {
+    std::free(ptr);
+}
+
+namespace kestrel::test {
+
+struct VoiceEngineTestAccess final {
+    static void set_next_voice_id(VoiceEngine& engine, const VoiceId next_id) noexcept {
+        engine.next_voice_id_ = next_id;
+        engine.voice_id_exhausted_ = false;
+    }
+};
+
+} // namespace kestrel::test
+
+namespace {
+
+void require(const bool condition, const char* message) {
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+kestrel::ZoneSelector make_test_selector(
+    const bool include_damper = true,
+    const bool include_release = true) {
+    kestrel::InstrumentManifest m;
+    m.instrument.id = "synth_voice_test";
+    m.instrument.name = "Synthetic Voice Test";
+
+    m.groups.push_back(kestrel::GroupDefinition{
+        "normal", "Normal", kestrel::ArticulationType::Normal, -3.0F, 0.0F, "bus_1"
+    });
+    if (include_damper) {
+        m.groups.push_back(kestrel::GroupDefinition{
+            "damper", "Damper", kestrel::ArticulationType::Damper, -4.0F, 0.0F, "bus_1"
+        });
+    }
+    if (include_release) {
+        m.groups.push_back(kestrel::GroupDefinition{
+            "release", "Release", kestrel::ArticulationType::Release, -6.0F, 0.0F, "bus_1"
+        });
+    }
+
+    for (std::uint8_t k = 58U; k <= 67U; ++k) {
+        kestrel::ZoneDefinition zn;
+        zn.id = "n_" + std::to_string(k);
+        zn.group_id = "normal";
+        zn.sample_path = "samples/" + zn.id + ".wav";
+        zn.key_low = k;
+        zn.key_high = k;
+        zn.root_key = k;
+        zn.velocity_low = 1U;
+        zn.velocity_high = 127U;
+        zn.gain_db = 1.5F;
+        zn.tuning_cents = 5.0F;
+        zn.pan = 0.25F;
+        m.zones.push_back(zn);
+
+        if (include_damper) {
+            kestrel::ZoneDefinition zd = zn;
+            zd.id = "d_" + std::to_string(k);
+            zd.group_id = "damper";
+            zd.sample_path = "samples/" + zd.id + ".wav";
+            m.zones.push_back(zd);
+        }
+        if (include_release && k != 67U) {
+            // Key 67 intentionally lacks a Release zone to test missing-release suppression.
+            kestrel::ZoneDefinition zr = zn;
+            zr.id = "r_" + std::to_string(k);
+            zr.group_id = "release";
+            zr.sample_path = "samples/" + zr.id + ".wav";
+            m.zones.push_back(zr);
+        }
+    }
+
+    auto built = kestrel::ZoneSelector::create(m);
+    require(built.ok(), "test selector build must succeed");
+    return std::move(*built.selector);
+}
+
+void test_config_validation() {
+    kestrel::VoiceEngineConfig bad_sr;
+    bad_sr.sample_rate = 0.0;
+    require(!kestrel::VoiceEngine::create(bad_sr).ok(), "sample_rate=0 must fail");
+
+    kestrel::VoiceEngineConfig bad_voices;
+    bad_voices.max_voices = 0U;
+    require(!kestrel::VoiceEngine::create(bad_voices).ok(), "max_voices=0 must fail");
+
+    kestrel::VoiceEngineConfig bad_sus;
+    bad_sus.default_envelope.sustain_level = 1.1F;
+    require(!kestrel::VoiceEngine::create(bad_sus).ok(), "sustain_level>1 must fail");
+
+    kestrel::VoiceEngineConfig bad_atk;
+    bad_atk.default_envelope.attack_ms = -1.0F;
+    require(!kestrel::VoiceEngine::create(bad_atk).ok(), "negative attack_ms must fail");
+}
+
+void test_note_on_fifo_note_off_and_snapshot_lifetime() {
+    kestrel::VoiceEngineConfig cfg;
+    cfg.sample_rate = 1000.0;
+    cfg.max_voices = 8U;
+    cfg.default_envelope = {10.0F, 10.0F, 0.5F, 10.0F};
+
+    auto created = kestrel::VoiceEngine::create(cfg);
+    require(created.ok(), "engine create must succeed");
+    auto& engine = *created.engine;
+
+    kestrel::VoiceId id1 = 0U;
+    kestrel::VoiceId id2 = 0U;
+    {
+        auto sel = make_test_selector();
+        const ScopedNoAllocations guard;
+
+        const auto r1 = engine.note_on(sel, 0U, 60U, 64U);
+        const auto r2 = engine.note_on(sel, 0U, 60U, 100U);
+        require(r1.status == kestrel::VoiceEventStatus::Ok && r1.voice_id == 1U, "first note_on");
+        require(r2.status == kestrel::VoiceEventStatus::Ok && r2.voice_id == 2U, "second note_on");
+        id1 = r1.voice_id;
+        id2 = r2.voice_id;
+        require(g_allocation_count.load() == 0U, "note_on must not allocate");
+    }
+
+    // Selector is now destroyed; snapshots must remain completely valid (no dangling pointers).
+    {
+        const ScopedNoAllocations guard;
+        const auto s1 = engine.voice_snapshot_by_id(id1);
+        require(s1.has_value() && s1->note_on_velocity == 64U && s1->zone.zone_gain_db == 1.5F,
+                "snapshot must preserve copied metadata after selector destruction");
+
+        const auto off1 = engine.note_off(0U, 60U);
+        require(off1.status == kestrel::VoiceEventStatus::Ok && off1.released_voice_id == id1,
+                "FIFO note_off must release oldest held voice (id1)");
+
+        const auto off2 = engine.note_off(0U, 60U);
+        require(off2.status == kestrel::VoiceEventStatus::Ok && off2.released_voice_id == id2,
+                "second note_off must release id2");
+
+        const auto off3 = engine.note_off(0U, 60U);
+        require(off3.status == kestrel::VoiceEventStatus::Ok && off3.released_voice_id == 0U,
+                "unmatched note_off must be Ok with released_voice_id=0");
+
+        require(g_allocation_count.load() == 0U, "note_off/snapshot must not allocate");
+    }
+}
+
+void test_channel_isolation_and_cc64_sustain() {
+    kestrel::VoiceEngineConfig cfg;
+    cfg.sample_rate = 1000.0;
+    cfg.max_voices = 8U;
+    cfg.default_envelope = {0.0F, 0.0F, 1.0F, 10.0F};
+
+    auto engine = *kestrel::VoiceEngine::create(cfg).engine;
+    const auto sel = make_test_selector();
+    const ScopedNoAllocations guard;
+
+    const auto v_ch0 = engine.note_on(sel, 0U, 60U, 80U);
+    const auto v_ch1 = engine.note_on(sel, 1U, 60U, 80U);
+    require(v_ch0.status == kestrel::VoiceEventStatus::Ok &&
+                v_ch1.status == kestrel::VoiceEventStatus::Ok,
+            "both channels must trigger");
+
+    // Pedal down on ch 0 only (threshold >= 64)
+    require(engine.set_sustain(0U, 63U).status == kestrel::VoiceEventStatus::Ok &&
+                !engine.is_sustain_down(0U),
+            "CC64=63 must keep pedal up");
+    require(engine.set_sustain(0U, 64U).status == kestrel::VoiceEventStatus::Ok &&
+                engine.is_sustain_down(0U) && !engine.is_sustain_down(1U),
+            "CC64=64 must set pedal down on ch 0 only");
+
+    // Note-off on ch 0 defers; note-off on ch 1 releases immediately
+    const auto off0 = engine.note_off(0U, 60U);
+    const auto off1 = engine.note_off(1U, 60U);
+    require(off0.deferred_by_sustain && engine.sustain_pending_count() == 1U,
+            "ch 0 note_off must defer");
+    require(!off1.deferred_by_sustain &&
+                engine.voice_snapshot_by_id(v_ch1.voice_id)->stage == kestrel::EnvelopeStage::Release,
+            "ch 1 note_off must release immediately");
+
+    // Repeated pedal-down is idempotent
+    require(engine.set_sustain(0U, 127U).released_count == 0U, "repeated pedal-down is no-op");
+
+    // Pedal-up releases ch 0 deferred voice
+    const auto up = engine.set_sustain(0U, 63U);
+    require(up.status == kestrel::VoiceEventStatus::Ok && up.released_count == 1U &&
+                engine.sustain_pending_count() == 0U,
+            "pedal-up must release deferred voice");
+    require(engine.voice_snapshot_by_id(v_ch0.voice_id)->stage == kestrel::EnvelopeStage::Release,
+            "ch 0 voice must now be in Release");
+
+    // Repeated pedal-up is idempotent
+    require(engine.set_sustain(0U, 0U).released_count == 0U, "repeated pedal-up is no-op");
+
+    // Invalid inputs
+    require(engine.set_sustain(16U, 64U).status == kestrel::VoiceEventStatus::InvalidInput,
+            "channel 16 set_sustain must be InvalidInput");
+    require(engine.set_sustain(0U, 128U).status == kestrel::VoiceEventStatus::InvalidInput,
+            "cc64=128 must be InvalidInput");
+    require(!engine.is_sustain_down(16U), "is_sustain_down(16) must return false");
+    require(engine.note_on(sel, 0U, 60U, 0U).status == kestrel::VoiceEventStatus::InvalidInput,
+            "velocity 0 must be InvalidInput");
+    require(engine.note_on(sel, 0U, 128U, 64U).status == kestrel::VoiceEventStatus::InvalidInput,
+            "key 128 must be InvalidInput");
+
+    require(g_allocation_count.load() == 0U, "sustain/validation must not allocate");
+}
+
+void test_adsr_boundaries_zero_rounding_and_block_determinism() {
+    // Exact sample boundaries: 1000 Hz => 1 ms = 1 sample
+    {
+        kestrel::VoiceEngineConfig cfg;
+        cfg.sample_rate = 1000.0;
+        cfg.max_voices = 4U;
+        cfg.default_envelope = {4.0F, 4.0F, 0.5F, 4.0F};
+
+        auto engine = *kestrel::VoiceEngine::create(cfg).engine;
+        const auto sel = make_test_selector();
+        const ScopedNoAllocations guard;
+
+        const auto v = engine.note_on(sel, 0U, 60U, 100U);
+        require(engine.voice_snapshot_by_id(v.voice_id)->stage == kestrel::EnvelopeStage::Attack &&
+                    engine.voice_snapshot_by_id(v.voice_id)->envelope_level == 0.0F,
+                "Attack must start at 0.0");
+
+        engine.advance(2U);
+        require(std::abs(engine.voice_snapshot_by_id(v.voice_id)->envelope_level - 0.5F) < 1.0e-6F,
+                "Attack midpoint must be 0.5");
+
+        engine.advance(2U);
+        require(engine.voice_snapshot_by_id(v.voice_id)->stage == kestrel::EnvelopeStage::Decay &&
+                    std::abs(engine.voice_snapshot_by_id(v.voice_id)->envelope_level - 1.0F) < 1.0e-6F,
+                "Attack completion must enter Decay at 1.0");
+
+        engine.advance(2U);
+        require(std::abs(engine.voice_snapshot_by_id(v.voice_id)->envelope_level - 0.75F) < 1.0e-6F,
+                "Decay midpoint must be 0.75");
+
+        engine.advance(2U);
+        require(engine.voice_snapshot_by_id(v.voice_id)->stage == kestrel::EnvelopeStage::Sustain &&
+                    std::abs(engine.voice_snapshot_by_id(v.voice_id)->envelope_level - 0.5F) < 1.0e-6F,
+                "Decay completion must enter Sustain at 0.5");
+
+        (void)engine.note_off(0U, 60U);
+        engine.advance(2U);
+        require(std::abs(engine.voice_snapshot_by_id(v.voice_id)->envelope_level - 0.25F) < 1.0e-6F,
+                "Release midpoint must be 0.25");
+
+        engine.advance(2U);
+        require(!engine.voice_snapshot_by_id(v.voice_id).has_value() &&
+                    engine.active_voice_count() == 0U,
+                "Release completion must transition to Idle");
+        require(g_allocation_count.load() == 0U, "ADSR test must not allocate");
+    }
+
+    // Zero-after-rounding: 0.1 ms at 1.0 Hz rounds to 0 samples -> skipped immediately
+    {
+        kestrel::VoiceEngineConfig cfg;
+        cfg.sample_rate = 1.0;
+        cfg.max_voices = 4U;
+        cfg.default_envelope = {0.1F, 0.1F, 0.6F, 0.1F};
+
+        auto engine = *kestrel::VoiceEngine::create(cfg).engine;
+        const auto sel = make_test_selector();
+        const ScopedNoAllocations guard;
+
+        const auto v = engine.note_on(sel, 0U, 60U, 100U);
+        const auto snap = engine.voice_snapshot_by_id(v.voice_id);
+        require(snap->stage == kestrel::EnvelopeStage::Sustain &&
+                    std::abs(snap->envelope_level - 0.6F) < 1.0e-6F,
+                "zero-after-rounding attack+decay must jump straight to Sustain");
+
+        (void)engine.note_off(0U, 60U);
+        require(engine.active_voice_count() == 0U,
+                "zero-after-rounding release must immediately free slot");
+    }
+
+    // Block-partition determinism: advance(1)*9 == advance(3)+advance(6) == advance(9)
+    {
+        kestrel::VoiceEngineConfig cfg;
+        cfg.sample_rate = 1000.0;
+        cfg.max_voices = 4U;
+        cfg.default_envelope = {5.0F, 6.0F, 0.4F, 4.0F};
+
+        auto e1 = *kestrel::VoiceEngine::create(cfg).engine;
+        auto e2 = *kestrel::VoiceEngine::create(cfg).engine;
+        const auto sel = make_test_selector();
+        const ScopedNoAllocations guard;
+
+        const auto v1 = e1.note_on(sel, 0U, 60U, 100U).voice_id;
+        const auto v2 = e2.note_on(sel, 0U, 60U, 100U).voice_id;
+
+        for (int i = 0; i < 9; ++i) {
+            e1.advance(1U);
+        }
+        e2.advance(3U);
+        e2.advance(6U);
+
+        const auto s1 = e1.voice_snapshot_by_id(v1);
+        const auto s2 = e2.voice_snapshot_by_id(v2);
+        require(s1->stage == s2->stage && s1->envelope_level == s2->envelope_level,
+                "block-partition determinism failed");
+    }
+}
+
+void test_one_shot_release_envelope_and_lifecycle() {
+    // Attack -> Release -> Idle with start, interior, completion, and block determinism
+    {
+        kestrel::VoiceEngineConfig cfg;
+        cfg.sample_rate = 1000.0;
+        cfg.max_voices = 8U;
+        cfg.default_envelope = {0.0F, 0.0F, 1.0F, 4.0F};
+        cfg.trigger_release_articulation = true;
+        cfg.release_articulation_envelope = {4.0F, 4.0F};
+
+        auto engine = *kestrel::VoiceEngine::create(cfg).engine;
+        auto e_single = *kestrel::VoiceEngine::create(cfg).engine;
+        const auto sel = make_test_selector();
+        const ScopedNoAllocations guard;
+
+        (void)engine.note_on(sel, 0U, 60U, 90U);
+        (void)e_single.note_on(sel, 0U, 60U, 90U);
+
+        const auto off = engine.note_off(0U, 60U);
+        const auto off_s = e_single.note_off(0U, 60U);
+        require(off.release_trigger_voice_id.has_value(), "Release voice must spawn");
+        const kestrel::VoiceId rid = *off.release_trigger_voice_id;
+        const kestrel::VoiceId rid_s = *off_s.release_trigger_voice_id;
+
+        // Excluded from note_off matching
+        require(engine.note_off(0U, 60U).released_voice_id == 0U,
+                "one-shot Release voice must be excluded from note_off");
+
+        const auto r_start = engine.voice_snapshot_by_id(rid);
+        require(r_start->is_one_shot && !r_start->has_release_zone &&
+                    r_start->stage == kestrel::EnvelopeStage::Attack &&
+                    r_start->envelope_level == 0.0F,
+                "one-shot Attack must start at 0.0");
+
+        engine.advance(1U);
+        require(std::abs(engine.voice_snapshot_by_id(rid)->envelope_level - 0.25F) < 1.0e-6F,
+                "one-shot Attack interior sample 1/4 must be 0.25");
+
+        engine.advance(3U);
+        const auto r_peak = engine.voice_snapshot_by_id(rid);
+        require(r_peak->stage == kestrel::EnvelopeStage::Release &&
+                    std::abs(r_peak->envelope_level - 1.0F) < 1.0e-6F,
+                "one-shot Attack completion must reach 1.0 and enter Release");
+
+        engine.advance(2U);
+        require(std::abs(engine.voice_snapshot_by_id(rid)->envelope_level - 0.5F) < 1.0e-6F,
+                "one-shot Release midpoint must be 0.5");
+
+        e_single.advance(6U);
+        require(engine.voice_snapshot_by_id(rid)->stage == e_single.voice_snapshot_by_id(rid_s)->stage &&
+                    engine.voice_snapshot_by_id(rid)->envelope_level ==
+                        e_single.voice_snapshot_by_id(rid_s)->envelope_level,
+                "one-shot block-partition determinism failed");
+
+        engine.advance(std::numeric_limits<std::uint64_t>::max());
+        require(!engine.voice_snapshot_by_id(rid).has_value() &&
+                    engine.active_voice_count() == 0U,
+                "large advance(UINT64_MAX) must reach Idle without overflow");
+        require(g_allocation_count.load() == 0U, "one-shot test must not allocate");
+    }
+
+    // Zero-duration Attack -> skips directly to Release at 1.0
+    {
+        kestrel::VoiceEngineConfig cfg;
+        cfg.sample_rate = 1000.0;
+        cfg.trigger_release_articulation = true;
+        cfg.release_articulation_envelope = {0.0F, 4.0F};
+        auto engine = *kestrel::VoiceEngine::create(cfg).engine;
+        const auto sel = make_test_selector();
+        (void)engine.note_on(sel, 0U, 60U, 80U);
+        const auto off = engine.note_off(0U, 60U);
+        const auto snap = engine.voice_snapshot_by_id(*off.release_trigger_voice_id);
+        require(snap->stage == kestrel::EnvelopeStage::Release &&
+                    snap->envelope_level == 1.0F,
+                "zero-duration Attack must start Release at 1.0");
+    }
+
+    // Release == 0 after Attack -> transitions directly to Idle
+    {
+        kestrel::VoiceEngineConfig cfg;
+        cfg.sample_rate = 1000.0;
+        cfg.default_envelope = {0.0F, 0.0F, 1.0F, 0.0F};
+        cfg.trigger_release_articulation = true;
+        cfg.release_articulation_envelope = {4.0F, 0.0F};
+        auto engine = *kestrel::VoiceEngine::create(cfg).engine;
+        const auto sel = make_test_selector();
+        (void)engine.note_on(sel, 0U, 60U, 80U);
+        const auto off = engine.note_off(0U, 60U);
+        const kestrel::VoiceId rid = *off.release_trigger_voice_id;
+        engine.advance(4U);
+        require(!engine.voice_snapshot_by_id(rid).has_value(),
+                "zero Release after Attack must transition directly to Idle");
+    }
+
+    // Both 0 -> immediate no-op (no slot/ID consumed) and missing Release zone suppressed
+    {
+        kestrel::VoiceEngineConfig cfg;
+        cfg.sample_rate = 1000.0;
+        cfg.default_envelope = {0.0F, 0.0F, 1.0F, 0.0F};
+        cfg.trigger_release_articulation = true;
+        cfg.release_articulation_envelope = {0.0F, 0.0F};
+        auto engine = *kestrel::VoiceEngine::create(cfg).engine;
+        const auto sel = make_test_selector();
+        const auto n1 = engine.note_on(sel, 0U, 60U, 80U);
+        require(n1.release_zone_status == kestrel::ZoneSelectionStatus::Matched,
+                "key 60 must preselect Release zone");
+        const auto off1 = engine.note_off(0U, 60U);
+        require(!off1.release_trigger_voice_id.has_value() && engine.active_voice_count() == 0U,
+                "zero-duration one-shot must not consume a slot or ID");
+
+        const auto n67 = engine.note_on(sel, 0U, 67U, 80U);
+        require(n67.status == kestrel::VoiceEventStatus::Ok &&
+                    n67.release_zone_status == kestrel::ZoneSelectionStatus::NoMatch,
+                "missing Release zone on key 67 must suppress only Release voice");
+    }
+}
+
+void test_articulation_policy_and_pedal_up_multi_release() {
+    kestrel::VoiceEngineConfig cfg;
+    cfg.sample_rate = 1000.0;
+    cfg.max_voices = 3U;
+    cfg.default_envelope = {0.0F, 0.0F, 1.0F, 10.0F};
+    cfg.use_damper_when_sustain_down = true;
+    cfg.trigger_release_articulation = true;
+    cfg.release_articulation_envelope = {2.0F, 10.0F};
+
+    auto engine = *kestrel::VoiceEngine::create(cfg).engine;
+    const auto sel = make_test_selector();
+    const ScopedNoAllocations guard;
+
+    // Rejected articulation overrides
+    require(engine.note_on(sel, 0U, 60U, 80U, kestrel::ArticulationType::Release).status ==
+                kestrel::VoiceEventStatus::InvalidInput,
+            "Release override must be rejected");
+    require(engine.note_on(sel, 0U, 60U, 80U, kestrel::ArticulationType::RoundRobin).status ==
+                kestrel::VoiceEventStatus::InvalidInput,
+            "RoundRobin override must be rejected");
+    require(engine.note_on(sel, 0U, 60U, 80U, static_cast<kestrel::ArticulationType>(99U)).status ==
+                kestrel::VoiceEventStatus::InvalidInput,
+            "invalid enum override must be rejected");
+    require(engine.active_voice_count() == 0U, "rejected overrides must not mutate state");
+
+    // Note 1 before pedal down -> Normal; Notes 2 & 3 while pedal down -> Damper
+    const auto v1 = engine.note_on(sel, 0U, 60U, 50U);
+    (void)engine.set_sustain(0U, 127U);
+    const auto v2 = engine.note_on(sel, 0U, 61U, 70U);
+    const auto v3 = engine.note_on(sel, 1U, 62U, 90U); // ch 1 pedal is UP -> Normal
+    require(engine.voice_snapshot_by_id(v1.voice_id)->zone.articulation ==
+                kestrel::ArticulationType::Normal,
+            "pre-pedal note must remain Normal");
+    require(engine.voice_snapshot_by_id(v2.voice_id)->zone.articulation ==
+                kestrel::ArticulationType::Damper,
+            "new note while pedal down on ch 0 must select Damper");
+    require(engine.voice_snapshot_by_id(v3.voice_id)->zone.articulation ==
+                kestrel::ArticulationType::Normal,
+            "ch 1 note must stay Normal");
+
+    // Defer both ch 0 notes, then pedal-up on a full 3-voice pool:
+    // Pass 1 copies both PendingReleases before Pass 2 spawns/steals.
+    (void)engine.note_off(0U, 60U);
+    (void)engine.note_off(0U, 61U);
+    const auto up = engine.set_sustain(0U, 0U);
+    require(up.released_count == 2U && up.release_trigger_spawned_count == 2U &&
+                engine.active_voice_count() == 3U,
+            "full-pool two-pass pedal-up must release both deferred voices and spawn 2 Release voices");
+}
+
+void test_pedal_up_multi_release_without_steal() {
+    kestrel::VoiceEngineConfig cfg;
+    cfg.sample_rate = 1000.0;
+    cfg.max_voices = 8U;
+    cfg.default_envelope = {0.0F, 0.0F, 1.0F, 10.0F};
+    cfg.trigger_release_articulation = true;
+    cfg.release_articulation_envelope = {2.0F, 10.0F};
+
+    auto engine = *kestrel::VoiceEngine::create(cfg).engine;
+    const auto sel = make_test_selector();
+    const ScopedNoAllocations guard;
+
+    (void)engine.set_sustain(0U, 127U);
+    (void)engine.note_on(sel, 0U, 60U, 41U);
+    (void)engine.note_on(sel, 0U, 61U, 82U);
+    const auto ch1 = engine.note_on(sel, 1U, 62U, 100U);
+
+    (void)engine.note_off(0U, 60U);
+    (void)engine.note_off(0U, 61U);
+    const auto up = engine.set_sustain(0U, 0U);
+    require(up.released_count == 2U && up.release_trigger_spawned_count == 2U,
+            "must spawn 2 Release voices on pedal-up");
+    require(engine.voice_snapshot_by_id(ch1.voice_id)->stage == kestrel::EnvelopeStage::Sustain,
+            "ch 1 voice must remain untouched in Sustain");
+
+    std::array<kestrel::VoiceSnapshot, 8> snaps{};
+    const std::size_t copied = engine.copy_active_snapshots(snaps);
+    require(copied == 5U, "expected 2 releasing + 1 ch1 sustain + 2 one-shot Release = 5 active");
+
+    bool saw_60_rel = false;
+    bool saw_61_rel = false;
+    for (std::size_t i = 0U; i < copied; ++i) {
+        if (snaps[i].is_one_shot) {
+            if (snaps[i].midi_key == 60U && snaps[i].note_on_velocity == 41U &&
+                snaps[i].channel == 0U) {
+                saw_60_rel = true;
+            }
+            if (snaps[i].midi_key == 61U && snaps[i].note_on_velocity == 82U &&
+                snaps[i].channel == 0U) {
+                saw_61_rel = true;
+            }
+        }
+    }
+    require(saw_60_rel && saw_61_rel, "spawned Release voices must preserve source metadata");
+}
+
+void test_steal_priority_all_notes_off_panic_and_snapshot_truncation() {
+    kestrel::VoiceEngineConfig cfg;
+    cfg.sample_rate = 1000.0;
+    cfg.max_voices = 3U;
+    cfg.default_envelope = {0.0F, 0.0F, 1.0F, 10.0F};
+
+    auto engine = *kestrel::VoiceEngine::create(cfg).engine;
+    const auto sel = make_test_selector();
+    const ScopedNoAllocations guard;
+
+    const auto v1 = engine.note_on(sel, 0U, 60U, 80U).voice_id; // Tier 2 (held)
+    (void)engine.set_sustain(0U, 127U);
+    const auto v2 = engine.note_on(sel, 0U, 61U, 80U).voice_id;
+    (void)engine.note_off(0U, 61U); // Tier 1 (sustain_deferred)
+    const auto v3 = engine.note_on(sel, 1U, 62U, 80U).voice_id;
+    (void)engine.note_off(1U, 62U); // Tier 0 (Release)
+
+    // Pool full: must steal Tier 0 (v3) first
+    const auto v4 = engine.note_on(sel, 1U, 63U, 80U);
+    require(v4.stolen.has_value() && v4.stolen->stolen_voice_id == v3,
+            "Tier 0 (Release) must be stolen first");
+
+    // Pool full: next must steal Tier 1 (v2, sustain_deferred) over Tier 2 (v1, held)
+    const auto v5 = engine.note_on(sel, 1U, 64U, 80U);
+    require(v5.stolen.has_value() && v5.stolen->stolen_voice_id == v2,
+            "Tier 1 (sustain_deferred) must be stolen before Tier 2 (held)");
+    require(engine.voice_snapshot_by_id(v1).has_value(), "Tier 2 held voice v1 must survive");
+
+    // Failed note_on (NoZoneMatch) must not steal
+    const auto miss = engine.note_on(sel, 0U, 20U, 80U);
+    require(miss.status == kestrel::VoiceEventStatus::NoZoneMatch && !miss.stolen.has_value(),
+            "failed note_on must not steal");
+
+    // copy_active_snapshots truncation
+    std::array<kestrel::VoiceSnapshot, 2> small{};
+    const std::size_t copied = engine.copy_active_snapshots(small);
+    require(copied == 2U && small[0].slot_index < small[1].slot_index,
+            "copy_active_snapshots must respect span size and ascending order");
+
+    // channel_all_notes_off on ch 0 affects v1 only
+    const auto ch0_off = engine.channel_all_notes_off(0U);
+    require(ch0_off.status == kestrel::VoiceEventStatus::Ok && ch0_off.affected_count == 1U,
+            "channel_all_notes_off(0) must affect 1 voice");
+    require(!engine.is_sustain_down(0U), "channel_all_notes_off(0) must clear ch 0 sustain");
+
+    // all_notes_off affects remaining 2 held ch 1 voices
+    require(engine.all_notes_off() == 2U, "all_notes_off must transition remaining 2 voices");
+
+    // panic immediately clears all slots
+    require(engine.panic() == 3U && engine.active_voice_count() == 0U &&
+                engine.sustain_pending_count() == 0U,
+            "panic must immediately clear all active and sustain-pending voices");
+    require(g_allocation_count.load() == 0U, "steal/all_notes_off/panic must not allocate");
+}
+
+void test_uint64_max_identity_exhaustion() {
+    kestrel::VoiceEngineConfig cfg;
+    cfg.sample_rate = 1000.0;
+    cfg.max_voices = 4U;
+    cfg.default_envelope = {0.0F, 0.0F, 1.0F, 10.0F};
+    cfg.trigger_release_articulation = true;
+    cfg.release_articulation_envelope = {2.0F, 10.0F};
+
+    auto engine = *kestrel::VoiceEngine::create(cfg).engine;
+    const auto sel = make_test_selector();
+    kestrel::test::VoiceEngineTestAccess::set_next_voice_id(
+        engine, std::numeric_limits<std::uint64_t>::max() - 1U);
+
+    const ScopedNoAllocations guard;
+
+    const auto r1 = engine.note_on(sel, 0U, 60U, 80U);
+    require(r1.status == kestrel::VoiceEventStatus::Ok &&
+                r1.voice_id == std::numeric_limits<std::uint64_t>::max() - 1U,
+            "must issue UINT64_MAX - 1");
+
+    const auto r2 = engine.note_on(sel, 0U, 61U, 80U);
+    require(r2.status == kestrel::VoiceEventStatus::Ok &&
+                r2.voice_id == std::numeric_limits<std::uint64_t>::max(),
+            "must issue UINT64_MAX");
+
+    // Next note_on must fail with VoiceIdExhausted without stealing
+    const auto r3 = engine.note_on(sel, 0U, 62U, 80U);
+    require(r3.status == kestrel::VoiceEventStatus::VoiceIdExhausted && !r3.stolen.has_value(),
+            "subsequent note_on must fail with VoiceIdExhausted");
+
+    // Auxiliary Release trigger must flag exhaustion while main voice still releases
+    const auto off = engine.note_off(0U, 60U);
+    require(off.status == kestrel::VoiceEventStatus::Ok &&
+                off.released_voice_id == r1.voice_id &&
+                off.release_trigger_id_exhausted &&
+                !off.release_trigger_voice_id.has_value(),
+            "exhausted auxiliary Release must set release_trigger_id_exhausted");
+
+    // panic() must not reset exhaustion
+    (void)engine.panic();
+    const auto r4 = engine.note_on(sel, 0U, 60U, 80U);
+    require(r4.status == kestrel::VoiceEventStatus::VoiceIdExhausted,
+            "panic must not reset VoiceId exhaustion");
+    require(g_allocation_count.load() == 0U, "exhaustion test must not allocate");
+}
+
+} // namespace
+
+int main() {
+    try {
+        test_config_validation();
+        test_note_on_fifo_note_off_and_snapshot_lifetime();
+        test_channel_isolation_and_cc64_sustain();
+        test_adsr_boundaries_zero_rounding_and_block_determinism();
+        test_one_shot_release_envelope_and_lifecycle();
+        test_articulation_policy_and_pedal_up_multi_release();
+        test_pedal_up_multi_release_without_steal();
+        test_steal_priority_all_notes_off_panic_and_snapshot_truncation();
+        test_uint64_max_identity_exhaustion();
+        std::cout << "All VoiceEngine tests passed (0 real-time allocations).\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "TEST FAILURE: " << error.what() << '\n';
+        return 1;
+    }
+}
