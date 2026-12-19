@@ -120,9 +120,44 @@ Following independent review of PR #20 (`1f7bb2bd89592f390b4b9d7874b693a42d723bf
   12. `kestrel_offline_renderer_tests` — Passed (0.05s)
   13. `kestrel_audio_analysis_tests` — Passed (0.04s)
 
+## R1 Resolution — Valid Empty `AudioBuffer::make_empty(std::size_t channels)`
+
+To satisfy the KSE-005 v14 Section 8.7 valid zero-frame mono/stereo buffer contract **without** modifying existing `AudioBuffer` constructors or `resize()` behavior:
+
+- Added `[[nodiscard]] static AudioBuffer make_empty(std::size_t channels);` in `include/kestrel/audio_buffer.hpp` and `src/audio_buffer.cpp`.
+  - Accepts only mono (`1`) or stereo (`2`); throws `std::invalid_argument` for any other channel count (`0`, `> 2`), matching existing `AudioBuffer` error conventions.
+  - Preserves `channel_count() == channels` and `frame_count() == 0` with zero heap allocation (`samples_` remains empty).
+  - Existing `AudioBuffer()`, `AudioBuffer(channels, frames)`, and `resize(channels, frames)` remain 100% unchanged (`AudioBuffer(2, 0)` still throws `std::invalid_argument`).
+- Added `test_make_empty()` in `tests/audio_buffer_tests.cpp` verifying `make_empty(1)`, `make_empty(2)`, rejection of `0`/`3`, and unchanged `AudioBuffer(2, 0)` throw behavior.
+- Extended `test_empty_buffer_contract()` in `tests/audio_analysis_tests.cpp` to verify `analyze_audio_buffer()` on both valid empty mono (`make_empty(1)`) and valid empty stereo (`make_empty(2)`) buffers:
+  - `valid == true`, `sample_rate == 48000`, `channel_count == 1`/`2`, `frame_count == 0`, `duration_seconds == 0.0`.
+  - `fft_frames_analyzed == 0`, `spectral_centroid_hz == 0.0`.
+  - `left`, `right`, and `combined` metrics all match defaults (`0.0F` linear, `-144.0F` dBFS, `0.0F` crest, `0` clipped).
+  - All 6 spectral bands have `energy_linear == 0.0F` and `energy_dbfs == -144.0F`.
+  - Default-constructed `0x0` `AudioBuffer{}` continues to return `valid == false`.
+
+### `AudioBuffer::make_empty` Local Validation Evidence (Windows Release)
+
+- **Compiler:** `MSVC 19.51.36256.0` (`Visual Studio 18 2026`, Windows SDK `10.0.26100.0`)
+- **Build directory:** `%LOCALAPPDATA%\Temp\kse-build-imp-010-r1-empty` (clean configure, Release build, `/W4 /WX /permissive-`)
+- **Compiler warnings:** 0 warnings from project source files (MSBuild emitted `MSB8029` only because the build dir resides under `Temp`).
+- **CTest result:** `100% tests passed out of 13` (`1.14 sec`):
+  1. `kestrel_core_tests` — Passed (0.04s)
+  2. `kestrel_wav_reader_tests` — Passed (0.02s)
+  3. `kestrel_manifest_tests` — Passed (0.02s)
+  4. `kestrel_zone_selector_tests` — Passed (0.11s)
+  5. `kestrel_voice_engine_tests` — Passed (0.02s)
+  6. `kestrel_bounded_arena_tests` — Passed (0.02s)
+  7. `kestrel_sample_bank_tests` — Passed (0.07s)
+  8. `kestrel_midi_file_tests` — Passed (0.47s)
+  9. `kestrel_midi_scheduler_tests` — Passed (0.04s)
+  10. `kestrel_sample_cursor_tests` — Passed (0.07s)
+  11. `kestrel_wav_writer_tests` — Passed (0.08s)
+  12. `kestrel_offline_renderer_tests` — Passed (0.08s)
+  13. `kestrel_audio_analysis_tests` — Passed (0.04s)
+
 ## Known Limitations / Unresolved Findings
 
-- **Spec/API mismatch on valid zero-frame `AudioBuffer`:** KSE-005 v14 Section 8.7 defines behavior for a valid mono/stereo buffer with `frame_count == 0`, but KSE-001 `AudioBuffer::resize()` rejects zero frames with `std::invalid_argument`. The `if (frames == 0U)` branch in `analyze_audio_buffer()` is therefore unreachable through the public `AudioBuffer` API without a separately approved API change. Default-constructed `0x0` `AudioBuffer{}` is properly rejected with `valid == false`.
 - Controlled golden-reference renders and matched-loudness listening tests remain a separate future task.
 - Non-trailing-padded framing (`start + N <= frames`): for buffers `>= 4096` frames whose length is not an exact multiple of `hop_size` past `4096`, trailing partial frames `< 4096` are not zero-padded into an extra FFT frame.
 - Local host has no `g++`, `clang++`, or WSL; Linux GCC verification runs via GitHub Actions CI.

@@ -324,8 +324,7 @@ void test_exact_band_boundaries() {
 }
 
 void test_empty_buffer_contract() {
-    // R1: Public AudioBuffer::resize(2, 0) rejects zero frames with std::invalid_argument,
-    // so a valid mono/stereo zero-frame AudioBuffer cannot be constructed via public API.
+    // R1: Existing AudioBuffer::resize/constructor behavior remains unchanged.
     bool threw_invalid = false;
     try {
         const kestrel::AudioBuffer zero_stereo(2U, 0U);
@@ -335,15 +334,47 @@ void test_empty_buffer_contract() {
     }
     require(threw_invalid, "AudioBuffer(2, 0) contract remains std::invalid_argument");
 
-    // Default-constructed AudioBuffer{} (0x0) is rejected cleanly by analyze_audio_buffer().
+    // Default-constructed AudioBuffer{} (0x0) remains rejected with valid == false.
     const kestrel::AudioBuffer empty{};
-    const auto r = kestrel::analyze_audio_buffer(empty, 48000U);
-    require(!r.valid, "default 0x0 AudioBuffer must report valid == false");
-    require(r.fft_frames_analyzed == 0U && r.spectral_centroid_hz == 0.0,
-            "empty AudioBuffer report must have 0 frames analyzed and 0.0 centroid");
-    for (const auto& band : r.bands) {
+    const auto r_default = kestrel::analyze_audio_buffer(empty, 48000U);
+    require(!r_default.valid, "default 0x0 AudioBuffer must report valid == false");
+    require(r_default.fft_frames_analyzed == 0U && r_default.spectral_centroid_hz == 0.0,
+            "default empty AudioBuffer must have 0 frames analyzed and 0.0 centroid");
+    for (const auto& band : r_default.bands) {
         require(band.energy_linear == 0.0F && band.energy_dbfs == -144.0F,
-                "empty AudioBuffer bands must remain default 0 / -144 dBFS");
+                "default empty AudioBuffer bands must remain default 0 / -144 dBFS");
+    }
+
+    // Valid zero-frame mono and stereo buffers via AudioBuffer::make_empty().
+    const std::size_t channel_counts[] = {1U, 2U};
+    for (const std::size_t ch : channel_counts) {
+        const kestrel::AudioBuffer valid_empty = kestrel::AudioBuffer::make_empty(ch);
+        require(valid_empty.channel_count() == ch && valid_empty.frame_count() == 0U,
+                "make_empty must preserve channel count with 0 frames");
+
+        const auto r = kestrel::analyze_audio_buffer(valid_empty, 48000U);
+        require(r.valid, "valid empty mono/stereo buffer must produce valid report");
+        require(r.sample_rate == 48000U, "valid empty sample_rate mismatch");
+        require(r.channel_count == static_cast<std::uint16_t>(ch), "valid empty channel_count mismatch");
+        require(r.frame_count == 0U && r.duration_seconds == 0.0, "valid empty frame/duration must be 0");
+        require(r.fft_frames_analyzed == 0U, "valid empty must analyze 0 FFT frames");
+        require(r.spectral_centroid_hz == 0.0, "valid empty centroid must be 0.0");
+        require(r.left.peak_linear == 0.0F && r.left.peak_dbfs == -144.0F &&
+                    r.left.rms_linear == 0.0F && r.left.rms_dbfs == -144.0F &&
+                    r.left.crest_factor_db == 0.0F && r.left.clipped_sample_count == 0U,
+                "valid empty left metrics must match defaults");
+        require(r.right.peak_linear == 0.0F && r.right.peak_dbfs == -144.0F &&
+                    r.right.rms_linear == 0.0F && r.right.rms_dbfs == -144.0F &&
+                    r.right.crest_factor_db == 0.0F && r.right.clipped_sample_count == 0U,
+                "valid empty right metrics must match defaults");
+        require(r.combined.peak_linear == 0.0F && r.combined.peak_dbfs == -144.0F &&
+                    r.combined.rms_linear == 0.0F && r.combined.rms_dbfs == -144.0F &&
+                    r.combined.crest_factor_db == 0.0F && r.combined.clipped_sample_count == 0U,
+                "valid empty combined metrics must match defaults");
+        for (const auto& band : r.bands) {
+            require(band.energy_linear == 0.0F && band.energy_dbfs == -144.0F,
+                    "valid empty bands must be 0 / -144 dBFS");
+        }
     }
 }
 

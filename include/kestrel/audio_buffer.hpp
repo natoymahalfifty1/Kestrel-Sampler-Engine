@@ -12,6 +12,10 @@ public:
     AudioBuffer() = default;
     AudioBuffer(std::size_t channels, std::size_t frames);
 
+    /// Creates a valid zero-frame AudioBuffer preserving the requested channel count.
+    /// Accepts only mono (1) or stereo (2); throws std::invalid_argument otherwise.
+    [[nodiscard]] static AudioBuffer make_empty(std::size_t channels);
+
     void resize(std::size_t channels, std::size_t frames);
     void clear() noexcept;
 

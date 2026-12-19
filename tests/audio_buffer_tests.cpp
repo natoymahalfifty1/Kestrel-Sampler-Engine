@@ -63,6 +63,38 @@ void test_invalid_indices() {
     require(frame_threw, "invalid frame must throw");
 }
 
+void test_make_empty() {
+    const kestrel::AudioBuffer empty_mono = kestrel::AudioBuffer::make_empty(1U);
+    require(empty_mono.channel_count() == 1U, "empty mono channel count mismatch");
+    require(empty_mono.frame_count() == 0U, "empty mono frame count must be 0");
+
+    const kestrel::AudioBuffer empty_stereo = kestrel::AudioBuffer::make_empty(2U);
+    require(empty_stereo.channel_count() == 2U, "empty stereo channel count mismatch");
+    require(empty_stereo.frame_count() == 0U, "empty stereo frame count must be 0");
+
+    auto expect_invalid = [](const std::size_t ch) {
+        bool threw = false;
+        try {
+            (void)kestrel::AudioBuffer::make_empty(ch);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        require(threw, "make_empty must reject unsupported channel count");
+    };
+    expect_invalid(0U);
+    expect_invalid(3U);
+
+    // Existing resize / constructor behavior remains unchanged.
+    bool ctor_threw = false;
+    try {
+        const kestrel::AudioBuffer bad(2U, 0U);
+        (void)bad;
+    } catch (const std::invalid_argument&) {
+        ctor_threw = true;
+    }
+    require(ctor_threw, "AudioBuffer(2, 0) must still throw std::invalid_argument");
+}
+
 } // namespace
 
 int main() {
@@ -71,6 +103,7 @@ int main() {
         test_planar_channel_access();
         test_clear();
         test_invalid_indices();
+        test_make_empty();
         std::cout << "All AudioBuffer tests passed.\n";
         return 0;
     } catch (const std::exception& error) {
