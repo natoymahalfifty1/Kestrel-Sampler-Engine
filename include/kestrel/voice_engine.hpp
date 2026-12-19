@@ -192,6 +192,19 @@ public:
     /// Real-time safe (no allocation, no locks, strictly O(max_voices) regardless of frames).
     void advance(std::uint64_t frames) noexcept;
 
+    /// Returns the active VoiceId at slot_index, or 0 if inactive or out of range.
+    /// Real-time safe (no allocation, no locks, O(1)).
+    [[nodiscard]] VoiceId slot_voice_id(std::size_t slot_index) const noexcept;
+
+    /// Advances only slot_index by out_levels.size() samples, writing the post-advance
+    /// envelope level for each sample. Zero-fills remaining elements once Idle.
+    /// If slot_index is invalid or inactive at block start, zero-fills out_levels and returns false.
+    /// Sample-for-sample identical to repeated advance(1) + voice_snapshot_at_slot(slot_index).
+    /// Real-time safe (no allocation, no locks, O(out_levels.size())).
+    bool advance_slot_envelope(
+        std::size_t slot_index,
+        std::span<float> out_levels) noexcept;
+
     [[nodiscard]] std::size_t max_voices() const noexcept { return voices_.size(); }
     [[nodiscard]] std::size_t active_voice_count() const noexcept;
     [[nodiscard]] std::size_t sustain_pending_count() const noexcept;

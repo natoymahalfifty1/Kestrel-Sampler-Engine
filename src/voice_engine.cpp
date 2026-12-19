@@ -650,6 +650,37 @@ void VoiceEngine::advance(const std::uint64_t frames) noexcept {
     }
 }
 
+VoiceId VoiceEngine::slot_voice_id(const std::size_t slot_index) const noexcept {
+    if (slot_index >= voices_.size()) {
+        return 0U;
+    }
+    const VoiceSlot& slot = voices_[slot_index];
+    return slot.active ? slot.voice_id : 0U;
+}
+
+bool VoiceEngine::advance_slot_envelope(
+    const std::size_t slot_index,
+    const std::span<float> out_levels) noexcept {
+    if (slot_index >= voices_.size() || !voices_[slot_index].active) {
+        std::fill(out_levels.begin(), out_levels.end(), 0.0F);
+        return false;
+    }
+    VoiceSlot& slot = voices_[slot_index];
+    for (float& level : out_levels) {
+        if (!slot.active) {
+            level = 0.0F;
+            continue;
+        }
+        if (slot.is_one_shot) {
+            advance_one_shot_slot(slot, 1U);
+        } else {
+            advance_adsr_slot(slot, 1U);
+        }
+        level = slot.active ? slot.envelope_level : 0.0F;
+    }
+    return true;
+}
+
 std::size_t VoiceEngine::active_voice_count() const noexcept {
     std::size_t count = 0U;
     for (const VoiceSlot& slot : voices_) {

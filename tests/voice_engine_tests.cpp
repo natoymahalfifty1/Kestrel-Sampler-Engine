@@ -682,6 +682,208 @@ void test_uint64_max_identity_exhaustion() {
     require(g_allocation_count.load() == 0U, "exhaustion test must not allocate");
 }
 
+void test_slot_voice_id_and_advance_slot_envelope() {
+    const auto sel = make_test_selector();
+
+    // 1, 6, 7. slot_voice_id(), empty span, invalid/inactive zero-fill, zero allocations
+    {
+        kestrel::VoiceEngineConfig cfg;
+        cfg.sample_rate = 1000.0;
+        cfg.max_voices = 2U;
+        cfg.default_envelope = {4.0F, 4.0F, 0.5F, 4.0F};
+        auto engine = *kestrel::VoiceEngine::create(cfg).engine;
+
+        const ScopedNoAllocations guard;
+        require(engine.slot_voice_id(0U) == 0U && engine.slot_voice_id(1U) == 0U,
+                "inactive slots must return VoiceId 0");
+        require(engine.slot_voice_id(2U) == 0U && engine.slot_voice_id(999U) == 0U,
+                "out-of-range slots must return VoiceId 0");
+
+        std::array<float, 4> buf{1.0F, 2.0F, 3.0F, 4.0F};
+        require(!engine.advance_slot_envelope(0U, buf),
+                "inactive slot must return false");
+        for (const float v : buf) {
+            require(v == 0.0F, "inactive slot must zero-fill output span");
+        }
+        buf = {1.0F, 2.0F, 3.0F, 4.0F};
+        require(!engine.advance_slot_envelope(5U, buf),
+                "out-of-range slot must return false");
+        for (const float v : buf) {
+            require(v == 0.0F, "out-of-range slot must zero-fill output span");
+        }
+        std::span<float> empty_span{};
+        require(!engine.advance_slot_envelope(0U, empty_span),
+                "inactive slot with empty span must return false");
+
+        const auto on0 = engine.note_on(sel, 0U, 60U, 100U);
+        require(on0.status == kestrel::VoiceEventStatus::Ok, "note_on slot 0");
+        require(engine.slot_voice_id(on0.slot_index) == on0.voice_id,
+                "active slot must return its VoiceId");
+        require(engine.advance_slot_envelope(on0.slot_index, empty_span),
+                "active slot with empty span must return true");
+        require(engine.voice_snapshot_at_slot(on0.slot_index)->envelope_level == 0.0F,
+                "empty span must not advance slot");
+        require(g_allocation_count.load() == 0U, "slot_voice_id/empty advance must not allocate");
+    }
+
+    // 2 & 5. ADSR bit-exact sample-by-sample equivalence (Attack, Decay, Sustain, Release, Idle)
+    //        and arbitrary partition equivalence vs. repeated advance(1)
+    {
+        kestrel::VoiceEngineConfig cfg;
+        cfg.sample_rate = 1000.0;
+        cfg.max_voices = 2U;
+        cfg.default_envelope = {5.0F, 4.0F, 0.5F, 6.0F};
+        auto ref = *kestrel::VoiceEngine::create(cfg).engine;
+        auto blk = *kestrel::VoiceEngine::create(cfg).engine;
+        auto part = *kestrel::VoiceEngine::create(cfg).engine;
+
+        const auto r0 = ref.note_on(sel, 0U, 60U, 100U);
+        const auto b0 = blk.note_on(sel, 0U, 60U, 100U);
+        const auto p0 = part.note_on(sel, 0U, 60U, 100U);
+
+        std::array<float, 12> expected_hold{};
+        std::array<float, 12> actual_hold{};
+        std::array<float, 12> part_hold{};
+        for (std::size_t i = 0U; i < expected_hold.size(); ++i) {
+            ref.advance(1U);
+            const auto snap = ref.voice_snapshot_at_slot(r0.slot_index);
+            expected_hold[i] = snap.has_value() ? snap->envelope_level : 0.0F;
+        }
+        {
+            const ScopedNoAllocations guard;
+            require(blk.advance_slot_envelope(b0.slot_index, actual_hold), "ADSR hold advance");
+            // Partitioned: 3 + 1 + 5 + 3 = 12
+            require(part.advance_slot_envelope(p0.slot_index, std::span<float>(part_hold).subspan(0U, 3U)), "p1");
+            require(part.advance_slot_envelope(p0.slot_index, std::span<float>(part_hold).subspan(3U, 1U)), "p2");
+            require(part.advance_slot_envelope(p0.slot_index, std::span<float>(part_hold).subspan(4U, 5U)), "p3");
+            require(part.advance_slot_envelope(p0.slot_index, std::span<float>(part_hold).subspan(9U, 3U)), "p4");
+            require(g_allocation_count.load() == 0U, "ADSR advance_slot_envelope must not allocate");
+        }
+        for (std::size_t i = 0U; i < expected_hold.size(); ++i) {
+            require(actual_hold[i] == expected_hold[i], "ADSR hold exact mismatch");
+            require(part_hold[i] == expected_hold[i], "ADSR partitioned hold exact mismatch");
+        }
+
+        // Release through Idle (10 samples > 6-sample release to verify trailing 0.0F fill)
+        (void)ref.note_off(0U, 60U);
+        (void)blk.note_off(0U, 60U);
+        (void)part.note_off(0U, 60U);
+        std::array<float, 10> expected_rel{};
+        std::array<float, 10> actual_rel{};
+        std::array<float, 10> part_rel{};
+        for (std::size_t i = 0U; i < expected_rel.size(); ++i) {
+            ref.advance(1U);
+            const auto snap = ref.voice_snapshot_at_slot(r0.slot_index);
+            expected_rel[i] = snap.has_value() ? snap->envelope_level : 0.0F;
+        }
+        {
+            const ScopedNoAllocations guard;
+            require(blk.advance_slot_envelope(b0.slot_index, actual_rel), "ADSR release advance");
+            require(part.advance_slot_envelope(p0.slot_index, std::span<float>(part_rel).subspan(0U, 4U)), "pr1");
+            require(part.advance_slot_envelope(p0.slot_index, std::span<float>(part_rel).subspan(4U, 2U)), "pr2");
+            require(part.slot_voice_id(p0.slot_index) == 0U, "slot must be inactive after release finishes");
+            require(!part.advance_slot_envelope(p0.slot_index, std::span<float>(part_rel).subspan(6U, 4U)),
+                    "subsequent advance after Idle must return false and zero-fill");
+            require(g_allocation_count.load() == 0U, "ADSR release advance must not allocate");
+        }
+        for (std::size_t i = 0U; i < expected_rel.size(); ++i) {
+            require(actual_rel[i] == expected_rel[i], "ADSR release exact mismatch");
+            require(part_rel[i] == expected_rel[i], "ADSR partitioned release exact mismatch");
+        }
+        require(actual_rel[9] == 0.0F && blk.slot_voice_id(b0.slot_index) == 0U,
+                "trailing elements after Idle must be 0.0F and slot inactive");
+    }
+
+    // 3. One-shot Attack -> Release -> Idle bit-exact sample-by-sample equivalence
+    {
+        kestrel::VoiceEngineConfig cfg;
+        cfg.sample_rate = 1000.0;
+        cfg.max_voices = 4U;
+        cfg.default_envelope = {0.0F, 0.0F, 1.0F, 5.0F};
+        cfg.trigger_release_articulation = true;
+        cfg.release_articulation_envelope = {3.0F, 5.0F};
+        auto ref = *kestrel::VoiceEngine::create(cfg).engine;
+        auto blk = *kestrel::VoiceEngine::create(cfg).engine;
+
+        (void)ref.note_on(sel, 0U, 60U, 90U);
+        (void)blk.note_on(sel, 0U, 60U, 90U);
+        const auto roff = ref.note_off(0U, 60U);
+        const auto boff = blk.note_off(0U, 60U);
+        require(roff.release_trigger_voice_id.has_value() && boff.release_trigger_voice_id.has_value(),
+                "expected auxiliary release voice");
+        const auto rsnap = ref.voice_snapshot_by_id(*roff.release_trigger_voice_id);
+        const auto bsnap = blk.voice_snapshot_by_id(*boff.release_trigger_voice_id);
+        require(rsnap.has_value() && bsnap.has_value() && rsnap->is_one_shot && bsnap->is_one_shot,
+                "expected one-shot release voice");
+
+        std::array<float, 12> expected{};
+        std::array<float, 12> actual{};
+        for (std::size_t i = 0U; i < expected.size(); ++i) {
+            ref.advance(1U);
+            const auto s = ref.voice_snapshot_at_slot(rsnap->slot_index);
+            expected[i] = s.has_value() ? s->envelope_level : 0.0F;
+        }
+        {
+            const ScopedNoAllocations guard;
+            require(blk.advance_slot_envelope(bsnap->slot_index, actual), "one-shot advance");
+            require(g_allocation_count.load() == 0U, "one-shot advance must not allocate");
+        }
+        for (std::size_t i = 0U; i < expected.size(); ++i) {
+            require(actual[i] == expected[i], "one-shot exact mismatch");
+        }
+        require(actual[11] == 0.0F && blk.slot_voice_id(bsnap->slot_index) == 0U,
+                "one-shot must reach Idle and zero-fill");
+    }
+
+    // 4. Zero-duration Attack, Decay, and Release behavior
+    {
+        kestrel::VoiceEngineConfig cfg;
+        cfg.sample_rate = 1000.0;
+        cfg.max_voices = 2U;
+        cfg.default_envelope = {0.0F, 0.0F, 0.7F, 0.0F};
+        auto engine = *kestrel::VoiceEngine::create(cfg).engine;
+        const auto on = engine.note_on(sel, 0U, 60U, 100U);
+        std::array<float, 3> sustain{};
+        require(engine.advance_slot_envelope(on.slot_index, sustain), "zero A/D advance");
+        for (const float v : sustain) {
+            require(v == 0.7F, "zero A/D must sit at sustain level");
+        }
+        (void)engine.note_off(0U, 60U);
+        // Zero-duration release transitions to Idle immediately on note_off
+        std::array<float, 2> after_off{1.0F, 1.0F};
+        require(!engine.advance_slot_envelope(on.slot_index, after_off),
+                "zero-duration release slot must be Idle after note_off");
+        require(after_off[0] == 0.0F && after_off[1] == 0.0F,
+                "zero-duration release must zero-fill");
+    }
+
+    // 8 & 9. Advancing one slot does not advance others; identity updates on voice steal/reuse
+    {
+        kestrel::VoiceEngineConfig cfg;
+        cfg.sample_rate = 1000.0;
+        cfg.max_voices = 2U;
+        cfg.default_envelope = {10.0F, 0.0F, 1.0F, 10.0F};
+        auto engine = *kestrel::VoiceEngine::create(cfg).engine;
+
+        const auto v0 = engine.note_on(sel, 0U, 60U, 100U);
+        const auto v1 = engine.note_on(sel, 0U, 62U, 100U);
+        std::array<float, 5> step{};
+        require(engine.advance_slot_envelope(v0.slot_index, step), "advance slot 0");
+        require(engine.voice_snapshot_at_slot(v0.slot_index)->envelope_level > 0.0F,
+                "slot 0 must have advanced");
+        require(engine.voice_snapshot_at_slot(v1.slot_index)->envelope_level == 0.0F,
+                "slot 1 must NOT have advanced when advancing slot 0");
+
+        // Trigger voice stealing (max_voices == 2)
+        const auto v2 = engine.note_on(sel, 0U, 64U, 100U);
+        require(v2.stolen.has_value(), "expected voice steal");
+        const std::size_t reused_slot = v2.slot_index;
+        require(engine.slot_voice_id(reused_slot) == v2.voice_id &&
+                    engine.slot_voice_id(reused_slot) != v2.stolen->stolen_voice_id,
+                "slot_voice_id must reflect new VoiceId after steal/reuse");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -695,6 +897,7 @@ int main() {
         test_pedal_up_multi_release_without_steal();
         test_steal_priority_all_notes_off_panic_and_snapshot_truncation();
         test_uint64_max_identity_exhaustion();
+        test_slot_voice_id_and_advance_slot_envelope();
         std::cout << "All VoiceEngine tests passed (0 real-time allocations).\n";
         return 0;
     } catch (const std::exception& error) {
