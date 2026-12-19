@@ -189,7 +189,12 @@ WavStreamOpenResult WavFloat32StreamWriter::open(
     const std::uint32_t byte_rate = sample_rate * static_cast<std::uint32_t>(block_align);
 
     WavFloat32StreamWriter writer;
-    writer.path_ = path;
+    try {
+        writer.path_ = path;
+    } catch (const std::bad_alloc&) {
+        return make_open_error(
+            WavWriteErrorCode::IoError, "Failed to allocate WAV output path");
+    }
     writer.sample_rate_ = sample_rate;
     writer.channel_count_ = channel_count;
     writer.max_block_frames_ = max_block_frames;

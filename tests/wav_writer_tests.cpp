@@ -23,15 +23,23 @@ namespace {
 
 std::atomic<bool> g_fail_next_alloc{false};
 std::atomic<std::size_t> g_fail_min_bytes{0U};
+std::atomic<std::size_t> g_fail_max_bytes{0U};
+std::atomic<bool> g_fail_triggered{false};
 
 struct ScopedFailAlloc final {
-    explicit ScopedFailAlloc(const std::size_t min_bytes) noexcept {
+    ScopedFailAlloc(const std::size_t min_bytes, const std::size_t max_bytes) noexcept {
         g_fail_min_bytes.store(min_bytes, std::memory_order_relaxed);
+        g_fail_max_bytes.store(max_bytes, std::memory_order_relaxed);
+        g_fail_triggered.store(false, std::memory_order_relaxed);
         g_fail_next_alloc.store(true, std::memory_order_relaxed);
     }
     ~ScopedFailAlloc() noexcept {
         g_fail_next_alloc.store(false, std::memory_order_relaxed);
         g_fail_min_bytes.store(0U, std::memory_order_relaxed);
+        g_fail_max_bytes.store(0U, std::memory_order_relaxed);
+    }
+    [[nodiscard]] bool triggered() const noexcept {
+        return g_fail_triggered.load(std::memory_order_relaxed);
     }
 };
 
@@ -45,8 +53,10 @@ struct ScopedFailAlloc final {
 
 KESTREL_NOINLINE void* operator new(const std::size_t size) {
     if (g_fail_next_alloc.load(std::memory_order_relaxed) &&
-        size >= g_fail_min_bytes.load(std::memory_order_relaxed)) {
+        size >= g_fail_min_bytes.load(std::memory_order_relaxed) &&
+        size <= g_fail_max_bytes.load(std::memory_order_relaxed)) {
         g_fail_next_alloc.store(false, std::memory_order_relaxed);
+        g_fail_triggered.store(true, std::memory_order_relaxed);
         throw std::bad_alloc();
     }
     void* ptr = std::malloc(size == 0U ? 1U : size);
@@ -484,12 +494,17 @@ void test_convenience_multi_block(const std::filesystem::path& root) {
 }
 
 void test_allocation_failure_handling(const std::filesystem::path& root) {
-    // R3: Staging allocation failure inside open() returns a defined error and creates no file.
+    // Allow up to +64 B for STL over-aligned big-allocation header padding (e.g. MSVC +39 B).
+    constexpr std::size_t kStlPadSlack = 64U;
+
+    // R3: Staging allocation failure (32,768 B) inside open() returns IoError and creates no file.
     const std::filesystem::path open_fail_path = root / "alloc_fail_open.wav";
     {
-        ScopedFailAlloc fail(kestrel::kMaxWavStreamBlockFrames * 2U * 4U);
+        constexpr std::size_t kStagingBytes = kestrel::kMaxWavStreamBlockFrames * 2U * 4U; // 32,768 B
+        ScopedFailAlloc fail(kStagingBytes, kStagingBytes + kStlPadSlack);
         const auto res = kestrel::WavFloat32StreamWriter::open(
             open_fail_path, 48000U, 2U, kestrel::kMaxWavStreamBlockFrames);
+        require(fail.triggered(), "staging allocation failure must have triggered");
         require(!res.ok(), "open() must fail cleanly when staging allocation throws bad_alloc");
         require(res.error.code == kestrel::WavWriteErrorCode::IoError,
                 "expected IoError on staging allocation failure");
@@ -497,23 +512,34 @@ void test_allocation_failure_handling(const std::filesystem::path& root) {
     require(!std::filesystem::exists(open_fail_path),
             "staging allocation failure must not create a partial output file");
 
-    // R3: Convenience block allocation failure returns a defined error and removes partial file.
+    // R3-A: Convenience block allocation failure (16,384 B) while 32,768 B staging succeeds.
     const std::filesystem::path conv_fail_path = root / "alloc_fail_conv.wav";
     kestrel::AudioBuffer buf(2U, 2048U);
     {
-        // First allocation of 32768 B (staging inside open()) succeeds;
-        // arm for the 16384 B block buffer resize after open() finishes.
-        // We can simply test with a smaller staging size? No, write_wav_float32_file uses
-        // kMaxWavStreamBlockFrames (4096) for staging (32768 B) and min(2048,4096)*2*4 = 16384 B for block.
-        // Inject failure on 32768 B (staging) in write_wav_float32_file too — verifies no throw / no file.
-        ScopedFailAlloc fail(kestrel::kMaxWavStreamBlockFrames * 2U * 4U);
+        constexpr std::size_t kConvenienceBlockBytes = 2048U * 2U * 4U; // 16,384 B
+        ScopedFailAlloc fail(kConvenienceBlockBytes, kConvenienceBlockBytes + kStlPadSlack);
         const auto wr = kestrel::write_wav_float32_file(conv_fail_path, buf, 48000U);
-        require(!wr.ok(), "write_wav_float32_file() must fail cleanly on bad_alloc");
+        require(fail.triggered(), "16,384 B convenience block allocation failure must have triggered");
+        require(!wr.ok(), "write_wav_float32_file() must fail cleanly on block bad_alloc");
         require(wr.error.code == kestrel::WavWriteErrorCode::IoError,
-                "expected IoError on convenience allocation failure");
+                "expected IoError on convenience block allocation failure");
     }
     require(!std::filesystem::exists(conv_fail_path),
-            "convenience allocation failure must leave no partial file");
+            "convenience block allocation failure must remove partial file");
+
+    // R3-B: Path-copy allocation failure inside open() returns IoError without creating a file.
+    // Use max_block_frames=1 (8 B staging) and a 1,024-char path so only writer.path_ = path matches [512, 8192].
+    const std::filesystem::path long_path = root / std::string(1024U, 'p');
+    {
+        ScopedFailAlloc fail(512U, 8192U);
+        const auto res = kestrel::WavFloat32StreamWriter::open(long_path, 48000U, 2U, 1U);
+        require(fail.triggered(), "path-copy allocation failure must have triggered");
+        require(!res.ok(), "open() must fail cleanly when path copy throws bad_alloc");
+        require(res.error.code == kestrel::WavWriteErrorCode::IoError,
+                "expected IoError on path-copy allocation failure");
+    }
+    require(!std::filesystem::exists(long_path),
+            "path-copy allocation failure must not create a partial output file");
 }
 
 } // namespace

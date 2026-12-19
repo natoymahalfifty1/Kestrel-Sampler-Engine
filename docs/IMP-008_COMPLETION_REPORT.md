@@ -73,6 +73,33 @@ Following independent review of PR #16 (`65925c7cc3e040b284807f2e7d287ae8ad190e7
   10. `kestrel_sample_cursor_tests` — Passed (0.06s)
   11. `kestrel_wav_writer_tests` — Passed (0.09s)
 
+## PR #16 R3 Final Remediation (R3-A & R3-B)
+
+Following re-review of PR #16 (`497e042940e3eef365394c46731f212b2139c070`):
+
+- **R3-A — Targeted convenience allocation-failure test:** Upgraded `ScopedFailAlloc` in `tests/wav_writer_tests.cpp` to match a disjoint byte range `[min_bytes, max_bytes]` (with `+64 B` slack for STL big-allocation alignment padding such as MSVC's `+39 B` header) and added a `triggered()` assertion. The test now targets:
+  - Staging allocation inside `open()`: `[32768, 32832]` — must trigger, return `IoError`, create no file.
+  - Convenience `block.resize()` inside `write_wav_float32_file()` (with `AudioBuffer(2, 2048)`): `[16384, 16448]` — 32,768 B staging allocation succeeds, 16,384 B block allocation must trigger, return `IoError`, remove partial file.
+- **R3-B — Path-copy allocation-failure handling:** Wrapped `writer.path_ = path;` in `WavFloat32StreamWriter::open()` (`src/wav_writer.cpp`) in a `try`/`catch (const std::bad_alloc&)` returning `WavWriteErrorCode::IoError` before allocating staging or opening the stream. Added a regression test using `max_block_frames = 1` (`8 B` staging) and a `1,024`-char path with `ScopedFailAlloc(512, 8192)`, asserting `fail.triggered()`, `!res.ok()`, `IoError`, and no file created.
+
+### R3-A/R3-B Local Validation Evidence (Windows Release)
+
+- **Compiler:** `MSVC 19.51.36256.0` (`Visual Studio 18 2026`, Windows SDK `10.0.26100.0`)
+- **Build directory:** `%LOCALAPPDATA%\Temp\kse-build-imp-008-r3` (clean configure, Release build, `/W4 /WX /permissive-`)
+- **Compiler warnings:** 0 warnings from project source files (MSBuild emitted `MSB8029` only because the build dir resides under `Temp`).
+- **CTest result:** `100% tests passed out of 11` (`1.11 sec`):
+  1. `kestrel_core_tests` — Passed (0.05s)
+  2. `kestrel_wav_reader_tests` — Passed (0.03s)
+  3. `kestrel_manifest_tests` — Passed (0.03s)
+  4. `kestrel_zone_selector_tests` — Passed (0.15s)
+  5. `kestrel_voice_engine_tests` — Passed (0.03s)
+  6. `kestrel_bounded_arena_tests` — Passed (0.03s)
+  7. `kestrel_sample_bank_tests` — Passed (0.09s)
+  8. `kestrel_midi_file_tests` — Passed (0.53s)
+  9. `kestrel_midi_scheduler_tests` — Passed (0.03s)
+  10. `kestrel_sample_cursor_tests` — Passed (0.04s)
+  11. `kestrel_wav_writer_tests` — Passed (0.06s)
+
 ## Known Limitations / Deferred Scope
 
 - Does not implement `offline_renderer.hpp`, `render_midi_to_buffer()`, `render_midi_to_wav_file()`, audio analysis, FFT, golden MIDI renders, or platform adapters (out of scope per Issue #15).
