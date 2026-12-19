@@ -1,0 +1,657 @@
+#include "kestrel/sample_cursor.hpp"
+
+#include "kestrel/instrument_manifest.hpp"
+#include "kestrel/sample_bank.hpp"
+#include "kestrel/voice_engine.hpp"
+#include "kestrel/zone_selector.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <exception>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <new>
+#include <numbers>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+std::atomic<bool> g_track_allocations{false};
+std::atomic<std::size_t> g_allocation_count{0U};
+
+struct ScopedNoAllocations final {
+    ScopedNoAllocations() noexcept {
+        g_allocation_count.store(0U, std::memory_order_relaxed);
+        g_track_allocations.store(true, std::memory_order_relaxed);
+    }
+    ~ScopedNoAllocations() noexcept {
+        g_track_allocations.store(false, std::memory_order_relaxed);
+    }
+};
+
+} // namespace
+
+#if defined(__GNUC__) || defined(__clang__)
+#define KESTREL_NOINLINE __attribute__((noinline))
+#else
+#define KESTREL_NOINLINE
+#endif
+
+KESTREL_NOINLINE void* operator new(const std::size_t size) {
+    if (g_track_allocations.load(std::memory_order_relaxed)) {
+        g_allocation_count.fetch_add(1U, std::memory_order_relaxed);
+    }
+    void* ptr = std::malloc(size == 0U ? 1U : size);
+    if (ptr == nullptr) {
+        throw std::bad_alloc();
+    }
+    return ptr;
+}
+
+KESTREL_NOINLINE void* operator new[](const std::size_t size) {
+    return ::operator new(size);
+}
+
+KESTREL_NOINLINE void operator delete(void* ptr) noexcept {
+    std::free(ptr);
+}
+
+KESTREL_NOINLINE void operator delete(void* ptr, std::size_t) noexcept {
+    std::free(ptr);
+}
+
+KESTREL_NOINLINE void operator delete[](void* ptr) noexcept {
+    std::free(ptr);
+}
+
+KESTREL_NOINLINE void operator delete[](void* ptr, std::size_t) noexcept {
+    std::free(ptr);
+}
+
+namespace {
+
+void require(const bool condition, const char* message) {
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+void require_near(const double actual, const double expected, const double tol, const char* message) {
+    if (!(std::fabs(actual - expected) <= tol)) {
+        throw std::runtime_error(
+            std::string(message) + " (actual=" + std::to_string(actual) +
+            ", expected=" + std::to_string(expected) + ")");
+    }
+}
+
+struct TempDir final {
+    std::filesystem::path path;
+
+    explicit TempDir(const char* name) {
+        path = std::filesystem::temp_directory_path() / name;
+        std::filesystem::remove_all(path);
+        std::filesystem::create_directories(path);
+    }
+
+    ~TempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
+void append_u16_le(std::vector<std::uint8_t>& out, const std::uint16_t v) {
+    out.push_back(static_cast<std::uint8_t>(v & 0xFFU));
+    out.push_back(static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
+}
+
+void append_u32_le(std::vector<std::uint8_t>& out, const std::uint32_t v) {
+    out.push_back(static_cast<std::uint8_t>(v & 0xFFU));
+    out.push_back(static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
+    out.push_back(static_cast<std::uint8_t>((v >> 16U) & 0xFFU));
+    out.push_back(static_cast<std::uint8_t>((v >> 24U) & 0xFFU));
+}
+
+void append_f32_le(std::vector<std::uint8_t>& out, const float v) {
+    append_u32_le(out, std::bit_cast<std::uint32_t>(v));
+}
+
+void write_float32_wav(
+    const std::filesystem::path& file_path,
+    const std::uint32_t sample_rate,
+    const std::uint16_t channels,
+    const std::vector<float>& interleaved_samples) {
+    const std::uint32_t frame_count =
+        static_cast<std::uint32_t>(interleaved_samples.size() / channels);
+    const std::uint32_t data_bytes =
+        static_cast<std::uint32_t>(interleaved_samples.size() * 4U);
+    const std::uint32_t block_align = static_cast<std::uint32_t>(channels) * 4U;
+    const std::uint32_t byte_rate = sample_rate * block_align;
+    const std::uint32_t riff_size = 48U + data_bytes;
+
+    std::vector<std::uint8_t> bytes;
+    bytes.reserve(56U + data_bytes);
+    bytes.insert(bytes.end(), {'R', 'I', 'F', 'F'});
+    append_u32_le(bytes, riff_size);
+    bytes.insert(bytes.end(), {'W', 'A', 'V', 'E'});
+    bytes.insert(bytes.end(), {'f', 'm', 't', ' '});
+    append_u32_le(bytes, 16U);
+    append_u16_le(bytes, 0x0003U);
+    append_u16_le(bytes, channels);
+    append_u32_le(bytes, sample_rate);
+    append_u32_le(bytes, byte_rate);
+    append_u16_le(bytes, static_cast<std::uint16_t>(block_align));
+    append_u16_le(bytes, 32U);
+    bytes.insert(bytes.end(), {'f', 'a', 'c', 't'});
+    append_u32_le(bytes, 4U);
+    append_u32_le(bytes, frame_count);
+    bytes.insert(bytes.end(), {'d', 'a', 't', 'a'});
+    append_u32_le(bytes, data_bytes);
+    for (const float s : interleaved_samples) {
+        append_f32_le(bytes, s);
+    }
+
+    std::ofstream ofs(file_path, std::ios::binary | std::ios::trunc);
+    require(ofs.good(), "failed to open temp WAV file for writing");
+    ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    require(ofs.good(), "failed to write temp WAV file");
+}
+
+kestrel::InstrumentManifest make_manifest(
+    const std::string& id,
+    std::vector<kestrel::GroupDefinition> groups,
+    std::vector<kestrel::ZoneDefinition> zones) {
+    kestrel::InstrumentManifest manifest;
+    manifest.schema_version = 1U;
+    manifest.instrument.id = id;
+    manifest.groups = std::move(groups);
+    manifest.zones = std::move(zones);
+    return manifest;
+}
+
+kestrel::GroupDefinition make_group(
+    const std::string& id,
+    const float gain_db = 0.0F,
+    const float pan = 0.0F) {
+    kestrel::GroupDefinition group;
+    group.id = id;
+    group.name = id;
+    group.articulation = kestrel::ArticulationType::Normal;
+    group.gain_db = gain_db;
+    group.pan = pan;
+    return group;
+}
+
+kestrel::ZoneDefinition make_zone(
+    const std::string& id,
+    const std::string& group_id,
+    const std::string& sample_path,
+    const std::uint8_t key_low,
+    const std::uint8_t key_high,
+    const std::uint8_t root_key) {
+    kestrel::ZoneDefinition zone;
+    zone.id = id;
+    zone.group_id = group_id;
+    zone.sample_path = sample_path;
+    zone.key_low = key_low;
+    zone.key_high = key_high;
+    zone.root_key = root_key;
+    zone.velocity_low = 1U;
+    zone.velocity_high = 127U;
+    return zone;
+}
+
+void test_layout_and_size() {
+    if constexpr (sizeof(std::size_t) == 8U) {
+        static_assert(sizeof(kestrel::SampleCursor) == 48U);
+        require(sizeof(kestrel::SampleCursor) == 48U, "SampleCursor must be 48 bytes on 64-bit");
+    }
+    const kestrel::SampleCursor cursor{};
+    require(cursor.voice_id == 0U, "default voice_id must be 0");
+    require(cursor.zone_index == 0U, "default zone_index must be 0");
+    require(cursor.asset_index == 0U, "default asset_index must be 0");
+    require(cursor.position_frames == 0.0, "default position_frames must be 0");
+    require(cursor.phase_increment == 0.0, "default phase_increment must be 0");
+    require(cursor.linear_gain == 1.0F, "default linear_gain must be 1");
+    require(cursor.pan == 0.0F, "default pan must be 0");
+}
+
+void test_init_and_pitch_ratios(const std::filesystem::path& root) {
+    write_float32_wav(root / "sr96k.wav", 96000U, 1U, {0.1F, 0.2F, 0.3F, 0.4F});
+    write_float32_wav(root / "sr48k.wav", 48000U, 1U, {0.1F, 0.2F, 0.3F, 0.4F});
+
+    auto z0 = make_zone("z0", "g0", "sr96k.wav", 60U, 72U, 60U);
+    z0.sample_start = 1U;
+    z0.tuning_cents = 50.0F;
+    z0.gain_db = -6.0F;
+    z0.pan = 0.8F;
+
+    auto z1 = make_zone("z1", "g1", "sr48k.wav", 48U, 59U, 48U);
+
+    const auto manifest = make_manifest(
+        "inst-init",
+        {make_group("g0", 6.0F, 0.5F), make_group("g1", 0.0F, -2.0F)},
+        {z0, z1});
+
+    const auto bank_res = kestrel::load_sample_bank(manifest, root);
+    require(bank_res.ok(), "load_sample_bank failed in test_init_and_pitch_ratios");
+    const auto sel_res = kestrel::ZoneSelector::create_bounded(manifest);
+    require(sel_res.ok(), "create_bounded failed in test_init_and_pitch_ratios");
+    auto eng_res = kestrel::VoiceEngine::create({.sample_rate = 48000.0, .max_voices = 4U});
+    require(eng_res.ok(), "VoiceEngine::create failed");
+
+    // Root key on 48kHz asset -> phase_increment = 1.0
+    const auto on_root = eng_res.engine->note_on(*sel_res.selector, 0U, 48U, 100U);
+    require(on_root.status == kestrel::VoiceEventStatus::Ok, "note_on root failed");
+    const auto snap_root = eng_res.engine->voice_snapshot_at_slot(on_root.slot_index);
+    require(snap_root.has_value(), "missing root snapshot");
+    kestrel::SampleCursor c_root{};
+    require(
+        kestrel::initialize_sample_cursor(c_root, *snap_root, *bank_res.bank) ==
+            kestrel::PlaybackErrorCode::None,
+        "init root cursor failed");
+    require_near(c_root.phase_increment, 1.0, 1e-12, "root phase_increment must be 1.0");
+    require_near(c_root.pan, -1.0, 1e-6, "pan must clamp to -1.0");
+
+    // +12 semitones on 48kHz asset (key 59? No, z0 is 96kHz, key 72 is +12 semitones)
+    const auto on_high = eng_res.engine->note_on(*sel_res.selector, 0U, 72U, 100U);
+    require(on_high.status == kestrel::VoiceEventStatus::Ok, "note_on +12 failed");
+    const auto snap_high = eng_res.engine->voice_snapshot_at_slot(on_high.slot_index);
+    require(snap_high.has_value(), "missing +12 snapshot");
+    kestrel::SampleCursor c_high{};
+    require(
+        kestrel::initialize_sample_cursor(c_high, *snap_high, *bank_res.bank) ==
+            kestrel::PlaybackErrorCode::None,
+        "init +12 cursor failed");
+    // (96000/48000) * 2^((12 + 0.5)/12) = 2 * 2 * 2^(0.5/12)
+    const double expected_inc = 2.0 * std::exp2(12.5 / 12.0);
+    require_near(c_high.phase_increment, expected_inc, 1e-12, "+12 +50c 96kHz phase_increment mismatch");
+    require_near(c_high.position_frames, 1.0, 1e-12, "sample_start must initialize position_frames");
+    require_near(c_high.linear_gain, 1.0, 1e-6, "-6dB + 6dB must equal unity linear gain");
+    require_near(c_high.pan, 1.0, 1e-6, "0.8 + 0.5 pan must clamp to +1.0");
+
+    // +12 semitones on 48kHz asset = exact 2x phase_increment
+    auto z2 = make_zone("z2", "g1", "sr48k.wav", 60U, 72U, 60U);
+    const auto m2 = make_manifest("inst-oct", {make_group("g1")}, {z2});
+    const auto b2 = kestrel::load_sample_bank(m2, root);
+    const auto s2 = kestrel::ZoneSelector::create_bounded(m2);
+    auto e2 = kestrel::VoiceEngine::create({.sample_rate = 48000.0, .max_voices = 4U});
+    require(b2.ok() && s2.ok() && e2.ok(), "octave fixture failed");
+    const auto n_base = e2.engine->note_on(*s2.selector, 0U, 60U, 100U);
+    const auto n_oct = e2.engine->note_on(*s2.selector, 0U, 72U, 100U);
+    kestrel::SampleCursor c_base{}, c_oct{};
+    require(
+        kestrel::initialize_sample_cursor(c_base, *e2.engine->voice_snapshot_at_slot(n_base.slot_index), *b2.bank) ==
+            kestrel::PlaybackErrorCode::None,
+        "init octave base failed");
+    require(
+        kestrel::initialize_sample_cursor(c_oct, *e2.engine->voice_snapshot_at_slot(n_oct.slot_index), *b2.bank) ==
+            kestrel::PlaybackErrorCode::None,
+        "init octave +12 failed");
+    require_near(c_oct.phase_increment, c_base.phase_increment * 2.0, 1e-12, "+12 semitones must double phase_increment");
+}
+
+void test_linear_interp_and_sample_end(const std::filesystem::path& root) {
+    // Write a 24kHz WAV so phase_increment = 0.5 exactly at root key!
+    write_float32_wav(root / "ramp24.wav", 24000U, 1U, {0.0F, 1.0F, 2.0F, 3.0F});
+    auto z24 = make_zone("z", "g", "ramp24.wav", 60U, 60U, 60U);
+    const auto m24 = make_manifest("inst-ramp24", {make_group("g")}, {z24});
+    const auto bank_res = kestrel::load_sample_bank(m24, root);
+    const auto sel_res = kestrel::ZoneSelector::create_bounded(m24);
+    kestrel::VoiceEngineConfig cfg{};
+    cfg.sample_rate = 48000.0;
+    cfg.max_voices = 2U;
+    cfg.default_envelope = {.attack_ms = 0.0F, .decay_ms = 0.0F, .sustain_level = 1.0F, .release_ms = 10.0F};
+    auto eng_res = kestrel::VoiceEngine::create(cfg);
+    require(bank_res.ok() && sel_res.ok() && eng_res.ok(), "ramp fixture failed");
+
+    const auto on = eng_res.engine->note_on(*sel_res.selector, 0U, 60U, 100U);
+    require(on.status == kestrel::VoiceEventStatus::Ok, "note_on failed");
+
+    std::vector<kestrel::SampleCursor> cursors(cfg.max_voices);
+    std::vector<float> env(10U, 0.0F);
+    std::vector<float> out_l(10U, 0.0F);
+    std::vector<float> out_r(10U, 0.0F);
+
+    const auto err = kestrel::render_active_voices_block(
+        *eng_res.engine, *bank_res.bank, cursors, env, out_l, out_r);
+    require(err == kestrel::PlaybackErrorCode::None, "render failed");
+
+    // Mono center pan = cos(pi/4) = sqrt(0.5)
+    const double pan_c = std::sqrt(0.5);
+    // Positions: 0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0 (end -> 0), 4.0 (end -> 0)
+    const double expected_raw[10] = {0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.0, 0.0, 0.0};
+    for (std::size_t i = 0U; i < 10U; ++i) {
+        require_near(out_l[i], expected_raw[i] * pan_c, 1e-6, "fractional linear interp L mismatch");
+        require_near(out_r[i], expected_raw[i] * pan_c, 1e-6, "fractional linear interp R mismatch");
+    }
+}
+
+void test_loop_boundary_and_release_continuation(const std::filesystem::path& root) {
+    // 4-frame mono WAV, loop [1, 3) => samples 1.0 and 2.0
+    write_float32_wav(root / "loop.wav", 48000U, 1U, {0.0F, 1.0F, 2.0F, 9.0F});
+    auto z = make_zone("z", "g", "loop.wav", 60U, 60U, 60U);
+    z.sample_start = 1U;
+    z.loop.enabled = true;
+    z.loop.start_frame = 1U;
+    z.loop.end_frame = 3U;
+    const auto m = make_manifest("inst-loop", {make_group("g")}, {z});
+    const auto bank_res = kestrel::load_sample_bank(m, root);
+    const auto sel_res = kestrel::ZoneSelector::create_bounded(m);
+    kestrel::VoiceEngineConfig cfg{};
+    cfg.sample_rate = 48000.0;
+    cfg.max_voices = 2U;
+    cfg.default_envelope = {.attack_ms = 0.0F, .decay_ms = 0.0F, .sustain_level = 1.0F, .release_ms = 1.0F};
+    auto eng_res = kestrel::VoiceEngine::create(cfg);
+    require(bank_res.ok() && sel_res.ok() && eng_res.ok(), "loop fixture failed");
+
+    const auto on = eng_res.engine->note_on(*sel_res.selector, 0U, 60U, 100U);
+    require(on.status == kestrel::VoiceEventStatus::Ok, "note_on failed");
+
+    std::vector<kestrel::SampleCursor> cursors(cfg.max_voices);
+    std::vector<float> env(6U, 0.0F);
+    std::vector<float> out_l(6U, 0.0F);
+    std::vector<float> out_r(6U, 0.0F);
+    const double pan_c = std::sqrt(0.5);
+
+    // Block 1: Sustain -> [1, 2, 1, 2, 1, 2]
+    require(
+        kestrel::render_active_voices_block(*eng_res.engine, *bank_res.bank, cursors, env, out_l, out_r) ==
+            kestrel::PlaybackErrorCode::None,
+        "loop sustain block failed");
+    const double expected_sustain[6] = {1.0, 2.0, 1.0, 2.0, 1.0, 2.0};
+    for (std::size_t i = 0U; i < 6U; ++i) {
+        require_near(out_l[i], expected_sustain[i] * pan_c, 1e-6, "loop sustain mismatch");
+    }
+
+    // Trigger release; loop must continue wrapping during Release
+    const auto off = eng_res.engine->note_off(0U, 60U);
+    require(off.status == kestrel::VoiceEventStatus::Ok, "note_off failed");
+    require(
+        kestrel::render_active_voices_block(*eng_res.engine, *bank_res.bank, cursors, env, out_l, out_r) ==
+            kestrel::PlaybackErrorCode::None,
+        "loop release block failed");
+    for (std::size_t i = 0U; i < 6U; ++i) {
+        require(env[i] > 0.0F, "expected non-zero release envelope");
+        require_near(out_l[i], expected_sustain[i] * pan_c * env[i], 1e-6, "loop must continue during release");
+    }
+}
+
+void test_short_loop_high_transposition(const std::filesystem::path& root) {
+    // 2-frame loop at +48 semitones (phase_increment = 16.0)
+    write_float32_wav(root / "short_loop.wav", 48000U, 1U, {0.25F, 0.75F});
+    auto z = make_zone("z", "g", "short_loop.wav", 0U, 127U, 12U);
+    z.loop.enabled = true;
+    z.loop.start_frame = 0U;
+    z.loop.end_frame = 2U;
+    const auto m = make_manifest("inst-short", {make_group("g")}, {z});
+    const auto bank_res = kestrel::load_sample_bank(m, root);
+    const auto sel_res = kestrel::ZoneSelector::create_bounded(m);
+    kestrel::VoiceEngineConfig cfg{};
+    cfg.sample_rate = 48000.0;
+    cfg.max_voices = 2U;
+    cfg.default_envelope = {.attack_ms = 0.0F, .decay_ms = 0.0F, .sustain_level = 1.0F, .release_ms = 10.0F};
+    auto eng_res = kestrel::VoiceEngine::create(cfg);
+    require(bank_res.ok() && sel_res.ok() && eng_res.ok(), "short loop fixture failed");
+
+    const auto on = eng_res.engine->note_on(*sel_res.selector, 0U, 60U, 100U); // +48 semitones
+    require(on.status == kestrel::VoiceEventStatus::Ok, "note_on failed");
+
+    std::vector<kestrel::SampleCursor> cursors(cfg.max_voices);
+    std::vector<float> env(64U, 0.0F);
+    std::vector<float> out_l(64U, 0.0F);
+    std::vector<float> out_r(64U, 0.0F);
+
+    require(
+        kestrel::render_active_voices_block(*eng_res.engine, *bank_res.bank, cursors, env, out_l, out_r) ==
+            kestrel::PlaybackErrorCode::None,
+        "short loop render failed");
+    const double expected = 0.25 * std::sqrt(0.5);
+    for (std::size_t i = 0U; i < 64U; ++i) {
+        require(std::isfinite(out_l[i]) && std::isfinite(out_r[i]), "short loop produced non-finite output");
+        require_near(out_l[i], expected, 1e-5, "short loop wrap value mismatch");
+    }
+}
+
+void test_mono_and_stereo_pan_laws(const std::filesystem::path& root) {
+    write_float32_wav(root / "mono1.wav", 48000U, 1U, {1.0F, 1.0F});
+    write_float32_wav(root / "stereo1.wav", 48000U, 2U, {0.5F, -0.25F, 0.5F, -0.25F});
+
+    auto zm_l = make_zone("zm_l", "gl", "mono1.wav", 60U, 60U, 60U);
+    auto zm_c = make_zone("zm_c", "gc", "mono1.wav", 61U, 61U, 61U);
+    auto zm_r = make_zone("zm_r", "gr", "mono1.wav", 62U, 62U, 62U);
+    auto zs_l = make_zone("zs_l", "gl", "stereo1.wav", 63U, 63U, 63U);
+    auto zs_c = make_zone("zs_c", "gc", "stereo1.wav", 64U, 64U, 64U);
+    auto zs_r = make_zone("zs_r", "gr", "stereo1.wav", 65U, 65U, 65U);
+
+    const auto m = make_manifest(
+        "inst-pan",
+        {make_group("gl", 0.0F, -1.0F), make_group("gc", 0.0F, 0.0F), make_group("gr", 0.0F, 1.0F)},
+        {zm_l, zm_c, zm_r, zs_l, zs_c, zs_r});
+    const auto bank_res = kestrel::load_sample_bank(m, root);
+    const auto sel_res = kestrel::ZoneSelector::create_bounded(m);
+    kestrel::VoiceEngineConfig cfg{};
+    cfg.sample_rate = 48000.0;
+    cfg.max_voices = 2U;
+    cfg.default_envelope = {.attack_ms = 0.0F, .decay_ms = 0.0F, .sustain_level = 1.0F, .release_ms = 10.0F};
+    require(bank_res.ok() && sel_res.ok(), "pan fixture failed");
+
+    auto check_pan = [&](const std::uint8_t key, const double exp_l, const double exp_r, const char* label) {
+        auto eng_res = kestrel::VoiceEngine::create(cfg);
+        require(eng_res.ok(), "VoiceEngine::create failed");
+        const auto on = eng_res.engine->note_on(*sel_res.selector, 0U, key, 100U);
+        require(on.status == kestrel::VoiceEventStatus::Ok, "note_on failed");
+        std::vector<kestrel::SampleCursor> cursors(cfg.max_voices);
+        std::vector<float> env(1U, 0.0F);
+        std::vector<float> out_l(1U, 0.0F);
+        std::vector<float> out_r(1U, 0.0F);
+        require(
+            kestrel::render_active_voices_block(*eng_res.engine, *bank_res.bank, cursors, env, out_l, out_r) ==
+                kestrel::PlaybackErrorCode::None,
+            "pan render failed");
+        require_near(out_l[0], exp_l, 1e-6, label);
+        require_near(out_r[0], exp_r, 1e-6, label);
+    };
+
+    const double c = std::sqrt(0.5);
+    check_pan(60U, 1.0, 0.0, "mono hard left");
+    check_pan(61U, c, c, "mono center constant power");
+    check_pan(62U, 0.0, 1.0, "mono hard right");
+    check_pan(63U, 0.5, 0.0, "stereo hard left");
+    check_pan(64U, 0.5, -0.25, "stereo center unity");
+    check_pan(65U, 0.0, -0.25, "stereo hard right");
+}
+
+void test_voice_steal_accumulation_and_zero_alloc(const std::filesystem::path& root) {
+    write_float32_wav(root / "v1.wav", 48000U, 1U, {0.8F, 0.8F, 0.8F, 0.8F});
+    write_float32_wav(root / "v2.wav", 48000U, 1U, {-0.5F, -0.5F, -0.5F, -0.5F});
+
+    auto z1 = make_zone("z1", "g", "v1.wav", 60U, 60U, 60U);
+    auto z2 = make_zone("z2", "g", "v2.wav", 62U, 62U, 62U);
+    z1.gain_db = 6.0206F; // ~2.0x linear -> |out| > 1.0F preserved (no limiter)
+
+    const auto m = make_manifest("inst-steal", {make_group("g")}, {z1, z2});
+    const auto bank_res = kestrel::load_sample_bank(m, root);
+    const auto sel_res = kestrel::ZoneSelector::create_bounded(m);
+    kestrel::VoiceEngineConfig cfg{};
+    cfg.sample_rate = 48000.0;
+    cfg.max_voices = 2U;
+    cfg.default_envelope = {.attack_ms = 0.0F, .decay_ms = 0.0F, .sustain_level = 1.0F, .release_ms = 10.0F};
+    auto eng_res = kestrel::VoiceEngine::create(cfg);
+    require(bank_res.ok() && sel_res.ok() && eng_res.ok(), "steal fixture failed");
+
+    std::vector<kestrel::SampleCursor> cursors(cfg.max_voices);
+    std::vector<float> env(2U, 0.0F);
+    std::vector<float> out_l(2U, 0.0F);
+    std::vector<float> out_r(2U, 0.0F);
+    const double pan_c = std::sqrt(0.5);
+
+    {
+        ScopedNoAllocations guard;
+        const auto on1 = eng_res.engine->note_on(*sel_res.selector, 0U, 60U, 100U);
+        const auto on2 = eng_res.engine->note_on(*sel_res.selector, 0U, 60U, 100U);
+        require(on1.status == kestrel::VoiceEventStatus::Ok && on2.status == kestrel::VoiceEventStatus::Ok, "note_on failed");
+
+        // Multi-voice sum: 2 * (0.8 * 2.0 * sqrt(0.5)) > 1.0 (no implicit limiter)
+        require(
+            kestrel::render_active_voices_block(*eng_res.engine, *bank_res.bank, cursors, env, out_l, out_r) ==
+                kestrel::PlaybackErrorCode::None,
+            "multi-voice render failed");
+        const double expected_loud = 2.0 * (0.8 * std::pow(10.0, 6.0206 / 20.0) * pan_c);
+        require(out_l[0] > 1.0F, "expected output > 1.0 with no implicit limiter");
+        require_near(out_l[0], expected_loud, 1e-4, "multi-voice sum mismatch");
+
+        // Steal oldest slot (slot 0) with z2 (-0.5F): hard cut replaces cursor immediately
+        const auto on3 = eng_res.engine->note_on(*sel_res.selector, 0U, 62U, 100U);
+        require(on3.stolen.has_value(), "expected voice steal");
+        require(
+            kestrel::render_active_voices_block(*eng_res.engine, *bank_res.bank, cursors, env, out_l, out_r) ==
+                kestrel::PlaybackErrorCode::None,
+            "steal render failed");
+        const double expected_after_steal =
+            (0.8 * std::pow(10.0, 6.0206 / 20.0) + (-0.5)) * pan_c;
+        require_near(out_l[0], expected_after_steal, 1e-4, "hard-cut steal must leave zero residual tail");
+        require(cursors[on3.slot_index].voice_id == on3.voice_id, "cursor must track stolen slot's new VoiceId");
+        require(g_allocation_count.load(std::memory_order_relaxed) == 0U, "playback path must not allocate");
+    }
+}
+
+void test_errors_and_non_finite_output(const std::filesystem::path& root) {
+    write_float32_wav(root / "one.wav", 48000U, 1U, {1.0F, 1.0F});
+    // Six center-panned voices at +760 dB (1e38 * sqrt(0.5) each) sum past FLT_MAX -> NonFiniteOutput
+    auto z = make_zone("z", "g", "one.wav", 60U, 60U, 60U);
+    z.gain_db = 760.0F;
+    const auto m = make_manifest("inst-ovf", {make_group("g")}, {z});
+    const auto bank_res = kestrel::load_sample_bank(m, root);
+    const auto sel_res = kestrel::ZoneSelector::create_bounded(m);
+    kestrel::VoiceEngineConfig cfg{};
+    cfg.sample_rate = 48000.0;
+    cfg.max_voices = 6U;
+    cfg.default_envelope = {.attack_ms = 0.0F, .decay_ms = 0.0F, .sustain_level = 1.0F, .release_ms = 10.0F};
+    auto eng_res = kestrel::VoiceEngine::create(cfg);
+    require(bank_res.ok() && sel_res.ok() && eng_res.ok(), "overflow fixture failed");
+
+    // Buffer mismatch
+    std::vector<kestrel::SampleCursor> cursors(cfg.max_voices);
+    std::vector<float> env(2U, 0.0F);
+    std::vector<float> out_l(2U, 0.0F);
+    std::vector<float> out_r(1U, 0.0F);
+    require(
+        kestrel::render_active_voices_block(*eng_res.engine, *bank_res.bank, cursors, env, out_l, out_r) ==
+            kestrel::PlaybackErrorCode::InvalidBufferSize,
+        "expected InvalidBufferSize for mismatched out_r");
+
+    // Trigger 6 voices and verify NonFiniteOutput on overflow
+    for (int i = 0; i < 6; ++i) {
+        const auto on = eng_res.engine->note_on(*sel_res.selector, 0U, 60U, 100U);
+        require(on.status == kestrel::VoiceEventStatus::Ok, "note_on overflow failed");
+    }
+    std::vector<float> out_r2(2U, 0.0F);
+    require(
+        kestrel::render_active_voices_block(*eng_res.engine, *bank_res.bank, cursors, env, out_l, out_r2) ==
+            kestrel::PlaybackErrorCode::NonFiniteOutput,
+        "expected NonFiniteOutput on float32 sum overflow");
+
+    // Inactive snapshot rejected by initialize_sample_cursor
+    kestrel::VoiceSnapshot inactive{};
+    kestrel::SampleCursor c{};
+    require(
+        kestrel::initialize_sample_cursor(c, inactive, *bank_res.bank) ==
+            kestrel::PlaybackErrorCode::InvalidCursorState,
+        "expected InvalidCursorState for inactive snapshot");
+}
+
+void test_engine_sample_rate_contract(const std::filesystem::path& root) {
+    write_float32_wav(root / "sr_contract.wav", 48000U, 1U, {0.25F, 0.5F, 0.75F, 1.0F});
+    const auto z = make_zone("z", "g", "sr_contract.wav", 60U, 60U, 60U);
+    const auto m = make_manifest("inst-sr", {make_group("g")}, {z});
+    const auto bank_res = kestrel::load_sample_bank(m, root);
+    const auto sel_res = kestrel::ZoneSelector::create_bounded(m);
+    require(bank_res.ok() && sel_res.ok(), "sample-rate contract fixture failed");
+
+    // 48000 Hz engine is accepted.
+    kestrel::VoiceEngineConfig cfg48{};
+    cfg48.sample_rate = 48000.0;
+    cfg48.max_voices = 2U;
+    cfg48.default_envelope = {.attack_ms = 10.0F, .decay_ms = 0.0F, .sustain_level = 1.0F, .release_ms = 10.0F};
+    auto eng48 = kestrel::VoiceEngine::create(cfg48);
+    require(eng48.ok(), "48 kHz VoiceEngine::create failed");
+    require(eng48.engine->sample_rate() == 48000.0, "VoiceEngine::sample_rate() must return 48000.0");
+    require(eng48.engine->note_on(*sel_res.selector, 0U, 60U, 100U).status == kestrel::VoiceEventStatus::Ok,
+            "48 kHz note_on failed");
+    std::vector<kestrel::SampleCursor> cursors48(cfg48.max_voices);
+    std::vector<float> env48(4U, 0.0F);
+    std::vector<float> out_l48(4U, 0.0F);
+    std::vector<float> out_r48(4U, 0.0F);
+    require(
+        kestrel::render_active_voices_block(*eng48.engine, *bank_res.bank, cursors48, env48, out_l48, out_r48) ==
+            kestrel::PlaybackErrorCode::None,
+        "48 kHz VoiceEngine must be accepted");
+
+    // 44100 Hz engine is rejected without advancing envelope or modifying cursor state.
+    kestrel::VoiceEngineConfig cfg44{};
+    cfg44.sample_rate = 44100.0;
+    cfg44.max_voices = 2U;
+    cfg44.default_envelope = {.attack_ms = 10.0F, .decay_ms = 0.0F, .sustain_level = 1.0F, .release_ms = 10.0F};
+    auto eng44 = kestrel::VoiceEngine::create(cfg44);
+    require(eng44.ok(), "44.1 kHz VoiceEngine::create must remain supported for KSE-004");
+    require(eng44.engine->sample_rate() == 44100.0, "VoiceEngine::sample_rate() must return 44100.0");
+
+    const auto on44 = eng44.engine->note_on(*sel_res.selector, 0U, 60U, 100U);
+    require(on44.status == kestrel::VoiceEventStatus::Ok, "44.1 kHz note_on failed");
+    const auto before_snap = eng44.engine->voice_snapshot_at_slot(on44.slot_index);
+    require(before_snap.has_value(), "expected active 44.1 kHz snapshot");
+
+    std::vector<kestrel::SampleCursor> cursors44(cfg44.max_voices);
+    cursors44[on44.slot_index].voice_id = on44.voice_id;
+    cursors44[on44.slot_index].position_frames = 1.25;
+    std::vector<float> env44(4U, 0.0F);
+    std::vector<float> out_l44(4U, 0.0F);
+    std::vector<float> out_r44(4U, 0.0F);
+
+    require(
+        kestrel::render_active_voices_block(*eng44.engine, *bank_res.bank, cursors44, env44, out_l44, out_r44) ==
+            kestrel::PlaybackErrorCode::UnsupportedSampleRate,
+        "44.1 kHz VoiceEngine must be rejected with UnsupportedSampleRate");
+
+    const auto after_snap = eng44.engine->voice_snapshot_at_slot(on44.slot_index);
+    require(after_snap.has_value(), "44.1 kHz voice must remain active after rejection");
+    require(after_snap->stage == before_snap->stage, "envelope stage must not advance on rejection");
+    require(after_snap->envelope_level == before_snap->envelope_level,
+            "envelope level must not advance on rejection");
+    require(cursors44[on44.slot_index].voice_id == on44.voice_id,
+            "cursor voice_id must not change on rejection");
+    require(cursors44[on44.slot_index].position_frames == 1.25,
+            "cursor position_frames must not change on rejection");
+}
+
+} // namespace
+
+int main() {
+    try {
+        TempDir tmp("kestrel-sample-cursor-tests");
+        test_layout_and_size();
+        test_init_and_pitch_ratios(tmp.path);
+        test_linear_interp_and_sample_end(tmp.path);
+        test_loop_boundary_and_release_continuation(tmp.path);
+        test_short_loop_high_transposition(tmp.path);
+        test_mono_and_stereo_pan_laws(tmp.path);
+        test_voice_steal_accumulation_and_zero_alloc(tmp.path);
+        test_errors_and_non_finite_output(tmp.path);
+        test_engine_sample_rate_contract(tmp.path);
+        std::cout << "kestrel_sample_cursor_tests: all tests passed\n";
+        return 0;
+    } catch (const std::exception& ex) {
+        std::cerr << "kestrel_sample_cursor_tests FAILED: " << ex.what() << "\n";
+        return 1;
+    }
+}
