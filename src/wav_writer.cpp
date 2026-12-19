@@ -4,6 +4,7 @@
 #include <array>
 #include <bit>
 #include <limits>
+#include <new>
 #include <utility>
 
 namespace kestrel {
@@ -197,12 +198,15 @@ WavStreamOpenResult WavFloat32StreamWriter::open(
 
     const std::size_t staging_size =
         max_block_frames * static_cast<std::size_t>(block_align);
-    writer.staging_bytes_.resize(staging_size);
+    try {
+        writer.staging_bytes_.resize(staging_size);
+    } catch (const std::bad_alloc&) {
+        return make_open_error(
+            WavWriteErrorCode::IoError, "Failed to allocate WAV staging buffer");
+    }
 
     writer.stream_.open(path, std::ios::binary | std::ios::out | std::ios::trunc);
     if (!writer.stream_.is_open() || !writer.stream_.good()) {
-        std::error_code ec;
-        std::filesystem::remove(path, ec);
         return make_open_error(
             WavWriteErrorCode::IoError, "Failed to open output WAV file for writing");
     }
@@ -276,18 +280,18 @@ WavWriteResult WavFloat32StreamWriter::append_interleaved_block(
 
     const std::size_t ch = static_cast<std::size_t>(channel_count_);
     if (interleaved_samples.size() % ch != 0U) {
+        abort_and_remove();
         return make_write_error(
             WavWriteErrorCode::InvalidBuffer,
-            "Interleaved sample count is not divisible by channel_count",
-            frames_written_);
+            "Interleaved sample count is not divisible by channel_count");
     }
 
     const std::size_t block_frames = interleaved_samples.size() / ch;
     if (block_frames > max_block_frames_) {
+        abort_and_remove();
         return make_write_error(
             WavWriteErrorCode::InvalidBuffer,
-            "Block frame count exceeds configured max_block_frames",
-            frames_written_);
+            "Block frame count exceeds configured max_block_frames");
     }
 
     if (block_frames == 0U) {
@@ -418,7 +422,14 @@ WavWriteResult write_wav_float32_file(
     const std::size_t total_frames = buffer.frame_count();
     if (total_frames > 0U) {
         std::vector<float> block;
-        block.resize(std::min(total_frames, kMaxWavStreamBlockFrames) * channels);
+        try {
+            block.resize(std::min(total_frames, kMaxWavStreamBlockFrames) * channels);
+        } catch (const std::bad_alloc&) {
+            writer.abort_and_remove();
+            return make_write_error(
+                WavWriteErrorCode::IoError,
+                "Failed to allocate interleaved block buffer");
+        }
 
         const float* ch0 = buffer.channel_data(0U);
         const float* ch1 = channels == 2U ? buffer.channel_data(1U) : nullptr;

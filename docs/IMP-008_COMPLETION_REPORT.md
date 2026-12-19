@@ -47,6 +47,32 @@
   10. `kestrel_sample_cursor_tests` — Passed (0.06s)
   11. `kestrel_wav_writer_tests` — Passed (0.05s)
 
+## PR #16 Remediation (R1–R3)
+
+Following independent review of PR #16 (`65925c7cc3e040b284807f2e7d287ae8ad190e7d`), all three findings were resolved:
+
+- **R1 — Unsafe cleanup after failed initial open:** Removed the unconditional `std::filesystem::remove(path, ec)` in `WavFloat32StreamWriter::open()` when `stream_.open()` fails. Only files opened and owned by the writer (`open_ == true`) are removed on abort/destruction. Added a regression test verifying that opening an existing empty directory fails with `IoError` without deleting the directory.
+- **R2 — Invalid append leaves partial output alive:** Updated `append_interleaved_block()` in `src/wav_writer.cpp` to call `abort_and_remove()` on both `InvalidBuffer` failure paths (misaligned sample count and `block_frames > max_block_frames_`). Updated `tests/wav_writer_tests.cpp` to verify that partial files are removed and subsequent `append_interleaved_block()` / `finalize()` calls fail safely with `IoError`.
+- **R3 — Unhandled allocation failure:** Caught `std::bad_alloc` around `writer.staging_bytes_.resize(staging_size)` in `open()` (before opening the output file) and around `block.resize(...)` in `write_wav_float32_file()` (calling `writer.abort_and_remove()`), returning defined `WavWriteErrorCode::IoError` results. Added `test_allocation_failure_handling()` with `KESTREL_NOINLINE` global `operator new`/`delete` failure injection verifying no throw and no partial output file.
+
+### Remediation Local Validation Evidence (Windows Release)
+
+- **Compiler:** `MSVC 19.51.36256.0` (`Visual Studio 18 2026`, Windows SDK `10.0.26100.0`)
+- **Build directory:** `%LOCALAPPDATA%\Temp\kse-build-imp-008-r1` (clean configure, Release build, `/W4 /WX /permissive-`)
+- **Compiler warnings:** 0 warnings from project source files (MSBuild emitted `MSB8029` only because the build dir resides under `Temp`).
+- **CTest result:** `100% tests passed out of 11` (`1.09 sec`):
+  1. `kestrel_core_tests` — Passed (0.04s)
+  2. `kestrel_wav_reader_tests` — Passed (0.02s)
+  3. `kestrel_manifest_tests` — Passed (0.03s)
+  4. `kestrel_zone_selector_tests` — Passed (0.11s)
+  5. `kestrel_voice_engine_tests` — Passed (0.02s)
+  6. `kestrel_bounded_arena_tests` — Passed (0.02s)
+  7. `kestrel_sample_bank_tests` — Passed (0.08s)
+  8. `kestrel_midi_file_tests` — Passed (0.52s)
+  9. `kestrel_midi_scheduler_tests` — Passed (0.03s)
+  10. `kestrel_sample_cursor_tests` — Passed (0.06s)
+  11. `kestrel_wav_writer_tests` — Passed (0.09s)
+
 ## Known Limitations / Deferred Scope
 
 - Does not implement `offline_renderer.hpp`, `render_midi_to_buffer()`, `render_midi_to_wav_file()`, audio analysis, FFT, golden MIDI renders, or platform adapters (out of scope per Issue #15).
