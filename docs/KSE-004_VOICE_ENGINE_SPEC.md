@@ -1,6 +1,6 @@
 # KSE-004 Polyphonic Voice Engine & Note Lifecycle Specification
 
-**Status:** Revised Proposal v3 (Design Only — awaiting independent review and acceptance)  
+**Status:** Revised Proposal v4 (Design Only — awaiting independent review and acceptance)  
 **Tracking Issue:** #4  
 **Base Commit:** `b6f18045f417d5fa3222311696dc52a2085a744a`  
 
@@ -347,11 +347,15 @@ struct VoiceEngineCreateResult final {
   - Auxiliary Release voices use `OneShotEnvelopeParameters` (`attack_ms`, `release_ms`), converted once in `create()` to `attack_samples` and `release_samples` using the same `llround` rule and `kMaxEnvelopeStageSamples` cap (zero-after-rounding applies identically).
   - **On spawn:**
     - If `attack_samples > 0`: enter `Attack` (`pos = 0`, `level = 0.0F`, `is_one_shot = true`).
-    - Else if `release_samples > 0`: enter `Release` directly (`pos = 0`, `release_start_level = 1.0F`, `level = 1.0F`, `is_one_shot = true`).
-    - Else (`attack_samples == 0 && release_samples == 0`): the one-shot has zero duration and completes immediately without occupying a slot or consuming a `VoiceId` (`release_trigger_voice_id = std::nullopt`, `release_trigger_spawned_count` not incremented).
-  - **On `Attack` completion (`pos == attack_samples`):**
-    - If `release_samples > 0`: reset `pos = 0`, set `release_start_level = 1.0F`, `level = 1.0F`, enter `Release` (counts down linearly to `0.0F` and frees the slot to `Idle`).
-    - Else (`release_samples == 0`): immediately transition to `Idle` (`level = 0.0F`, `active = false`).
+    - Else (`attack_samples == 0`, including zero-after-rounding): skip `Attack` immediately; if `release_samples > 0`, enter `Release` directly (`pos = 0`, `release_start_level = 1.0F`, `level = 1.0F`, `is_one_shot = true`); else (`release_samples == 0`) the one-shot has zero total duration and completes immediately without occupying a slot or consuming a `VoiceId` (`release_trigger_voice_id = std::nullopt`, `release_trigger_spawned_count` not incremented).
+  - **One-shot `Attack` (`attack_samples > 0`):**
+    - Start (`pos == 0`): `level = 0.0F`.
+    - Interior (`0 < pos < attack_samples`): `level = static_cast<float>(static_cast<double>(pos) / static_cast<double>(attack_samples))`.
+    - Completion (`pos == attack_samples`): `level` reaches `1.0F` before transitioning: if `release_samples > 0`, reset `pos = 0`, set `release_start_level = 1.0F`, `level = 1.0F`, and enter `Release`; else (`release_samples == 0`) immediately transition to `Idle` (`level = 0.0F`, `active = false`).
+  - **One-shot `Release` (`release_samples > 0`):**
+    - Start (`pos == 0`): `release_start_level = 1.0F`, `level = 1.0F`.
+    - Interior (`0 < pos < release_samples`): `level = static_cast<float>(1.0 - static_cast<double>(pos) / static_cast<double>(release_samples))`.
+    - Completion (`pos == release_samples`): `level = 0.0F`, `stage = Idle`, `active = false`.
   - **Large-frame `advance(frames)`:** At most **2** stage transitions (`Attack -> Release -> Idle`), overflow-safe even for `frames == UINT64_MAX`, with zero reliance on any sample renderer or MIDI `note_off`.
 - **Non-recursion & note-off exclusion:** Auxiliary Release voices always have `zone.articulation == ArticulationType::Release`, `has_release_zone = false`, `is_one_shot = true`, and are excluded from `note_off` candidate matching.
 - **Note on `channel_all_notes_off` / `all_notes_off` / `panic`:** One-shot Release voices already have a finite countdown, so `channel_all_notes_off` and `all_notes_off` leave them undisturbed (and they remain Tier 0 stealable). `panic()` immediately resets them to `Idle`.
@@ -472,7 +476,11 @@ struct VoiceEngineCreateResult final {
 
 1. **Zero-allocation proof:** `tests/voice_engine_tests.cpp` will include a test-binary-local scoped `operator new` / `operator delete` allocation counter toggled around every real-time call (`note_on`, `note_off`, `set_sustain`, `channel_all_notes_off`, `all_notes_off`, `panic`, `advance`, and all snapshot APIs), asserting `allocations == 0`.
 2. **Required unit test coverage:**
-   - One-shot auxiliary `Release` lifetime: `Attack -> Release -> Idle`, `attack == 0` -> `Release -> Idle`, `release == 0` after `Attack` -> `Idle`, both `0` -> immediate no-op (no slot/ID consumed), large `advance(UINT64_MAX)` reaches `Idle`, never enters `Sustain`, non-recursive, excluded from `note_off`.
+   - One-shot auxiliary `Release` lifetime & envelope:
+     - `Attack -> Release -> Idle` with exact start (`0.0F`), interior (`0 < pos < attack_samples` via `float(double(pos) / double(attack_samples))`), and completion (`1.0F` on transition to `Release`).
+     - Zero-duration `Attack` (`attack_samples == 0`, including zero-after-rounding) skips `Attack` immediately and starts `Release` at `1.0F`.
+     - `release == 0` after `Attack` transitions directly to `Idle` (`0.0F`), and `attack == 0 && release == 0` is an immediate no-op (no slot/ID consumed).
+     - Block-partition determinism (`advance(a); advance(b) == advance(a + b)`) for one-shot envelopes, large `advance(UINT64_MAX)` reaches `Idle`, never enters `Sustain`, non-recursive, excluded from `note_off`.
    - `articulation_override` policy: `Normal` and `Damper` accepted; `Release`, `RoundRobin`, and invalid cast enum rejected with `InvalidInput` with zero selector calls, zero Release preselection, and zero state mutation.
    - Pedal-up multi-release handling: multiple deferred voices on one channel spawn auxiliary `Release` voices in Pass 2 preserving every source voice's `channel`, `midi_key`, `note_on_velocity`, and `release_zone`, without overwriting unprocessed metadata when the pool is full, and leaving other channels unaffected.
    - `UINT64_MAX` identity exhaustion: full range `1..UINT64_MAX` issuable (tested via internal/friend test hook or deterministic seam), subsequent `note_on` and auxiliary Release trigger fail with `VoiceIdExhausted`, and `panic()` never resets `next_voice_id_` or `voice_id_exhausted_`.
