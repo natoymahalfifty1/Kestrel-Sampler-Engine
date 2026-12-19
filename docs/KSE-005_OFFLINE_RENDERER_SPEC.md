@@ -1,6 +1,6 @@
 # KSE-005 Offline MIDI Renderer & Golden References Specification
 
-**Status:** Revised Proposal v5 (Design Only — awaiting independent review and acceptance)  
+**Status:** Revised Proposal v6 (Design Only — awaiting independent review and acceptance)  
 **Tracking Issue:** #5  
 **Base Commit:** `41ac9747e12179b9c7fc83be98747add423a1a92`  
 
@@ -8,7 +8,14 @@
 
 ## Resolution Matrix
 
-### Review #4 Findings
+### Review #5 Findings
+| Finding | Summary | Specification Section |
+|---|---|---|
+| R5-1 | Added ITU-R BS.2088-1 `fact` chunk (`dwSampleLength`, 56-byte pre-data header, offsets `4`/`44`/`52`, RIFF `48 + data_bytes`) & raw header validation | Sections 7, 8.3 & 9 |
+| R5-2 | Defined pre-decode projected-size check and peak preflight RAM bound (`max_decoded_bytes + max_wav_file_bytes + metadata`) | Section 4.2 |
+| R5-3 | Defined render-block scratch memory bounds explicitly as a function of `block_size` and `max_voices` | Sections 5.1 & 7 |
+
+### Review #4 Findings (Previously Resolved)
 | Finding | Summary | Specification Section |
 |---|---|---|
 | R4-1 | Narrowed `divmod_u128_u64` to `0 < d <= 32,767,000,000` and removed incorrect `r_msb` branch | Section 3.2 |
@@ -208,11 +215,13 @@ Because C++20 has no standard 128-bit integer and `delta_ticks * 48000 * tempo_u
   - Compute `canon_candidate = std::filesystem::weakly_canonical(candidate)` and verify containment via **path-component comparison** (never raw string prefix): iterate `canon_root` and `canon_candidate` component-by-component (`canon_root` must be a strict component-wise prefix of `canon_candidate`, with `canon_candidate` having at least one additional file component). Component equality is **ordinal case-insensitive on Windows** (`_WIN32`, without relying on `weakly_canonical` for case folding) and **case-sensitive on POSIX**, preventing false matches such as `C:\assets` vs `C:\assets-evil\file.wav`.
   - Any symlink, junction, or out-of-root resolution fails with `SampleBankErrorCode::UnsafeAssetPath`.
 
-### 4.2 Deduplication, Memory Budget, Non-Finite Check & Bounds
-- Shared `sample_path` strings are decoded **once** offline via KSE-002 `decode_wav_file(candidate, config.max_wav_file_bytes)` and indexed by `zone_index -> asset_index`.
+### 4.2 Deduplication, Pre-Decode Projected Check, Peak Memory Bound & Bounds
+- Shared `sample_path` strings are deduplicated so each unique asset is loaded **once** offline and indexed by `zone_index -> asset_index`.
+- **Pre-decode projected-size check:** Before decoding a new unique asset, `load_sample_bank` calls `read_wav_metadata_file(candidate, config.max_wav_file_bytes)` to validate container headers, `channel_count` (`1` or `2` only; `> 2` → `UnsupportedChannelCount`), and `frame_count`. It then computes `projected_bytes = total_decoded_bytes + (channel_count * frame_count * sizeof(float))` using overflow-safe `uint64_t` arithmetic. If `projected_bytes > config.max_decoded_bytes` (default `512 MiB`), it aborts immediately with `SampleBankErrorCode::MemoryBudgetExceeded` **before** allocating the decoded `AudioBuffer`.
+- **Peak preflight working-set bound:** Because `decode_wav_file()` holds the raw file bytes (`<= max_wav_file_bytes`) only while constructing the asset's `AudioBuffer` and frees them upon return, peak preflight RAM across the entire `load_sample_bank` call is strictly bounded by:
+  `max_decoded_bytes + max_wav_file_bytes + fixed_metadata_overhead`
+  (with defaults `512 MiB + 256 MiB = 768 MiB` + bounded per-asset/zone metadata).
 - All decoded samples are verified finite (`std::isfinite(s)` for every sample); any non-finite value fails with `SampleBankErrorCode::WavLoadFailed`.
-- Only mono (`1`) and stereo (`2`) WAVs are accepted (`> 2` → `UnsupportedChannelCount`).
-- Total decoded bytes (`sum(channel_count * frame_count * sizeof(float))`) must not exceed `config.max_decoded_bytes` (default `512 MiB` → `MemoryBudgetExceeded`).
 - Optional manifest `sample_rate`, `channel_count`, and `frame_count` must match decoded WAV metadata (`MetadataMismatch`).
 - `sample_start < decoded_frames`, `effective_end = sample_end.value_or(decoded_frames) <= decoded_frames`, `sample_start < effective_end`; if `loop.enabled`, `loop_start_frame >= sample_start`, `loop_end_frame <= effective_end`, `loop_start_frame < loop_end_frame`.
 
@@ -220,8 +229,13 @@ Because C++20 has no standard 128-bit integer and `delta_ticks * 48000 * tempo_u
 
 ## 5. `VoiceEngine` Integration & Proposed Narrow KSE-004 Extension
 
-### 5.1 Block-Oriented Render Loop
-Rendering proceeds in sub-blocks of at most `config.block_size` frames (`1..4096`, default `128`), split at exact MIDI event frames. The renderer preallocates a single `env_scratch` buffer (`block_size` floats).
+### 5.1 Block-Oriented Render Loop & Scratch Memory Bounds
+Rendering proceeds in sub-blocks of at most `config.block_size` frames (`1..4096`, default `128`), split at exact MIDI event frames. All render-loop scratch buffers are preallocated once before rendering begins, strictly bounded as a function of `block_size` and `max_voices` (independent of song length):
+- `env_scratch`: `block_size * sizeof(float)` bytes (`<= 16 KiB`; `512 B` at default `128`).
+- `block_stereo_buffer` / `interleaved_block`: `block_size * 2 * sizeof(float)` bytes (`<= 32 KiB`; `1 KiB` at default `128`).
+- `cursors`: `max_voices * sizeof(SampleCursor)` (`<= 512 * ~48 B ≈ 24 KiB`).
+- `staging_bytes` (inside `WavFloat32StreamWriter`): `block_size * 2 * 4` bytes (`<= 32 KiB`; `1 KiB` at default `128`).
+- Total render-loop scratch memory is `<= ~104 KiB` worst-case (`~2.5 KiB` at default `block_size = 128`).
 
 ### 5.2 Proposed Narrow `VoiceEngine` Extension (Sample-Exact Contract)
 During KSE-005 implementation (not modified before design acceptance), add two `noexcept`, allocation-free methods to `kestrel::VoiceEngine`:
@@ -285,9 +299,18 @@ When `engine.slot_voice_id(i) != cursor[i].voice_id`:
 
 ## 7. Output WAV Format & Bounded-Block Streaming Writer (`include/kestrel/wav_writer.hpp`)
 
-- **Format:** Little-endian `RIFF`/`WAVE`, `WAVE_FORMAT_IEEE_FLOAT` (`0x0003`), `2` channels, `48,000 Hz`, `32-bit` float (`block_align = 8`, `byte_rate = 384,000`), round-trip verified compatible with KSE-002 `decode_wav_file()`.
-- **Host-independent IEEE-754 binary32 little-endian serialization:** Requires `static_assert(std::numeric_limits<float>::is_iec559 && sizeof(float) == 4)`. Every `float` sample is serialized via `std::bit_cast<std::uint32_t>(sample)` and emitted as 4 little-endian bytes (`b0 = u & 0xFF`, `b1 = (u >> 8) & 0xFF`, `b2 = (u >> 16) & 0xFF`, `b3 = (u >> 24) & 0xFF`) into a staging byte buffer — never via raw native-memory pointer writes. All 44-byte RIFF/`fmt `/`data` header fields are likewise serialized explicitly in little-endian byte order.
-- **File rendering (`render_midi_to_wav_file`):** Uses `WavFloat32StreamWriter` to stream each `block_size` stereo float block directly to disk (working memory ~`1.5 KiB`, never allocating a full-song `AudioBuffer`), then seeks to finalize `riff_size` (offset 4) and `data_size` (offset 40). On any I/O error or `UINT32_MAX` RIFF size overflow, closes and deletes the partial file (`std::filesystem::remove`) and returns `RenderErrorCode::OutputWriteFailed` / `OutputTooLarge`.
+- **Format (ITU-R BS.2088-1 compliant):** Little-endian `RIFF`/`WAVE`, `WAVE_FORMAT_IEEE_FLOAT` (`0x0003`), `2` channels, `48,000 Hz`, `32-bit` float (`block_align = 8`, `byte_rate = 384,000`), including the required `fact` chunk (`dwSampleLength` = frames per channel). Round-trip verified compatible with KSE-002 `decode_wav_file()`.
+- **Exact 56-byte pre-data header layout & finalization offsets:**
+  - `0..3`: `"RIFF"` (4 bytes)
+  - `4..7`: `riff_size` (`uint32_t` LE) — placeholder `0`, finalized at offset `4` to `48U + data_bytes` (`4` `"WAVE"` + `24` `"fmt "` + `12` `"fact"` + `8` `"data"` header + `data_bytes`)
+  - `8..11`: `"WAVE"` (4 bytes)
+  - `12..35`: `"fmt "` chunk (`24` bytes: ID `"fmt "`, `chunk_size = 16`, `wFormatTag = 0x0003`, `nChannels`, `nSamplesPerSec`, `nAvgBytesPerSec`, `nBlockAlign`, `wBitsPerSample = 32`)
+  - `36..47`: `"fact"` chunk (`12` bytes: ID `"fact"`, `chunk_size = 4`, `dwSampleLength` placeholder `0` finalized at tracked offset `fact_sample_length_offset_ = 44` to `frames_written`)
+  - `48..55`: `"data"` chunk header (`8` bytes: ID `"data"`, `data_size` placeholder `0` finalized at tracked offset `data_size_offset_ = 52` to `data_bytes`)
+  - `56..`: interleaved little-endian binary32 float sample payload (`data_bytes = frames_written * channel_count * 4`).
+- **RIFF & sample-length bounds:** Enforces `48ULL + data_bytes <= UINT32_MAX` and `frames_written <= UINT32_MAX` (`OutputTooLarge` if exceeded).
+- **Host-independent IEEE-754 binary32 little-endian serialization:** Requires `static_assert(std::numeric_limits<float>::is_iec559 && sizeof(float) == 4)`. Every `float` sample is serialized via `std::bit_cast<std::uint32_t>(sample)` and emitted as 4 little-endian bytes (`b0 = u & 0xFF`, `b1 = (u >> 8) & 0xFF`, `b2 = (u >> 16) & 0xFF`, `b3 = (u >> 24) & 0xFF`) into a preallocated `block_size * channel_count * 4` staging byte buffer — never via raw native-memory pointer writes. All 56-byte header integers are likewise serialized explicitly in little-endian byte order.
+- **File rendering (`render_midi_to_wav_file`):** Uses `WavFloat32StreamWriter` to stream each `block_size` stereo float block directly to disk (total block+staging scratch `<= 64 KiB` at `block_size = 4096`, never allocating a full-song `AudioBuffer`), then seeks to `4`, `fact_sample_length_offset_` (`44`), and `data_size_offset_` (`52`) to finalize `riff_size`, `dwSampleLength`, and `data_size`. On any I/O error or `UINT32_MAX` overflow, closes and deletes the partial file (`std::filesystem::remove`) and returns `RenderErrorCode::OutputWriteFailed` / `OutputTooLarge`.
 - **Buffer rendering (`render_midi_to_buffer`):** Enforces `max_buffer_render_frames` (default `14,400,000` frames = 5 minutes ≈ `115.2 MB`). Exceeding it returns `RenderErrorCode::MemoryBudgetExceeded`.
 
 ---
@@ -514,7 +537,8 @@ public:
     [[nodiscard]] WavWriteResult append_interleaved_block(
         std::span<const float> interleaved_samples);
 
-    /// Seeks to offsets 4 and 40 to finalize RIFF/data sizes, flushes, and closes.
+    /// Seeks to tracked header offsets (4, fact_sample_length_offset_, data_size_offset_)
+    /// to finalize RIFF size, fact dwSampleLength, and data size, then flushes and closes.
     [[nodiscard]] WavWriteResult finalize();
 
     void abort_and_remove() noexcept;
@@ -528,6 +552,8 @@ private:
     std::uint32_t sample_rate_{48000U};
     std::uint16_t channel_count_{2U};
     std::uint64_t frames_written_{0U};
+    std::uint64_t fact_sample_length_offset_{44U};
+    std::uint64_t data_size_offset_{52U};
     bool open_{false};
     bool finalized_{false};
 };
@@ -712,7 +738,7 @@ struct RenderAnalysisReport final {
    - `advance_slot_envelope` sample-by-sample equivalence against `advance(1)` + `voice_snapshot_at_slot()` across ADSR & one-shot stage boundaries.
    - Portable `UInt128` tick-to-frame test vectors (max PPQN/tempo/tick + carried remainder across tempo changes).
    - Synthetic golden cases: impulse/ramp, mono-to-stereo pan, stereo unity, pitch/root-key (`+12` = `2x` phase), velocity-zone selection, note-off/release alignment, CC64 sustain, overlapping polyphony, EOT held + sustain-deferred Release-articulation spawning, hard-cut voice stealing, `O(1)` 2-frame short loop at high transposition, tempo changes, cross-track same-tick order.
-   - Bounded-block streaming WAV round-trip via KSE-002 `decode_wav_file()`, partial-file cleanup on write error, `max_buffer_render_frames` limit enforcement, repeat-render bit-exactness (`0.0F` diff), and `analyze_audio_buffer` per-channel/combined loudness + spectral centroid checks (`±15 Hz`).
+   - Bounded-block streaming WAV round-trip via KSE-002 `decode_wav_file()` plus raw 56-byte header inspection verifying `"RIFF"`, `riff_size == 48 + data_bytes`, `"WAVE"`, `"fmt "`, `"fact"` (`chunk_size == 4`, `dwSampleLength == frames_written`), `"data"` (`data_size == data_bytes`), partial-file cleanup on write error, `max_buffer_render_frames` limit enforcement, repeat-render bit-exactness (`0.0F` diff), and `analyze_audio_buffer` per-channel/combined loudness + spectral centroid checks (`±15 Hz`).
 
 ---
 
