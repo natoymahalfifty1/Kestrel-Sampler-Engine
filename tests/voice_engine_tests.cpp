@@ -30,7 +30,13 @@ struct ScopedNoAllocations final {
 
 } // namespace
 
-void* operator new(const std::size_t size) {
+#if defined(__GNUC__) || defined(__clang__)
+#define KESTREL_NOINLINE __attribute__((noinline))
+#else
+#define KESTREL_NOINLINE
+#endif
+
+KESTREL_NOINLINE void* operator new(const std::size_t size) {
     if (g_track_allocations.load(std::memory_order_relaxed)) {
         g_allocation_count.fetch_add(1U, std::memory_order_relaxed);
     }
@@ -41,11 +47,23 @@ void* operator new(const std::size_t size) {
     return ptr;
 }
 
-void operator delete(void* ptr) noexcept {
+KESTREL_NOINLINE void* operator new[](const std::size_t size) {
+    return ::operator new(size);
+}
+
+KESTREL_NOINLINE void operator delete(void* ptr) noexcept {
     std::free(ptr);
 }
 
-void operator delete(void* ptr, std::size_t) noexcept {
+KESTREL_NOINLINE void operator delete(void* ptr, std::size_t) noexcept {
+    std::free(ptr);
+}
+
+KESTREL_NOINLINE void operator delete[](void* ptr) noexcept {
+    std::free(ptr);
+}
+
+KESTREL_NOINLINE void operator delete[](void* ptr, std::size_t) noexcept {
     std::free(ptr);
 }
 
