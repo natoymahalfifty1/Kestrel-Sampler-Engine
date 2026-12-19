@@ -1,8 +1,25 @@
 # KSE-005 Offline MIDI Renderer & Golden References Specification
 
-**Status:** Proposed (Design Only — awaiting independent review and acceptance)  
+**Status:** Revised Proposal v2 (Design Only — awaiting independent review and acceptance)  
 **Tracking Issue:** #5  
 **Base Commit:** `41ac9747e12179b9c7fc83be98747add423a1a92`  
+
+---
+
+## Resolution Matrix (Review #1 Findings)
+
+| Finding | Summary | Specification Section |
+|---|---|---|
+| 1 | Complete public APIs, structs, ownership, lifetimes & failure modes | Section 8 (and Sections 2, 4, 7) |
+| 2 | Portable C++20 two-limb 128-bit arithmetic (`UInt128`) & test vectors | Section 3.2 |
+| 3 | Event-at-frame semantics, multi-tick quantization & `max_render_frames` | Section 3.3 |
+| 4 | EOT release-articulation policy matching KSE-004 (`set_sustain(ch,0)` + `note_off`) | Section 3.4 |
+| 5 | Output memory cap (`max_buffer_render_frames`) & bounded-block streaming WAV writer | Sections 7 & 8 |
+| 6 | Sample-exact `advance_slot_envelope` semantics & `advance(1)` equivalence | Section 5.2 |
+| 7 | Voice-steal audio behavior (explicit hard cut; de-clicking deferred to KSE-006) | Section 6.4 |
+| 8 | Filesystem link/junction containment under `asset_root` | Section 4.1 |
+| 9 | Bounded `O(1)` loop wrapping via `std::fmod` | Section 6.2 |
+| 10 | Format-0 `track_count == 1`, post-EOT bytes, FFT normalization, per-channel metrics, report template & limitations | Sections 2, 8.5, 9, 10 |
 
 ---
 
@@ -12,17 +29,17 @@ KSE-005 defines a deterministic, platform-independent offline MIDI-to-WAV render
 
 **In scope:**
 - Safe Standard MIDI File (SMF) Format 0 / Format 1 parser.
-- Deterministic tempo map and overflow-safe integer/rational tick-to-48kHz-frame scheduler.
-- Offline sample asset preflight, path-traversal protection, deduplication, and bounded memory decoding.
-- Proposed narrow `VoiceEngine` block-envelope extension (`slot_voice_id` + `advance_slot_envelope`) for zero-allocation, non-wasteful block rendering.
-- Per-voice `SampleCursor`, pitch ratio, linear interpolation, forward loops, and explicit mono/stereo pan & gain staging.
-- Little-endian 32-bit `WAVE_FORMAT_IEEE_FLOAT` stereo 48,000 Hz WAV writer.
+- Deterministic tempo map and overflow-safe portable 128-bit rational tick-to-48kHz-frame scheduler.
+- Offline sample asset preflight, filesystem-link-safe path containment, deduplication, and bounded memory decoding.
+- Proposed narrow `VoiceEngine` block-envelope extension (`slot_voice_id` + `advance_slot_envelope`).
+- Per-voice `SampleCursor`, pitch ratio, linear interpolation, `O(1)` forward loops, and explicit mono/stereo pan & gain staging.
+- Bounded-block streaming little-endian 32-bit `WAVE_FORMAT_IEEE_FLOAT` stereo 48,000 Hz WAV writer.
 - Offline golden-reference tests and deterministic FFT spectral/loudness analysis.
 
 **Explicit non-goals:**
 - Live MIDI device I/O, WASAPI, Oboe, Android, UI, or real-time host.
 - Convolution/reverb, EQ, compressor/limiter, bus routing graph, modulation, or broad DSP (KSE-006).
-- Band-limited/polyphase resampling research (KSE-006); KSE-005 uses explicit linear interpolation.
+- Band-limited/polyphase resampling research and voice-steal de-clicking crossfades (KSE-006).
 - Disk streaming cache / async prefetch (offline preflight decode under a bounded memory budget is used here).
 - Proprietary Synthage/Kontakt assets (synthetic test fixtures only).
 
@@ -30,8 +47,8 @@ KSE-005 defines a deterministic, platform-independent offline MIDI-to-WAV render
 
 ## 2. Standard MIDI File (SMF) Parser (`include/kestrel/midi_file.hpp`)
 
-### 2.1 Format & Time Division Policy
-- **Supported formats:** SMF Format `0` (single track) and Format `1` (multi-track synchronous).
+### 2.1 Format, Track Count & Time Division Policy
+- **Supported formats:** SMF Format `0` (must have `track_count == 1`; `track_count != 1` rejected as `MidiErrorCode::InvalidHeader`) and Format `1` (`1 <= track_count <= 256`).
 - **Rejected formats:** Format `2` (`MidiErrorCode::UnsupportedFormat`).
 - **Time division:**
   - Bit 15 == `0`: PPQN (`1..32767`); `0` rejected as `MidiErrorCode::InvalidTimeDivision`.
@@ -43,11 +60,12 @@ KSE-005 defines a deterministic, platform-independent offline MIDI-to-WAV render
 - `kMaxMidiEvents = 2'000'000U`
 - `kMaxMidiMetaOrSysExBytes = 65536U` (64 KiB per meta/SysEx payload)
 - `kMaxMidiTick = 1'000'000'000ULL`
-- **Chunk validation:**
-  - `MThd` must be 6 bytes; declares `format` and `track_count` (`1..256`).
+- **Chunk & EOT rules:**
+  - `MThd` length must equal `6`.
   - `MTrk` count must match `track_count`; each chunk length is bounds-checked against remaining bytes. Non-`MTrk` unknown chunks are skipped safely within bounds.
+  - Every `MTrk` must contain `0xFF 0x2F 0x00` (End-of-Track); missing EOT → `MissingEndOfTrack`. Any bytes remaining inside the `MTrk` chunk after `0xFF 0x2F 0x00` are ignored and the parser advances to `chunk_end`.
 - **VLQ & Running Status:**
-  - Variable-length quantities are strictly 1–4 bytes (`InvalidVlq` if truncated or > 4 bytes).
+  - VLQ is strictly 1–4 bytes (`InvalidVlq` if truncated or > 4 bytes).
   - Absolute tick accumulation uses checked `uint64_t` addition capped at `kMaxMidiTick` (`TickOverflow`).
   - Running status is tracked per `MTrk`, cleared on Meta (`0xFF`) and SysEx (`0xF0`/`0xF7`), and rejected if a data byte appears with no active channel status (`InvalidRunningStatus`).
 - **Channel Messages:**
@@ -57,7 +75,6 @@ KSE-005 defines a deterministic, platform-independent offline MIDI-to-WAV render
   - Other channel messages (`0xA0`, `0xC0`, `0xD0`, `0xE0`): exact data-byte lengths (1 or 2) are consumed, validated `< 0x80`, and safely ignored.
 - **Meta & SysEx:**
   - `0xFF 0x51 0x03 <3-byte BE>`: Set Tempo (`1..16777215` µs/quarter note; `0` rejected as `InvalidTempo`).
-  - `0xFF 0x2F 0x00`: End-of-Track (required at end of every `MTrk`; missing EOT → `MissingEndOfTrack`).
   - Other Meta & SysEx (`0xF0`/`0xF7`): bounded by `kMaxMidiMetaOrSysExBytes` and safely skipped.
 
 ### 2.3 Tempo Map & Deterministic Event Ordering
@@ -73,134 +90,392 @@ KSE-005 defines a deterministic, platform-independent offline MIDI-to-WAV render
 
 ## 3. Tick-to-48kHz-Frame Conversion & End-of-Track Policy
 
-- **Fixed output sample rate:** `48,000 Hz` (`kOfflineOutputSampleRate = 48000U`).
-- **Exact rational conversion (zero floating-point drift):**
-  - Within each tempo segment `(tempo_us, ppqn)`:
-    - `num = 48000ULL * static_cast<std::uint64_t>(tempo_us)`
-    - `den = 1000000ULL * static_cast<std::uint64_t>(ppqn)`
-  - A portable C++20 128-bit unsigned helper (`u128_mul_add_divmod(delta_ticks, num, den, carried_remainder)`) computes exact integer frames and carries `remainder < den` across ticks and tempo segments.
-  - This guarantees monotonic, drift-free, bit-exact tick-to-frame mapping on all platforms.
-- **Duration limits:**
-  - `kMaxRenderFrames = 48000ULL * 3600ULL` (1 hour = `172,800,000` frames).
-  - `kMaxTailFrames = 48000ULL * 60ULL` (60 seconds = `2,880,000` frames).
-- **End-of-Track (EOT) & Tail:**
-  - `end_tick` = maximum `EndOfTrack` tick across all tracks; `end_frame = tick_to_frame(end_tick)`.
-  - At `end_frame`, if `config.auto_all_notes_off_at_eot == true` (default), `VoiceEngine::all_notes_off()` is issued so held/sustained voices enter `Release`.
-  - Rendering continues in blocks until `engine.active_voice_count() == 0` or `tail_frames == config.max_tail_frames`.
+### 3.1 Fixed Rate & Limits
+- Fixed output sample rate: `48,000 Hz` (`kOfflineOutputSampleRate = 48000U`).
+- `kMaxRenderFrames = 48000ULL * 3600ULL` (1 hour total = `172,800,000` frames).
+- `kMaxTailFrames = 48000ULL * 60ULL` (60 seconds tail = `2,880,000` frames).
+- `kMaxBufferRenderFrames = 48000ULL * 300ULL` (5 minutes = `14,400,000` frames, `~115.2 MB` stereo float).
+
+### 3.2 Portable C++20 Two-Limb 128-Bit Arithmetic
+Because C++20 has no standard 128-bit integer and `delta_ticks * 48000 * tempo_us` can reach `10^9 * 48000 * 16777215 ≈ 8.05e20` (exceeding `UINT64_MAX`), tick-to-frame conversion uses an explicit, standard C++20 two-limb unsigned integer:
+- `struct UInt128 { std::uint64_t hi; std::uint64_t lo; };`
+- **`mul_u64(a, b)`:** Splits `a` and `b` into 32-bit halves `(a_hi, a_lo)` and `(b_hi, b_lo)`, accumulating the 4 partial products into `{hi, lo}` with explicit carry detection (`sum < x`).
+- **`add_u64(x, y)`:** Adds `y` to `x.lo`; if `x.lo + y < x.lo`, increments `x.hi`.
+- **`divmod_u128_u64(n, d)`:** Uses 128-bit binary long division (iterating bit `127..0` on `n`, shifting into a 64-bit remainder `rem` and comparing `rem >= d` — or checking overflow before `rem` shifts by handling `rem_hi` carry). Since `den = 1000000ULL * ppqn <= 3.2767e10` and `n <= 8.05e20 + den`, the quotient `q <= 1.68e16` always fits in `std::uint64_t` with zero overflow.
+- **Accumulation across tempo segments:**
+  - `carried_remainder` (`< den`) is carried across ticks within a segment. When transitioning to a new tempo segment `(num_new, den_new)`, `carried_remainder` is rescaled cleanly (`(carried_remainder * den_new) / den_old` or since tempo changes occur at exact ticks, rescaled with `mul_u64`/`divmod_u128_u64` into `[0, den_new - 1]`).
+- **Required test vectors:**
+  1. Max bounds: `ppqn = 32767`, `tempo_us = 16777215`, `delta_ticks = 1,000,000,000` (verify no overflow and exact frame count / `DurationLimitExceeded` when exceeding `kMaxRenderFrames`).
+  2. Carried remainder across tempo change: `ppqn = 480`, `tempo_0 = 500000` (40 frames/tick) → `tempo_1 = 333333` with fractional ticks, verifying zero drift.
+
+### 3.3 Event-at-Frame Semantics & Duration Bounds
+- **Pre-sample application:** All events quantized to output frame `N` are applied to `VoiceEngine` **before** rendering sample `N`.
+- **Multiple distinct ticks quantizing to the same frame `N`:** Because events are sorted by `(tick, type_priority, track_index, sequence_in_track)` and `tick_to_frame` is monotonic, events from earlier ticks are applied before later ticks at frame `N`.
+- **Total frame budget:** `max_render_frames` caps the **total** output (`eot_frame + tail_frames <= max_render_frames`). If `eot_frame > config.max_render_frames`, rendering fails immediately with `RenderErrorCode::DurationLimitExceeded`.
+
+### 3.4 End-of-Track (EOT) Policy (Consistent with KSE-004)
+- `end_tick` = maximum `EndOfTrack` tick across all tracks; `eot_frame = tick_to_frame(end_tick)`.
+- Inspected `src/voice_engine.cpp`: `VoiceEngine::all_notes_off()` clears sustain and moves eligible voices into `Release` **without** spawning auxiliary one-shot `Release` voices (which are spawned only by `note_off()` and `set_sustain()` pedal-up).
+- **Exact KSE-005 EOT sequence (when `auto_all_notes_off_at_eot == true`):**
+  1. For each channel `0..15` where `engine.is_sustain_down(ch)` is `true`, call `engine.set_sustain(ch, 0U)` so sustain-deferred voices release and spawn their preselected auxiliary `Release` voices.
+  2. Copy active snapshots once (`copy_active_snapshots`) and for every remaining held non-releasing, non-one-shot voice (`stage != Idle && stage != Release && !is_one_shot`), call `engine.note_off(snap.channel, snap.midi_key)` so it also spawns its auxiliary `Release` voice if configured.
+  3. Call `engine.all_notes_off()` as a final sweep to guarantee no channel sustain remains down.
+- Tail rendering then continues until `engine.active_voice_count() == 0` or `tail_frames == min(config.max_tail_frames, config.max_render_frames - eot_frame)`.
 
 ---
 
 ## 4. Sample Asset Preflight & Ownership (`include/kestrel/sample_bank.hpp`)
 
-- **Path safety:** Every `zone.sample_path` is validated with `is_safe_relative_asset_path()` and resolved strictly under `asset_root` (rejecting any path that escapes `asset_root` -> `SampleBankErrorCode::UnsafeAssetPath`).
-- **Deduplication & Offline Decode:** Shared `sample_path` strings are decoded **once** before rendering via KSE-002 `decode_wav_file(path, config.max_wav_file_bytes)` and indexed by `zone_index -> asset_index`.
-- **Supported layouts:** Mono (`1` channel) and stereo (`2` channels) only (`> 2` channels -> `UnsupportedChannelCount`).
-- **Memory budget:** Configurable `max_decoded_bytes` (default `512 MiB`). Tracks total `channel_count * frame_count * sizeof(float)` and aborts if exceeded (`MemoryBudgetExceeded`).
-- **Metadata & bounds validation:**
-  - If `zone.sample_rate`, `zone.channel_count`, or `zone.frame_count` is present in the manifest, it must match the decoded WAV metadata (`MetadataMismatch`).
-  - `zone.sample_start < decoded_frames`, `effective_end = zone.sample_end.value_or(decoded_frames) <= decoded_frames`, `sample_start < effective_end`.
-  - If `zone.loop.enabled`: `loop_start_frame >= sample_start`, `loop_end_frame <= effective_end`, `loop_start_frame < loop_end_frame`.
+### 4.1 Filesystem-Link-Safe Path Containment
+- `asset_root` must exist and be a directory; compute `canon_root = std::filesystem::weakly_canonical(asset_root)`.
+- Every `zone.sample_path` must pass `is_safe_relative_asset_path(zone.sample_path)` (rejecting empty, leading/trailing slashes, drive letters, UNC paths, `.` / `..` segments, and control chars).
+- Resolve `candidate = asset_root / std::filesystem::path(zone.sample_path)`:
+  - Walk every component from `asset_root` down to `candidate` checking `std::filesystem::symlink_status(p).type() != std::filesystem::file_type::symlink` (and on Windows, reject reparse points / junctions where `canonical(candidate)` does not have `canon_root` as an exact path-component prefix).
+  - Any symlink, junction, or out-of-root resolution fails with `SampleBankErrorCode::UnsafeAssetPath`.
+
+### 4.2 Deduplication, Memory Budget & Bounds
+- Shared `sample_path` strings are decoded **once** offline via KSE-002 `decode_wav_file(candidate, config.max_wav_file_bytes)` and indexed by `zone_index -> asset_index`.
+- Only mono (`1`) and stereo (`2`) WAVs are accepted (`> 2` → `UnsupportedChannelCount`).
+- Total decoded bytes (`sum(channel_count * frame_count * sizeof(float))`) must not exceed `config.max_decoded_bytes` (default `512 MiB` → `MemoryBudgetExceeded`).
+- Optional manifest `sample_rate`, `channel_count`, and `frame_count` must match decoded WAV metadata (`MetadataMismatch`).
+- `sample_start < decoded_frames`, `effective_end = sample_end.value_or(decoded_frames) <= decoded_frames`, `sample_start < effective_end`; if `loop.enabled`, `loop_start_frame >= sample_start`, `loop_end_frame <= effective_end`, `loop_start_frame < loop_end_frame`.
 
 ---
 
 ## 5. `VoiceEngine` Integration & Proposed Narrow KSE-004 Extension
 
-### 5.1 Why `advance(1)` + Repeated `copy_active_snapshots` Is Rejected
-Calling `advance(1)` and `copy_active_snapshots()` on every single sample (48,000 times/sec) would copy up to `max_voices` full `VoiceSnapshot` structs per sample (~3M struct copies/sec). Instead, KSE-005 uses a **block-oriented** render loop (default block size `128` frames, split only at exact MIDI event frames).
+### 5.1 Block-Oriented Render Loop
+Rendering proceeds in sub-blocks of at most `config.block_size` frames (`1..4096`, default `128`), split at exact MIDI event frames. The renderer preallocates a single `env_scratch` buffer (`block_size` floats).
 
-### 5.2 Proposed Narrow `VoiceEngine` Extension (Compatibility-Preserving)
+### 5.2 Proposed Narrow `VoiceEngine` Extension (Sample-Exact Contract)
 During KSE-005 implementation (not modified before design acceptance), add two `noexcept`, allocation-free methods to `kestrel::VoiceEngine`:
 
 ```cpp
-/// Returns the active VoiceId at slot_index, or 0 if inactive/out-of-range. O(1).
+/// Returns active VoiceId at slot_index, or 0 if inactive/out-of-range. O(1).
 [[nodiscard]] VoiceId slot_voice_id(std::size_t slot_index) const noexcept;
 
-/// Advances a single slot by out_levels.size() frames and writes the exact
-/// per-sample envelope level (matching advance(1) sample-for-sample) into out_levels.
-/// Writes 0.0F for any remaining frames after the voice transitions to Idle.
-/// Returns false if slot_index is out of range or inactive at block start.
+/// Advances slot_index by out_levels.size() samples and writes per-sample
+/// envelope levels into out_levels.
+/// Exact contract: out_levels[f] is the slot's envelope_level AFTER advancing
+/// sample f (identical to calling advance(1) + voice_snapshot_at_slot(slot_index)->envelope_level
+/// for each sample f). Once the slot reaches Idle, remaining out_levels[k..N-1] are 0.0F.
+/// Returns false if slot_index >= max_voices() or inactive at block start (zero-filling out_levels).
 bool advance_slot_envelope(
     std::size_t slot_index,
     std::span<float> out_levels) noexcept;
 ```
 
-- **Compatibility:** Existing `advance(std::uint64_t frames)` and all KSE-004 APIs remain 100% unchanged and continue to pass all KSE-004 tests.
-- **Efficiency:** The renderer preallocates a single scratch buffer `std::vector<float> env_scratch(block_size)` (e.g. 512 bytes) once before rendering. For each slot `i`, it checks `slot_voice_id(i)` in `O(1)`; only when `id != cursor[i].voice_id` does it fetch `voice_snapshot_at_slot(i)` to initialize `SampleCursor[i]`.
+- **Renderer rule:** The renderer calls `advance_slot_envelope(i, sub_span)` **once per active slot** per sub-block and **never** calls `VoiceEngine::advance()` separately.
+- **Compatibility:** Existing `VoiceEngine::advance(frames)` and all KSE-004 APIs remain unchanged.
+- **Required equivalence tests:** Compare `advance_slot_envelope` sample-by-sample against `advance(1)` + `voice_snapshot_at_slot()` across ADSR (`Attack -> Decay -> Sustain -> Release -> Idle`) and one-shot (`Attack -> Release -> Idle`) stage boundaries and arbitrary block partitions.
 
 ---
 
-## 6. Per-Voice `SampleCursor`, Pitch Tracking, Loops & Pan/Gain
+## 6. Per-Voice `SampleCursor`, Pitch Tracking, Loops & Steal Policy
 
-- **Cursor initialization:** Triggered when `slot_voice_id(i) != cursor[i].voice_id` (covers both new notes and stolen slots):
-  - `cursor.voice_id = id`
-  - `cursor.position_frames = static_cast<double>(snap.zone.sample_start)`
-  - `cursor.phase_increment = (static_cast<double>(asset.sample_rate) / 48000.0) * std::exp2((static_cast<double>(snap.zone.semitone_offset) + static_cast<double>(snap.zone.tuning_cents) / 100.0) / 12.0)`
-  - `cursor.linear_gain = std::pow(10.0F, (snap.zone.zone_gain_db + snap.zone.group_gain_db) / 20.0F)`
-  - `cursor.pan = std::clamp(snap.zone.zone_pan + snap.zone.group_pan, -1.0F, 1.0F)`
-- **Interpolation (KSE-005 baseline):** Linear interpolation between `idx0 = floor(pos)` and `idx1 = idx0 + 1` (clamped or wrapped at `loop_end_frame` -> `loop_start_frame`; `0.0F` beyond `effective_end - 1` when non-looping).
-- **Loop & Release behavior:**
-  - Loop wraps `while (pos >= loop_end)` -> `pos = loop_start + (pos - loop_end)` and continues looping during `Release` until the envelope reaches `Idle`.
-  - Non-looping voices that reach `effective_end` output `0.0F` until their envelope reaches `Idle`.
-- **Explicit Pan Policy (no Kontakt parity claimed):**
-  - **Mono source:** Constant-power pan: `angle = (pan + 1.0) * (pi / 4.0)`, `L = s * cos(angle)`, `R = s * sin(angle)`.
-  - **Stereo source:** Linear balance (unity at `pan == 0.0`): `L = sL * std::min(1.0F, 1.0F - pan)`, `R = sR * std::min(1.0F, 1.0F + pan)`.
-- **Accumulation & Clipping:** Summed deterministically in ascending `slot_index` order (`0..max_voices-1`) into stereo float output. No implicit limiter/compressor in KSE-005; out-of-range samples (`|x| > 1.0F`) are preserved in float output and counted in `RenderReport::clipped_sample_count`.
+### 6.1 Cursor Initialization
+When `engine.slot_voice_id(i) != cursor[i].voice_id`:
+- `cursor[i]` is immediately initialized from `engine.voice_snapshot_at_slot(i)`:
+  - `position_frames = static_cast<double>(snap.zone.sample_start)`
+  - `phase_increment = (static_cast<double>(asset.sample_rate) / 48000.0) * std::exp2((static_cast<double>(snap.zone.semitone_offset) + static_cast<double>(snap.zone.tuning_cents) / 100.0) / 12.0)`
+  - `linear_gain = std::pow(10.0F, (snap.zone.zone_gain_db + snap.zone.group_gain_db) / 20.0F)`
+  - `pan = std::clamp(snap.zone.zone_pan + snap.zone.group_pan, -1.0F, 1.0F)`
+
+### 6.2 Bounded `O(1)` Loop Wrapping & Interpolation
+- **Constant-time loop wrap (when `loop_enabled`):**
+  ```cpp
+  const double loop_start = static_cast<double>(binding.loop_start_frame);
+  const double loop_end = static_cast<double>(binding.loop_end_frame);
+  const double loop_len = loop_end - loop_start; // guaranteed >= 1.0
+  if (pos >= loop_end) {
+      pos = loop_start + std::fmod(pos - loop_start, loop_len);
+  }
+  ```
+  Strictly `O(1)` regardless of transposition or loop length. Continues looping during `Release` until envelope reaches `Idle`.
+- **Linear interpolation:** For frame `idx0 = static_cast<std::size_t>(pos)`, `frac = pos - idx0`:
+  - If `loop_enabled`: `idx1 = (idx0 + 1 < loop_end_frame) ? idx0 + 1 : loop_start_frame`.
+  - If `!loop_enabled`: if `pos >= effective_end`, output `0.0F`; else `idx1 = (idx0 + 1 < effective_end) ? idx0 + 1 : idx0`.
+
+### 6.3 Pan & Accumulation Policy
+- **Mono:** Constant-power pan: `angle = (pan + 1.0) * (pi / 4.0)`, `L = s * cos(angle)`, `R = s * sin(angle)`.
+- **Stereo:** Linear balance (unity at `pan == 0.0`): `L = sL * std::min(1.0F, 1.0F - pan)`, `R = sR * std::min(1.0F, 1.0F + pan)`.
+- Summed in ascending `slot_index` order (`0..max_voices-1`). No implicit limiter; samples with `|x| > 1.0F` are preserved in float32 and counted in `RenderReport::clipped_sample_count`.
+
+### 6.4 Voice-Steal Audio Behavior
+- **Explicit policy (hard cut):** When a slot is stolen (`slot_voice_id(i)` changes to the new `VoiceId`), the previous voice's `SampleCursor` is **immediately replaced** with zero residual tail from the stolen sample. De-clicking crossfades on stolen voices are explicitly deferred to KSE-006.
 
 ---
 
-## 7. Output WAV Format & File Writer (`include/kestrel/wav_writer.hpp`)
+## 7. Output WAV Format & Bounded-Block Streaming Writer (`include/kestrel/wav_writer.hpp`)
 
-- **Format:** Little-endian `RIFF`/`WAVE`, `WAVE_FORMAT_IEEE_FLOAT` (`0x0003`), `2` channels, `48,000 Hz`, `32-bit` float (`block_align = 8`, `byte_rate = 384,000`), round-trip verified with KSE-002 `decode_wav_file()`.
-- **Bounds & Cleanup:** Checks `12 + 24 + 8 + frames * 8 <= UINT32_MAX` before writing; removes any partial output file on write failure (`RenderErrorCode::OutputWriteFailed`).
+- **Format:** Little-endian `RIFF`/`WAVE`, `WAVE_FORMAT_IEEE_FLOAT` (`0x0003`), `2` channels, `48,000 Hz`, `32-bit` float (`block_align = 8`, `byte_rate = 384,000`), verified round-trip compatible with KSE-002 `decode_wav_file()`.
+- **File rendering (`render_midi_to_wav_file`):** Uses `WavFloat32StreamWriter` to stream each `block_size` stereo float block directly to disk (working memory ~`1.5 KiB`, never allocating a full-song `AudioBuffer`), then seeks to finalize `riff_size` (offset 4) and `data_size` (offset 40). On any I/O error or `UINT32_MAX` RIFF size overflow, closes and deletes the partial file (`std::filesystem::remove`) and returns `RenderErrorCode::OutputWriteFailed` / `OutputTooLarge`.
+- **Buffer rendering (`render_midi_to_buffer`):** Enforces `max_buffer_render_frames` (default `14,400,000` frames = 5 minutes ≈ `115.2 MB`). Exceeding it returns `RenderErrorCode::MemoryBudgetExceeded`.
 
 ---
 
-## 8. Public API Signatures (`include/kestrel/offline_renderer.hpp`, `audio_analysis.hpp`)
+## 8. Complete Public API Signatures
 
+### 8.1 `include/kestrel/midi_file.hpp`
 ```cpp
-// midi_file.hpp
+#pragma once
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace kestrel {
+
+inline constexpr std::size_t kMaxMidiFileBytes = 16ULL * 1024ULL * 1024ULL;
+inline constexpr std::size_t kMaxMidiTracks = 256U;
+inline constexpr std::size_t kMaxMidiEvents = 2000000U;
+inline constexpr std::size_t kMaxMidiMetaOrSysExBytes = 65536U;
+inline constexpr std::uint64_t kMaxMidiTick = 1000000000ULL;
+
 enum class MidiEventType : std::uint8_t { NoteOn = 0, NoteOff, SustainPedal };
+
 enum class MidiErrorCode : std::uint8_t {
     None = 0, IoError, FileTooLarge, InvalidHeader, UnsupportedFormat,
     UnsupportedTimeDivision, TruncatedChunk, InvalidVlq, InvalidRunningStatus,
     InvalidMidiData, InvalidTempo, MissingEndOfTrack, TooManyTracks,
     TooManyEvents, PayloadTooLarge, TickOverflow,
 };
-struct MidiLoadResult { /* std::optional<MidiSequence>, MidiFileStats, MidiError */ };
-[[nodiscard]] MidiLoadResult parse_midi_bytes(std::span<const std::uint8_t> bytes);
-[[nodiscard]] MidiLoadResult load_midi_file(const std::filesystem::path& path);
 
-// sample_bank.hpp
-enum class SampleBankErrorCode : std::uint8_t {
-    None = 0, UnsafeAssetPath, WavLoadFailed, UnsupportedChannelCount,
-    MemoryBudgetExceeded, MetadataMismatch, InvalidSampleBounds,
+struct MidiError final {
+    MidiErrorCode code{MidiErrorCode::None};
+    std::string message;
 };
-struct SampleBankConfig {
+
+struct MidiTempoEvent final {
+    std::uint64_t tick{0U};
+    std::uint32_t microseconds_per_quarter{500000U};
+};
+
+struct MidiEvent final {
+    std::uint64_t tick{0U};
+    std::uint16_t track_index{0U};
+    std::uint64_t sequence_in_track{0U};
+    MidiEventType type{MidiEventType::NoteOn};
+    std::uint8_t channel{0U};
+    std::uint8_t data1{0U}; // midi_key or cc_number (64)
+    std::uint8_t data2{0U}; // velocity or cc_value
+};
+
+struct MidiFileStats final {
+    std::uint16_t format{0U};
+    std::uint16_t track_count{0U};
+    std::size_t event_count{0U};
+    std::size_t tempo_event_count{0U};
+    std::size_t ignored_channel_events{0U};
+    std::uint64_t end_tick{0U};
+};
+
+struct MidiSequence final {
+    std::uint16_t ppqn{480U};
+    std::uint64_t end_tick{0U};
+    std::vector<MidiTempoEvent> tempo_events;
+    std::vector<MidiEvent> events;
+};
+
+struct MidiLoadResult final {
+    std::optional<MidiSequence> sequence;
+    MidiFileStats stats{};
+    MidiError error;
+    [[nodiscard]] bool ok() const noexcept { return sequence.has_value(); }
+};
+
+[[nodiscard]] MidiLoadResult parse_midi_bytes(std::span<const std::uint8_t> bytes);
+[[nodiscard]] MidiLoadResult load_midi_file(
+    const std::filesystem::path& path,
+    std::size_t max_file_bytes = kMaxMidiFileBytes);
+
+} // namespace kestrel
+```
+
+### 8.2 `include/kestrel/sample_bank.hpp`
+```cpp
+#pragma once
+#include "kestrel/audio_buffer.hpp"
+#include "kestrel/instrument_manifest.hpp"
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace kestrel {
+
+enum class SampleBankErrorCode : std::uint8_t {
+    None = 0, InvalidAssetRoot, UnsafeAssetPath, WavLoadFailed,
+    UnsupportedChannelCount, MemoryBudgetExceeded, MetadataMismatch,
+    InvalidSampleBounds,
+};
+
+struct SampleBankError final {
+    SampleBankErrorCode code{SampleBankErrorCode::None};
+    std::string message;
+};
+
+struct SampleBankConfig final {
     std::size_t max_wav_file_bytes{256ULL * 1024ULL * 1024ULL};
     std::size_t max_decoded_bytes{512ULL * 1024ULL * 1024ULL};
 };
+
+struct DecodedSampleAsset final {
+    std::string sample_path;
+    std::uint32_t sample_rate{0U};
+    std::uint16_t channel_count{0U};
+    std::uint64_t frame_count{0U};
+    AudioBuffer buffer;
+};
+
+struct ZoneAssetBinding final {
+    std::size_t asset_index{0U};
+    std::uint64_t sample_start{0U};
+    std::uint64_t effective_end{0U};
+    bool loop_enabled{false};
+    std::uint64_t loop_start_frame{0U};
+    std::uint64_t loop_end_frame{0U};
+};
+
+/// Immutable offline decoded sample store owned by caller for the render duration.
+class SampleBank final {
+public:
+    [[nodiscard]] std::size_t asset_count() const noexcept;
+    [[nodiscard]] std::size_t zone_count() const noexcept;
+    [[nodiscard]] std::size_t total_decoded_bytes() const noexcept;
+    [[nodiscard]] const DecodedSampleAsset* asset(std::size_t asset_index) const noexcept;
+    [[nodiscard]] const ZoneAssetBinding* zone_binding(std::size_t zone_index) const noexcept;
+};
+
+struct SampleBankLoadResult final {
+    std::optional<SampleBank> bank;
+    SampleBankError error;
+    [[nodiscard]] bool ok() const noexcept { return bank.has_value(); }
+};
+
 [[nodiscard]] SampleBankLoadResult load_sample_bank(
     const InstrumentManifest& manifest,
     const std::filesystem::path& asset_root,
     const SampleBankConfig& config = {});
 
-// offline_renderer.hpp
-enum class RenderErrorCode : std::uint8_t {
-    None = 0, EngineCreateFailed, SelectorBuildFailed, DurationLimitExceeded,
-    OutputTooLarge, OutputWriteFailed,
+} // namespace kestrel
+```
+
+### 8.3 `include/kestrel/wav_writer.hpp`
+```cpp
+#pragma once
+#include "kestrel/audio_buffer.hpp"
+#include <cstdint>
+#include <filesystem>
+#include <string>
+
+namespace kestrel {
+
+enum class WavWriteErrorCode : std::uint8_t {
+    None = 0, IoError, InvalidBuffer, OutputTooLarge,
 };
-struct OfflineRenderConfig {
-    std::size_t block_size{128U};
-    std::uint64_t max_render_frames{48000ULL * 3600ULL};
-    std::uint64_t max_tail_frames{48000ULL * 60ULL};
+
+struct WavWriteError final {
+    WavWriteErrorCode code{WavWriteErrorCode::None};
+    std::string message;
+};
+
+struct WavWriteResult final {
+    bool success{false};
+    std::uint64_t frames_written{0U};
+    WavWriteError error;
+    [[nodiscard]] bool ok() const noexcept { return success; }
+};
+
+[[nodiscard]] WavWriteResult write_wav_float32_file(
+    const std::filesystem::path& path,
+    const AudioBuffer& buffer,
+    std::uint32_t sample_rate = 48000U);
+
+} // namespace kestrel
+```
+
+### 8.4 `include/kestrel/offline_renderer.hpp`
+```cpp
+#pragma once
+#include "kestrel/audio_buffer.hpp"
+#include "kestrel/instrument_manifest.hpp"
+#include "kestrel/midi_file.hpp"
+#include "kestrel/sample_bank.hpp"
+#include "kestrel/voice_engine.hpp"
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <string>
+
+namespace kestrel {
+
+inline constexpr std::uint32_t kOfflineOutputSampleRate = 48000U;
+inline constexpr std::size_t kDefaultRenderBlockSize = 128U;
+inline constexpr std::size_t kMaxRenderBlockSize = 4096U;
+inline constexpr std::uint64_t kMaxRenderFrames = 48000ULL * 3600ULL;
+inline constexpr std::uint64_t kMaxBufferRenderFrames = 48000ULL * 300ULL;
+inline constexpr std::uint64_t kMaxTailFrames = 48000ULL * 60ULL;
+
+enum class RenderErrorCode : std::uint8_t {
+    None = 0, InvalidConfig, EngineCreateFailed, SelectorBuildFailed,
+    SampleBankMismatch, VoiceEventFailed, DurationLimitExceeded,
+    MemoryBudgetExceeded, OutputTooLarge, OutputWriteFailed,
+};
+
+struct RenderError final {
+    RenderErrorCode code{RenderErrorCode::None};
+    std::string message;
+};
+
+struct OfflineRenderConfig final {
+    std::size_t block_size{kDefaultRenderBlockSize};
+    std::uint64_t max_render_frames{kMaxRenderFrames};
+    std::uint64_t max_buffer_render_frames{kMaxBufferRenderFrames};
+    std::uint64_t max_tail_frames{kMaxTailFrames};
     bool auto_all_notes_off_at_eot{true};
+    bool fail_on_missing_or_ambiguous_zone{true};
     VoiceEngineConfig voice_config{};
 };
+
+struct RenderReport final {
+    std::uint64_t rendered_frames{0U};
+    std::uint64_t eot_frame{0U};
+    std::uint64_t tail_frames{0U};
+    std::size_t peak_active_voices{0U};
+    std::uint64_t stolen_voice_count{0U};
+    std::uint64_t clipped_sample_count{0U};
+    std::uint64_t no_zone_match_count{0U};
+    std::uint64_t ambiguous_zone_count{0U};
+    std::uint64_t voice_id_exhausted_count{0U};
+};
+
+struct OfflineRenderResult final {
+    std::optional<AudioBuffer> buffer;
+    std::optional<RenderReport> report;
+    RenderError error;
+    [[nodiscard]] bool ok() const noexcept { return buffer.has_value() && report.has_value(); }
+};
+
+struct OfflineRenderFileResult final {
+    std::optional<RenderReport> report;
+    RenderError error;
+    [[nodiscard]] bool ok() const noexcept { return report.has_value(); }
+};
+
+/// Offline-only render to an in-memory stereo 48 kHz AudioBuffer (capped at max_buffer_render_frames).
 [[nodiscard]] OfflineRenderResult render_midi_to_buffer(
     const InstrumentManifest& manifest,
     const SampleBank& samples,
     const MidiSequence& midi,
     const OfflineRenderConfig& config = {});
+
+/// Offline-only render streamed in bounded blocks directly to a 32-bit float stereo 48 kHz WAV file.
 [[nodiscard]] OfflineRenderFileResult render_midi_to_wav_file(
     const InstrumentManifest& manifest,
     const SampleBank& samples,
@@ -208,36 +483,84 @@ struct OfflineRenderConfig {
     const std::filesystem::path& output_wav_path,
     const OfflineRenderConfig& config = {});
 
-// audio_analysis.hpp (offline analysis only)
-struct SpectralBandReport { float low_hz; float high_hz; float energy_dbfs; };
-struct RenderAnalysisReport {
-    std::uint32_t sample_rate{48000U};
-    std::uint16_t channel_count{2U};
-    std::uint64_t frame_count{0U};
-    double duration_seconds{0.0};
+} // namespace kestrel
+```
+
+### 8.5 `include/kestrel/audio_analysis.hpp` (Offline Analysis Only)
+```cpp
+#pragma once
+#include "kestrel/audio_buffer.hpp"
+#include <array>
+#include <cstddef>
+#include <cstdint>
+
+namespace kestrel {
+
+struct ChannelLoudnessMetrics final {
     float peak_linear{0.0F};
     float peak_dbfs{-144.0F};
     float rms_linear{0.0F};
     float rms_dbfs{-144.0F};
     float crest_factor_db{0.0F};
     std::uint64_t clipped_sample_count{0U};
+};
+
+struct SpectralBandReport final {
+    float low_hz{0.0F};
+    float high_hz{0.0F};
+    float energy_linear{0.0F};
+    float energy_dbfs{-144.0F};
+};
+
+struct RenderAnalysisReport final {
+    std::uint32_t sample_rate{48000U};
+    std::uint16_t channel_count{0U};
+    std::uint64_t frame_count{0U};
+    double duration_seconds{0.0};
+    ChannelLoudnessMetrics left{};
+    ChannelLoudnessMetrics right{};
+    ChannelLoudnessMetrics combined{};
+    std::size_t fft_size{4096U};
+    std::size_t hop_size{2048U};
+    std::size_t fft_frames_analyzed{0U};
     double spectral_centroid_hz{0.0};
     std::array<SpectralBandReport, 6> bands{}; // 20-80, 80-250, 250-1k, 1k-4k, 4k-12k, 12k-24k Hz
 };
-[[nodiscard]] RenderAnalysisReport analyze_audio_buffer(const AudioBuffer& buffer);
-```
 
-- **Spectral Analysis Method:** Pure C++20 Radix-2 Cooley-Tukey FFT (`N = 4096`, hop `= 2048`, Hann window) averaged over complete frames on the stereo mid signal `(L + R) * 0.5F` (with per-channel peak/RMS checks available). Strictly offline analysis, never playback DSP.
+[[nodiscard]] RenderAnalysisReport analyze_audio_buffer(
+    const AudioBuffer& buffer,
+    std::uint32_t sample_rate = 48000U);
+
+} // namespace kestrel
+```
+- **FFT Normalization & Units:** Radix-2 Cooley-Tukey FFT (`N = 4096`, `hop = 2048`) on the stereo mid signal `(L + R) * 0.5F` (or mono channel 0 if `channel_count == 1`). Each frame is multiplied by a Hann window `w[n] = 0.5 * (1 - cos(2*pi*n / (N-1)))` and scaled by coherent gain `2.0 / sum(w)` so a unit-amplitude sine wave yields `0.0 dBFS`. Band power sums squared magnitudes in `[low_hz, high_hz)` averaged across `fft_frames_analyzed`, with `energy_dbfs = 10 * log10(max(energy_linear, 1e-14))`.
+- **Short buffers (`frame_count < 4096`):** If `frame_count > 0`, zero-pad to `4096` for 1 Hann-windowed frame (`fft_frames_analyzed = 1`). If `frame_count == 0`, `fft_frames_analyzed = 0`, `spectral_centroid_hz = 0.0`, all bands `-144.0 dBFS`.
 
 ---
 
 ## 9. Golden Reference & Validation Plan
 
-1. **SMF Parser Tests (`tests/midi_file_tests.cpp`):** Format 0/1 valid, Format 2 & SMPTE rejected, 4-byte VLQ & overflow, running status, Note-On vel 0 -> Note-Off, ignored CCs & other channel messages, tempo changes & same-tick conflict resolution, cross-track same-tick ordering (`Sustain -> NoteOff -> NoteOn`), missing EOT, truncated/oversized inputs.
-2. **Sample Bank & Preflight Tests (`tests/sample_bank_tests.cpp`):** Path traversal rejection, deduplication, >2 channel rejection, memory budget enforcement, manifest-vs-WAV metadata mismatch, sample/loop bounds validation.
-3. **Offline Renderer & Golden Tests (`tests/offline_renderer_tests.cpp`):**
-   - Synthetic fixtures only: impulse/ramp, mono-to-stereo pan, stereo unity, pitch/root-key (`+12` semitones = `2x` phase increment), velocity-zone selection, note-off/release envelope alignment, CC64 sustain deferral, overlapping polyphony, one-shot Release articulation, forward loop wrap, tempo-change timing, cross-track same-tick ordering, EOT tail completion.
-   - Output WAV round-trip via KSE-002 `decode_wav_file()` verifying `48,000 Hz`, `2` channels, `Float32`.
-   - Repeat-render determinism: bit-exact (`0.0F` max difference) across repeated runs.
-   - Spectral & loudness sanity: `analyze_audio_buffer` on synthetic sine waves (verifying peak/RMS/crest factor and dominant spectral band/centroid within `±15 Hz`).
-4. **Build Gates:** Clean Windows Release configure/build/CTest and Linux GitHub Actions CI with zero warnings/errors.
+1. **SMF Parser Tests (`tests/midi_file_tests.cpp`):** Format 0 (`track_count == 1` valid; `track_count == 2` rejected), Format 1 valid, Format 2 & SMPTE rejected, 4-byte VLQ & overflow, running status, Note-On vel 0 -> Note-Off, ignored CCs/channel messages, tempo changes & same-tick conflict, cross-track same-tick ordering (`Sustain -> NoteOff -> NoteOn`), missing EOT, post-EOT bytes ignored, truncated/oversized inputs.
+2. **Sample Bank & Preflight Tests (`tests/sample_bank_tests.cpp`):** Lexical traversal, symlink/junction containment rejection, deduplication, >2 channel rejection, memory budget enforcement, manifest-vs-WAV metadata mismatch, sample/loop bounds validation.
+3. **`VoiceEngine` Extension & Offline Renderer Tests (`tests/offline_renderer_tests.cpp`):**
+   - `advance_slot_envelope` sample-by-sample equivalence against `advance(1)` + `voice_snapshot_at_slot()` across ADSR & one-shot stage boundaries.
+   - Portable `UInt128` tick-to-frame test vectors (max PPQN/tempo/tick + carried remainder across tempo changes).
+   - Synthetic golden cases: impulse/ramp, mono-to-stereo pan, stereo unity, pitch/root-key (`+12` = `2x` phase), velocity-zone selection, note-off/release alignment, CC64 sustain, overlapping polyphony, EOT held + sustain-deferred Release-articulation spawning, hard-cut voice stealing, `O(1)` 2-frame short loop at high transposition, tempo changes, cross-track same-tick order.
+   - Bounded-block streaming WAV round-trip via KSE-002 `decode_wav_file()`, partial-file cleanup on write error, `max_buffer_render_frames` limit enforcement, repeat-render bit-exactness (`0.0F` diff), and `analyze_audio_buffer` per-channel/combined loudness + spectral centroid checks (`±15 Hz`).
+
+---
+
+## 10. Validation Report Template & Known Limitations
+
+### Validation Report Template (`docs/KSE-005_COMPLETION_REPORT.md`)
+- Commit SHA, base commit, and changed files list.
+- Clean Windows Release configure/build/CTest output (`MSVC`, `CMake/CTest`).
+- Linux GitHub Actions CI run link and job step summary.
+- Golden render summary table: case name, frame count, peak dBFS (L/R), RMS dBFS (combined), crest factor dB, spectral centroid Hz, clipped sample count, repeat-render max diff (`0.0F`).
+
+### Explicit Known Limitations (KSE-005)
+1. **Linear interpolation only:** Higher-order/band-limited resampling is deferred to KSE-006; high upward transpositions will exhibit aliasing above Nyquist.
+2. **Hard-cut voice stealing:** Stolen voices are cut immediately without crossfade de-clicking (deferred to KSE-006).
+3. **Dry playback only:** No EQ, filter, compressor, convolution reverb, or bus routing (deferred to KSE-006).
+4. **Offline preflight decode:** All referenced WAVs are decoded into `SampleBank` memory up front (capped by `max_decoded_bytes`); disk streaming is deferred.
+5. **No Kontakt parity claim:** Gain/pan/envelope curves are explicit Kestrel baselines, not claimed equivalent to Kontakt/Synthage.
