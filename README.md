@@ -2,7 +2,7 @@
 
 A new, independent, multisample instrument application and portable C++ sampler engine.
 
-Kestrel is being designed from first principles. It is **not** an Inpraise APK patch and does not depend on Inpraise Java/Kotlin/Smali internals. The first development target is a deterministic desktop/offline engine so sample mapping and sound quality can be verified before a full live application UI is built.
+Kestrel is being designed from first principles. The first development target is a deterministic desktop/offline engine so sample mapping and sound quality can be verified before a full live application UI is built.
 
 ## Project goals
 
