@@ -9,6 +9,16 @@ AudioBuffer::AudioBuffer(const std::size_t channels, const std::size_t frames) {
     resize(channels, frames);
 }
 
+AudioBuffer AudioBuffer::make_empty(const std::size_t channels) {
+    if (channels != 1U && channels != 2U) {
+        throw std::invalid_argument("AudioBuffer::make_empty channel count must be 1 or 2");
+    }
+    AudioBuffer buffer;
+    buffer.channels_ = channels;
+    buffer.frames_ = 0U;
+    return buffer;
+}
+
 void AudioBuffer::resize(const std::size_t channels, const std::size_t frames) {
     if (channels == 0 || frames == 0) {
         throw std::invalid_argument("AudioBuffer dimensions must be non-zero");
@@ -30,12 +40,18 @@ float* AudioBuffer::channel_data(const std::size_t channel) {
     if (channel >= channels_) {
         throw std::out_of_range("AudioBuffer channel out of range");
     }
+    if (frames_ == 0U) {
+        return samples_.data();
+    }
     return samples_.data() + (channel * frames_);
 }
 
 const float* AudioBuffer::channel_data(const std::size_t channel) const {
     if (channel >= channels_) {
         throw std::out_of_range("AudioBuffer channel out of range");
+    }
+    if (frames_ == 0U) {
+        return samples_.data();
     }
     return samples_.data() + (channel * frames_);
 }
