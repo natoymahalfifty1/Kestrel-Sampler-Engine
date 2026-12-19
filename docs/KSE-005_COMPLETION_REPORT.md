@@ -1,0 +1,100 @@
+# KSE-005 Completion Report — IMP-011 Golden Reference Renders & Matched-Loudness Listening Package
+
+**Status:** Implemented on feature branch (`codex/kse-005-imp-011-golden-reference-renders`); **pending independent review and user listening (`PENDING USER LISTENING`)**.
+**Base commit (`main`):** `c890aa417c2905eed9a17a2ca6bc8d5abb787854`
+**Specification:** `docs/KSE-005_OFFLINE_RENDERER_SPEC.md` v14 Sections 9 & 10
+
+## Scope & Changed Files
+
+1. `tests/golden_reference_tests.cpp` — 14th CTest suite generating and verifying all 18 original golden renders (`G01`–`G13`), 6 matched-loudness normalized listening copies (`listening_normalized/`), dependency-free SHA-256 hashing, and 3 mandatory metadata files (`golden_manifest.json`, `analysis_summary.md`, `LISTENING_INSTRUCTIONS.md`). Supports `KESTREL_GOLDEN_OUT_DIR` env override.
+2. `CMakeLists.txt` — registered `kestrel_golden_reference_tests` under strict warnings (`/W4 /WX /permissive-` and `-Wall -Wextra -Wpedantic -Werror`).
+3. `.github/workflows/ci.yml` — runs `kestrel_golden_reference_tests` with `KESTREL_GOLDEN_OUT_DIR=golden-artifacts` and uploads `kse-005-imp-011-golden-audio-${{ github.run_number }}` via `actions/upload-artifact@v4` (`retention-days: 30`).
+4. `docs/ROADMAP.md` — marked IMP-010 merged (`c890aa417c2905eed9a17a2ca6bc8d5abb787854`) and IMP-011 pending review & user listening.
+5. `docs/KSE-005_OFFLINE_RENDERER_SPEC.md` — updated status paragraph (IMP-001 through IMP-010 merged; IMP-011 pending review & user listening).
+6. `docs/KSE-005_COMPLETION_REPORT.md` — this report.
+
+## Actual Golden-Reference Results (18 Originals, Windows Release)
+
+| Case | File | Frames | Peak L (dBFS) | Peak R (dBFS) | RMS Comb (dBFS) | Crest (dB) | Centroid (Hz) | Clipped | Repeat Diff |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| G01 | `original/G01_impulse_ramp.wav` | 128 | -3.010 | -3.010 | -19.496 | 16.486 | 7558.787 | 0 | 0.000 |
+| G02 | `original/G02_mono_pan_lcr.wav` | 12288 | 0.000 | 0.000 | -6.021 | 6.021 | 1171.800 | 0 | 0.000 |
+| G03 | `original/G03_stereo_unity.wav` | 4096 | -6.000 | -12.000 | -11.047 | 5.047 | 1407.141 | 0 | 0.000 |
+| G04 | `original/G04_pitch_root.wav` | 4096 | -3.010 | -3.010 | -6.021 | 3.010 | 750.000 | 0 | 0.000 |
+| G04 | `original/G04_pitch_oct.wav` | 4096 | -3.010 | -3.010 | -6.021 | 3.010 | 1500.000 | 0 | 0.000 |
+| G05 | `original/G05_velocity_layers.wav` | 6144 | -3.925 | -3.925 | -7.368 | 3.442 | 22.617 | 0 | 0.000 |
+| G06 | `original/G06_note_off_release.wav` | 960 | -3.010 | -3.010 | -4.775 | 1.764 | 27.416 | 0 | 0.000 |
+| G07 | `original/G07_sustain_cc64.wav` | 960 | -3.010 | -3.010 | -4.775 | 1.764 | 27.416 | 0 | 0.000 |
+| G08 | `original/G08_single_ref.wav` | 4096 | -10.969 | -10.969 | -13.979 | 3.010 | 1171.875 | 0 | 0.000 |
+| G08 | `original/G08_polyphony_chord.wav` | 4096 | -1.726 | -1.726 | -9.208 | 7.483 | 1226.563 | 0 | 0.000 |
+| G09 | `original/G09_eot_held.wav` | 528 | -7.630 | -7.630 | -11.078 | 3.448 | 634.829 | 0 | 0.000 |
+| G09 | `original/G09_eot_deferred.wav` | 528 | -7.630 | -7.630 | -11.078 | 3.448 | 634.829 | 0 | 0.000 |
+| G09 | `original/G09_eot_combined.wav` | 528 | -1.610 | -1.610 | -5.058 | 3.448 | 634.829 | 0 | 0.000 |
+| G10 | `original/G10_voice_steal_hard_cut.wav` | 1024 | 1.072 | 1.072 | -1.788 | 2.860 | 120.976 | 1024 | 0.000 |
+| G11 | `original/G11_short_loop_48st.wav` | 4096 | -15.051 | -15.051 | -15.051 | 0.000 | 11.719 | 0 | 0.000 |
+| G11 | `original/G11_short_loop_37st.wav` | 4096 | -5.510 | -5.510 | -8.684 | 3.174 | 2297.113 | 0 | 0.000 |
+| G12 | `original/G12_tempo_change.wav` | 256 | -3.925 | -3.925 | -5.496 | 1.571 | 325.493 | 0 | 0.000 |
+| G13 | `original/G13_cross_track_same_tick.wav` | 256 | -4.948 | -4.948 | -5.376 | 0.428 | 321.816 | 0 | 0.000 |
+
+### G10 Intentional Over-Scale Explanation
+
+Intentional test-fixture over-scale (+1.072 dBFS pre-steal float32 sum): Verifies that KSE-005 applies no implicit limiter/clamping and accurately counts samples with |x| > 1.0F. Not an unexpected renderer defect.
+
+## Exact Artifact Inventory & SHA-256 Hashes
+
+- **18 originals:** `52,272` frames
+- **6 normalized listening copies:** `17,440` frames
+- **Total:** **24 WAV files**, **`69,712` frames**, **`557,696` payload bytes**, **`1,344` header bytes**, **`559,040` total WAV bytes**
+- **Metadata files (3):** `golden_manifest.json`, `analysis_summary.md`, `LISTENING_INSTRUCTIONS.md`
+- **Local Windows output:** `%LOCALAPPDATA%\Kestrel\IMP-011-golden\`
+
+| # | Filename | Frames | Gain (dB) | SHA-256 |
+|---|---|---:|---:|---|
+| 1 | `original/G01_impulse_ramp.wav` | 128 | 0.000000 | `2b427f7028b2c9af3fb94f7633b9b3ceab8c2a89b9a32c2684bc85b387208568` |
+| 2 | `original/G02_mono_pan_lcr.wav` | 12288 | 0.000000 | `0df34592f7729bd13340efa5c0496a48bc6a704718aa5ce56e3606ebbbbda383` |
+| 3 | `original/G03_stereo_unity.wav` | 4096 | 0.000000 | `9bf805864262a11aaec37fe67ecdbefa5f28954318b84ee58bd15939ae8fa173` |
+| 4 | `original/G04_pitch_root.wav` | 4096 | 0.000000 | `4dd68a28c6f7b1328f32577905549a04f31aea30b42f7efabb271df01a122bbe` |
+| 5 | `original/G04_pitch_oct.wav` | 4096 | 0.000000 | `32f615dc3199f1eba2d4a10df9f7315488c66229b6ea45aced80bcc5f5f29207` |
+| 6 | `original/G05_velocity_layers.wav` | 6144 | 0.000000 | `22de72cdcafa9fbb95642631fb46edf07b03635187b10eebef1c465bed2674cc` |
+| 7 | `original/G06_note_off_release.wav` | 960 | 0.000000 | `36c9b60fe353658a7bc183f2d676afbe89f551bb6eb3851bd6ae146874ac8281` |
+| 8 | `original/G07_sustain_cc64.wav` | 960 | 0.000000 | `36c9b60fe353658a7bc183f2d676afbe89f551bb6eb3851bd6ae146874ac8281` |
+| 9 | `original/G08_single_ref.wav` | 4096 | 0.000000 | `d95b9d2ccb4c993c94abe928f5a2ec85d26fb2a54ebd00c3384448978c2d59fd` |
+| 10 | `original/G08_polyphony_chord.wav` | 4096 | 0.000000 | `896eae1a08793eb73c71f19846e4d934af598c9669ecd59ed8d92fecbdb9c68b` |
+| 11 | `original/G09_eot_held.wav` | 528 | 0.000000 | `6aad04fdd4c3359f973f7a2f6beb6650b9fe9939c1206d8cae064abf1ba86f1a` |
+| 12 | `original/G09_eot_deferred.wav` | 528 | 0.000000 | `6aad04fdd4c3359f973f7a2f6beb6650b9fe9939c1206d8cae064abf1ba86f1a` |
+| 13 | `original/G09_eot_combined.wav` | 528 | 0.000000 | `18eccddb616930d9f5b35df52896dc33763afdc9890c890637f1bb1a700c6d4a` |
+| 14 | `original/G10_voice_steal_hard_cut.wav` | 1024 | 0.000000 | `145c321fd8dba7f26c549bf7612a204e5b2f6fc0b391cee6fddd4de8683d1f62` |
+| 15 | `original/G11_short_loop_48st.wav` | 4096 | 0.000000 | `55c74f527612fd4b0f0e14d92f6f4b41d00152724eda04fd9797dde270279a01` |
+| 16 | `original/G11_short_loop_37st.wav` | 4096 | 0.000000 | `05af4fc459d5ddb306278b9d605b5c32fcf353dfaa839541994f6391ea680315` |
+| 17 | `original/G12_tempo_change.wav` | 256 | 0.000000 | `3c86854726f9387507bee0d225048d28d29d3ec0b526cfb42e07dc3c0eb61a78` |
+| 18 | `original/G13_cross_track_same_tick.wav` | 256 | 0.000000 | `a4ecc97de2b0f8a0ff4d3951c51918cb5e7a0728fb4dfc0d201326b4ec4ec857` |
+| 19 | `listening_normalized/G04_pitch_root_norm.wav` | 4096 | -11.979400 | `db6101792677487b1a6649cb7877438f68454cd689901a60936a4e8aec15658c` |
+| 20 | `listening_normalized/G04_pitch_oct_norm.wav` | 4096 | -11.979400 | `15b64421e7d764ca3d029d2202d3d0edd68ede3d441150626ac6b99f264dc6d9` |
+| 21 | `listening_normalized/G08_single_ref_norm.wav` | 4096 | -4.020599 | `f9e580c8bab62381077503f74fb549913065fded7978586b5ee35322a68c2d41` |
+| 22 | `listening_normalized/G08_polyphony_chord_norm.wav` | 4096 | -8.791813 | `5f4875010a208a7238b2aa57a90ffba5e75a7799765eff5d653d9a3fc88bf744` |
+| 23 | `listening_normalized/G09_eot_held_norm.wav` | 528 | -6.921644 | `133916ac4b4646042e4bf738bb35f07403d7120c1b1d1c6de2744ede7b25926b` |
+| 24 | `listening_normalized/G09_eot_deferred_norm.wav` | 528 | -6.921644 | `133916ac4b4646042e4bf738bb35f07403d7120c1b1d1c6de2744ede7b25926b` |
+
+## Local Windows Release Evidence
+
+- **Compiler:** `MSVC 19.51.36256.0` (`Visual Studio 18 2026`, Windows SDK `10.0.26100.0`)
+- **Flags:** `/W4 /WX /permissive-`
+- **Build directory:** `%LOCALAPPDATA%\Temp\kse-build-imp-011`
+- **Warnings:** 0 project warnings (only MSBuild `MSB8029` due to building under `Temp`).
+- **CTest result:** `100% tests passed out of 14` (`1.30 sec`), `kestrel_golden_reference_tests` passed in `0.12 sec`.
+
+## Linux GitHub Actions CI Evidence
+
+Pending PR push — run link, job link, and uploaded artifact name will be reported in the PR summary upon completion.
+
+## Listening Status
+
+**`PENDING USER LISTENING`** — See `LISTENING_INSTRUCTIONS.md` inside the local output folder (`%LOCALAPPDATA%\Kestrel\IMP-011-golden\`) and the GitHub Actions downloadable artifact (`kse-005-imp-011-golden-audio-<run_number>`). Pair 7 (`G10`) requires conservative fixed OS/interface playback volume with at least ~6 dB output headroom.
+
+## Known Limitations (KSE-005)
+
+1. Linear interpolation only (higher-order/band-limited resampling deferred to KSE-006; aliasing expected on upward transposition).
+2. Hard-cut voice stealing (de-clicking crossfades deferred to KSE-006; demonstrated by `G10`).
+3. Dry playback only (no EQ, filter, compressor, reverb, or bus routing).
+4. Offline preflight decode into `SampleBank` memory (disk streaming deferred).
+5. No Kontakt/Synthage parity claim.
