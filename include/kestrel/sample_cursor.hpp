@@ -38,16 +38,17 @@ static_assert(
     sizeof(std::size_t) != 8U || sizeof(SampleCursor) == 48U,
     "SampleCursor must be exactly 48 bytes on 64-bit targets");
 
-/// Initializes cursor from an active VoiceSnapshot and immutable SampleBank.
+/// Initializes cursor from an active VoiceSnapshot and immutable SampleBank
+/// for the fixed 48 kHz offline output contract.
 /// Allocation-free, lock-free, and noexcept.
 [[nodiscard]] PlaybackErrorCode initialize_sample_cursor(
     SampleCursor& cursor,
     const VoiceSnapshot& snapshot,
-    const SampleBank& bank,
-    double output_sample_rate = kOfflineOutputSampleRate) noexcept;
+    const SampleBank& bank) noexcept;
 
-/// Renders all active VoiceEngine slots for out_left.size() frames, accumulating
-/// into out_left/out_right in ascending slot_index order.
+/// Renders all active VoiceEngine slots for out_left.size() frames at the fixed
+/// 48 kHz offline output contract, accumulating into out_left/out_right in
+/// ascending slot_index order.
 /// Immediately replaces cursors on VoiceId change (hard-cut steal policy).
 /// Allocation-free, lock-free, and noexcept.
 [[nodiscard]] PlaybackErrorCode render_active_voices_block(
@@ -56,7 +57,6 @@ static_assert(
     std::span<SampleCursor> cursors,
     std::span<float> envelope_scratch,
     std::span<float> out_left,
-    std::span<float> out_right,
-    double output_sample_rate = kOfflineOutputSampleRate) noexcept;
+    std::span<float> out_right) noexcept;
 
 } // namespace kestrel

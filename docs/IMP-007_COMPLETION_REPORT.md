@@ -46,6 +46,32 @@
   9. `kestrel_midi_scheduler_tests` — Passed (0.03s)
   10. `kestrel_sample_cursor_tests` — Passed (0.07s)
 
+## R1 Remediation — Fixed 48 kHz Output Contract
+
+Following independent review finding **R1**, the configurable `output_sample_rate` parameter was removed from both public APIs in `include/kestrel/sample_cursor.hpp` and `src/sample_cursor.cpp`:
+
+- `initialize_sample_cursor(SampleCursor&, const VoiceSnapshot&, const SampleBank&)`
+- `render_active_voices_block(VoiceEngine&, const SampleBank&, std::span<SampleCursor>, std::span<float>, std::span<float>, std::span<float>)`
+
+`phase_increment` is always computed using `kOfflineOutputSampleRate` (`48000.0`), guaranteeing agreement with `VoiceEngine` envelope timing and KSE-005 v14 Section 6.1. Because the parameter was removed rather than runtime-checked, unsupported output rates are disallowed at compile time.
+
+### R1 Local Validation Evidence (Windows Release)
+
+- **Compiler:** `MSVC 19.51.36256.0` (`Visual Studio 18 2026`, Windows SDK `10.0.26100.0`)
+- **Build directory:** `%LOCALAPPDATA%\Temp\kse-build-imp-007-r1` (clean configure, Release build, `/W4 /WX /permissive-`)
+- **Compiler warnings:** 0 warnings from project source files (MSBuild emitted `MSB8029` only because the build dir resides under `Temp`).
+- **CTest result:** `100% tests passed out of 10` (`1.04 sec`):
+  1. `kestrel_core_tests` — Passed (0.04s)
+  2. `kestrel_wav_reader_tests` — Passed (0.03s)
+  3. `kestrel_manifest_tests` — Passed (0.03s)
+  4. `kestrel_zone_selector_tests` — Passed (0.12s)
+  5. `kestrel_voice_engine_tests` — Passed (0.04s)
+  6. `kestrel_bounded_arena_tests` — Passed (0.03s)
+  7. `kestrel_sample_bank_tests` — Passed (0.10s)
+  8. `kestrel_midi_file_tests` — Passed (0.53s)
+  9. `kestrel_midi_scheduler_tests` — Passed (0.04s)
+  10. `kestrel_sample_cursor_tests` — Passed (0.04s)
+
 ## Known Limitations / Deferred Scope
 
 - De-clicking crossfades on stolen voices are explicitly deferred to KSE-006 (hard cut per Section 6.4).

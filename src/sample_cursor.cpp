@@ -83,12 +83,10 @@ namespace {
 PlaybackErrorCode initialize_sample_cursor(
     SampleCursor& cursor,
     const VoiceSnapshot& snapshot,
-    const SampleBank& bank,
-    const double output_sample_rate) noexcept {
+    const SampleBank& bank) noexcept {
     cursor = SampleCursor{};
 
-    if (!snapshot.active || snapshot.voice_id == 0U ||
-        !std::isfinite(output_sample_rate) || output_sample_rate <= 0.0) {
+    if (!snapshot.active || snapshot.voice_id == 0U) {
         return PlaybackErrorCode::InvalidCursorState;
     }
 
@@ -109,7 +107,7 @@ PlaybackErrorCode initialize_sample_cursor(
         static_cast<double>(snapshot.zone.semitone_offset) +
         static_cast<double>(snapshot.zone.tuning_cents) / 100.0;
     const double phase_increment =
-        (static_cast<double>(asset->sample_rate) / output_sample_rate) *
+        (static_cast<double>(asset->sample_rate) / kOfflineOutputSampleRate) *
         std::exp2(semitones / 12.0);
     const float linear_gain = std::pow(
         10.0F, (snapshot.zone.zone_gain_db + snapshot.zone.group_gain_db) / 20.0F);
@@ -136,13 +134,11 @@ PlaybackErrorCode render_active_voices_block(
     const std::span<SampleCursor> cursors,
     const std::span<float> envelope_scratch,
     const std::span<float> out_left,
-    const std::span<float> out_right,
-    const double output_sample_rate) noexcept {
+    const std::span<float> out_right) noexcept {
     const std::size_t frame_count = out_left.size();
     if (out_right.size() != frame_count ||
         envelope_scratch.size() < frame_count ||
-        cursors.size() != engine.max_voices() ||
-        !std::isfinite(output_sample_rate) || output_sample_rate <= 0.0) {
+        cursors.size() != engine.max_voices()) {
         return PlaybackErrorCode::InvalidBufferSize;
     }
 
@@ -175,7 +171,7 @@ PlaybackErrorCode render_active_voices_block(
                 return PlaybackErrorCode::InvalidCursorState;
             }
             const PlaybackErrorCode init_err =
-                initialize_sample_cursor(cursor, *snapshot, bank, output_sample_rate);
+                initialize_sample_cursor(cursor, *snapshot, bank);
             if (init_err != PlaybackErrorCode::None) {
                 return init_err;
             }
