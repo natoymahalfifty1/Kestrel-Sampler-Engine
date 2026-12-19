@@ -538,7 +538,8 @@ void test_allocation_failure_handling(const std::filesystem::path& root) {
         require(res.error.code == kestrel::WavWriteErrorCode::IoError,
                 "expected IoError on path-copy allocation failure");
     }
-    require(!std::filesystem::exists(long_path),
+    std::error_code exists_ec;
+    require(!std::filesystem::exists(long_path, exists_ec),
             "path-copy allocation failure must not create a partial output file");
 }
 
