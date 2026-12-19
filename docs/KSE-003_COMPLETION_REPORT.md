@@ -54,5 +54,15 @@
 
   100% tests passed out of 4
 
-  Total Test time (real) =   0.21 sec
+  Total Test time (real) = 0.21 sec
   ```
+
+## Independent Review & Acceptance
+- **Reviewed commit:** `16aed5968a784e92143f6f307cdfb373f3d71291` on public `main`.
+- **Review findings:** Both KSE-003-R1 findings independently verified as resolved:
+  1. Bucket construction uses a non-wrapping `std::size_t` key counter and tests cover key 127 and the full MIDI range 0..127.
+  2. Invalid articulation values are explicitly rejected during selector construction and lookup; tests cover both paths.
+- **Linux GitHub Actions:** [Run 50441652322](https://github.com/natoymahalfifty1/Kestrel-Sampler-Engine/actions/runs/50441652322) completed successfully on `ubuntu-latest`; Configure, Build, and Test steps all succeeded.
+- **Windows evidence:** The clean Windows Release configure/build/CTest output above was supplied by the Antigravity execution log. This independent GitHub source review did not execute MSVC locally.
+- **Acceptance:** KSE-003 accepted after independent source review. GitHub Issue #3 closed as completed.
+- **Acceptance documentation commit:** `5b0e039f9b75189bf100766c6c49f62a084a5174` updates `docs/ROADMAP.md` and this completion report.
