@@ -13,6 +13,7 @@ add_library(kestrel_core
     src/instrument_manifest.cpp
     src/json_parser.cpp
     src/midi_file.cpp
+    src/midi_scheduler.cpp
     src/sample_bank.cpp
     src/voice_engine.cpp
     src/wav_reader.cpp
@@ -134,4 +135,16 @@ if(KESTREL_BUILD_TESTS)
         target_compile_options(kestrel_midi_file_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
     add_test(NAME kestrel_midi_file_tests COMMAND kestrel_midi_file_tests)
+
+    add_executable(kestrel_midi_scheduler_tests
+        tests/midi_scheduler_tests.cpp
+    )
+    target_link_libraries(kestrel_midi_scheduler_tests PRIVATE kestrel_core)
+    target_compile_features(kestrel_midi_scheduler_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(kestrel_midi_scheduler_tests PRIVATE /W4 /WX /permissive-)
+    else()
+        target_compile_options(kestrel_midi_scheduler_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME kestrel_midi_scheduler_tests COMMAND kestrel_midi_scheduler_tests)
 endif()
