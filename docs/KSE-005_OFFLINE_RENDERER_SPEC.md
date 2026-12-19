@@ -1,12 +1,26 @@
 # KSE-005 Offline MIDI Renderer & Golden References Specification
 
-**Status:** Revised Proposal v2 (Design Only — awaiting independent review and acceptance)  
+**Status:** Revised Proposal v3 (Design Only — awaiting independent review and acceptance)  
 **Tracking Issue:** #5  
 **Base Commit:** `41ac9747e12179b9c7fc83be98747add423a1a92`  
 
 ---
 
-## Resolution Matrix (Review #1 Findings)
+## Resolution Matrix
+
+### Review #2 Findings
+| Finding | Summary | Specification Section |
+|---|---|---|
+| R2-1 | Concrete `SampleBank` storage, move-only semantics, and ownership | Section 8.2 |
+| R2-2 | Complete `WavFloat32StreamWriter` API & fixed 48 kHz output contract | Sections 7 & 8.3 |
+| R2-3 | Added missing `MidiErrorCode::InvalidTimeDivision` | Section 8.1 |
+| R2-4 | Fixed tempo-change test vector (`50` vs `40`), constant `den`, and unchanged remainder carry | Section 3.2 |
+| R2-5 | Enforced `voice_config.sample_rate == 48000.0` & explicit `trigger_release_articulation` policy | Section 8.4 |
+| R2-P1 | Component-wise `std::filesystem::path` containment (prevents `C:\assets-evil` prefix bug) | Section 4.1 |
+| R2-P2 | Non-finite decoded sample rejection & `RenderErrorCode::NonFiniteOutput` | Sections 4.2, 6.3, 8.4 |
+| R2-P3 | Exact C++20 pseudocode and overflow proof for `mul_u64`, `add_u64`, and `divmod_u128_u64` | Section 3.2 |
+
+### Review #1 Findings (Previously Resolved)
 
 | Finding | Summary | Specification Section |
 |---|---|---|
@@ -97,16 +111,52 @@ KSE-005 defines a deterministic, platform-independent offline MIDI-to-WAV render
 - `kMaxBufferRenderFrames = 48000ULL * 300ULL` (5 minutes = `14,400,000` frames, `~115.2 MB` stereo float).
 
 ### 3.2 Portable C++20 Two-Limb 128-Bit Arithmetic
-Because C++20 has no standard 128-bit integer and `delta_ticks * 48000 * tempo_us` can reach `10^9 * 48000 * 16777215 ≈ 8.05e20` (exceeding `UINT64_MAX`), tick-to-frame conversion uses an explicit, standard C++20 two-limb unsigned integer:
+Because C++20 has no standard 128-bit integer and `delta_ticks * 48000 * tempo_us` can reach `10^9 * 48000 * 16777215 ≈ 8.05e20` (exceeding `UINT64_MAX ≈ 1.84e19`), tick-to-frame conversion uses an explicit, standard C++20 two-limb unsigned integer:
 - `struct UInt128 { std::uint64_t hi; std::uint64_t lo; };`
-- **`mul_u64(a, b)`:** Splits `a` and `b` into 32-bit halves `(a_hi, a_lo)` and `(b_hi, b_lo)`, accumulating the 4 partial products into `{hi, lo}` with explicit carry detection (`sum < x`).
-- **`add_u64(x, y)`:** Adds `y` to `x.lo`; if `x.lo + y < x.lo`, increments `x.hi`.
-- **`divmod_u128_u64(n, d)`:** Uses 128-bit binary long division (iterating bit `127..0` on `n`, shifting into a 64-bit remainder `rem` and comparing `rem >= d` — or checking overflow before `rem` shifts by handling `rem_hi` carry). Since `den = 1000000ULL * ppqn <= 3.2767e10` and `n <= 8.05e20 + den`, the quotient `q <= 1.68e16` always fits in `std::uint64_t` with zero overflow.
-- **Accumulation across tempo segments:**
-  - `carried_remainder` (`< den`) is carried across ticks within a segment. When transitioning to a new tempo segment `(num_new, den_new)`, `carried_remainder` is rescaled cleanly (`(carried_remainder * den_new) / den_old` or since tempo changes occur at exact ticks, rescaled with `mul_u64`/`divmod_u128_u64` into `[0, den_new - 1]`).
+- **Overflow proof:** `delta_ticks <= 10^9`, `num = 48000 * tempo_us <= 8.053e11`, `carried_rem < den = 10^6 * ppqn <= 3.2767e10`. Thus `delta_ticks * num + carried_rem <= 8.053e20 < 2^70 << 2^128` (no 128-bit overflow is possible). Since `den >= 10^6`, `quotient <= 8.053e14 < 2^50 << 2^64`.
+- **Portable pseudocode:**
+  ```cpp
+  UInt128 mul_u64(std::uint64_t a, std::uint64_t b) noexcept {
+      const std::uint64_t a_lo = a & 0xFFFFFFFFULL, a_hi = a >> 32U;
+      const std::uint64_t b_lo = b & 0xFFFFFFFFULL, b_hi = b >> 32U;
+      const std::uint64_t p00 = a_lo * b_lo;
+      const std::uint64_t p01 = a_lo * b_hi;
+      const std::uint64_t p10 = a_hi * b_lo;
+      const std::uint64_t p11 = a_hi * b_hi;
+      const std::uint64_t mid = (p00 >> 32U) + (p01 & 0xFFFFFFFFULL) + (p10 & 0xFFFFFFFFULL);
+      const std::uint64_t lo = (p00 & 0xFFFFFFFFULL) | (mid << 32U);
+      const std::uint64_t hi = p11 + (p01 >> 32U) + (p10 >> 32U) + (mid >> 32U);
+      return {hi, lo};
+  }
+
+  UInt128 add_u64(UInt128 x, std::uint64_t y) noexcept {
+      const std::uint64_t lo = x.lo + y;
+      const std::uint64_t hi = x.hi + (lo < x.lo ? 1ULL : 0ULL);
+      return {hi, lo};
+  }
+
+  DivModResult divmod_u128_u64(UInt128 n, std::uint64_t d) noexcept { // d > 0
+      std::uint64_t q = 0ULL, r = 0ULL;
+      for (int bit = 127; bit >= 0; --bit) {
+          const bool r_msb = (r >> 63U) != 0U;
+          const std::uint64_t n_bit = (bit >= 64) ? ((n.hi >> (bit - 64)) & 1ULL)
+                                                  : ((n.lo >> bit) & 1ULL);
+          r = (r << 1U) | n_bit;
+          q <<= 1U;
+          if (r_msb || r >= d) {
+              r -= d; // unsigned wraparound subtraction is exact when r_msb is true
+              q |= 1ULL;
+          }
+      }
+      return {q, r};
+  }
+  ```
+- **Accumulation across tempo segments:** Because `ppqn` is fixed for the entire `MidiSequence`, `den = 1,000,000ULL * static_cast<std::uint64_t>(ppqn)` is **identical across every tempo segment**. `carried_remainder` (`< den`) is therefore carried **unchanged** across tempo changes (no rescaling needed).
 - **Required test vectors:**
-  1. Max bounds: `ppqn = 32767`, `tempo_us = 16777215`, `delta_ticks = 1,000,000,000` (verify no overflow and exact frame count / `DurationLimitExceeded` when exceeding `kMaxRenderFrames`).
-  2. Carried remainder across tempo change: `ppqn = 480`, `tempo_0 = 500000` (40 frames/tick) → `tempo_1 = 333333` with fractional ticks, verifying zero drift.
+  1. **Max bounds:** `ppqn = 32767`, `tempo_us = 16777215`, `delta_ticks = 1,000,000,000` (`num = 805,306,320,000`, `den = 32,767,000,000`): `10^9 * num / den = 24,576,748,558` frames, `rem = 2,866,000,000` (proves 128-bit arithmetic handles `> 2^64` intermediates cleanly and triggers `DurationLimitExceeded` against `kMaxRenderFrames`).
+  2. **Carried remainder across tempo change:** `ppqn = 480` (`den = 480,000,000`):
+     - Segment 1 (`tick 0 -> 1`, `tempo_us = 333,333`, `num = 15,999,984,000`): `q1 = 33` frames, `rem1 = 159,984,000` (`33.3333` frames/tick).
+     - Segment 2 (`tick 1 -> 2`, `tempo_us = 666,667`, `num = 32,000,016,000`): `1 * num + rem1 = 32,160,000,000`; `q2 = 67` frames, `rem2 = 0`. Total at tick 2 = `33 + 67 = 100` frames (exact `33.3333 + 66.6667 = 100.0000`, zero drift).
 
 ### 3.3 Event-at-Frame Semantics & Duration Bounds
 - **Pre-sample application:** All events quantized to output frame `N` are applied to `VoiceEngine` **before** rendering sample `N`.
@@ -127,14 +177,16 @@ Because C++20 has no standard 128-bit integer and `delta_ticks * 48000 * tempo_u
 ## 4. Sample Asset Preflight & Ownership (`include/kestrel/sample_bank.hpp`)
 
 ### 4.1 Filesystem-Link-Safe Path Containment
-- `asset_root` must exist and be a directory; compute `canon_root = std::filesystem::weakly_canonical(asset_root)`.
+- `asset_root` must exist and be a directory; compute `canon_root = std::filesystem::weakly_canonical(asset_root)` (removing any trailing empty path component if present).
 - Every `zone.sample_path` must pass `is_safe_relative_asset_path(zone.sample_path)` (rejecting empty, leading/trailing slashes, drive letters, UNC paths, `.` / `..` segments, and control chars).
 - Resolve `candidate = asset_root / std::filesystem::path(zone.sample_path)`:
-  - Walk every component from `asset_root` down to `candidate` checking `std::filesystem::symlink_status(p).type() != std::filesystem::file_type::symlink` (and on Windows, reject reparse points / junctions where `canonical(candidate)` does not have `canon_root` as an exact path-component prefix).
+  - Walk every path component from `asset_root` down to `candidate` checking `std::filesystem::symlink_status(p).type() != std::filesystem::file_type::symlink` (and rejecting reparse points/junctions).
+  - Compute `canon_candidate = std::filesystem::weakly_canonical(candidate)` and verify containment via **path-component comparison** (never raw string prefix): iterate `canon_root` and `canon_candidate` component-by-component (`canon_root` must be a strict component-wise prefix of `canon_candidate`, with `canon_candidate` having at least one additional file component). On Windows, `weakly_canonical` normalizes drive-letter/case from the filesystem, and component-wise matching prevents false matches such as `C:\assets` vs `C:\assets-evil\file.wav`.
   - Any symlink, junction, or out-of-root resolution fails with `SampleBankErrorCode::UnsafeAssetPath`.
 
-### 4.2 Deduplication, Memory Budget & Bounds
+### 4.2 Deduplication, Memory Budget, Non-Finite Check & Bounds
 - Shared `sample_path` strings are decoded **once** offline via KSE-002 `decode_wav_file(candidate, config.max_wav_file_bytes)` and indexed by `zone_index -> asset_index`.
+- All decoded samples are verified finite (`std::isfinite(s)` for every sample); any non-finite value fails with `SampleBankErrorCode::WavLoadFailed`.
 - Only mono (`1`) and stereo (`2`) WAVs are accepted (`> 2` → `UnsupportedChannelCount`).
 - Total decoded bytes (`sum(channel_count * frame_count * sizeof(float))`) must not exceed `config.max_decoded_bytes` (default `512 MiB` → `MemoryBudgetExceeded`).
 - Optional manifest `sample_rate`, `channel_count`, and `frame_count` must match decoded WAV metadata (`MetadataMismatch`).
@@ -200,6 +252,7 @@ When `engine.slot_voice_id(i) != cursor[i].voice_id`:
 - **Mono:** Constant-power pan: `angle = (pan + 1.0) * (pi / 4.0)`, `L = s * cos(angle)`, `R = s * sin(angle)`.
 - **Stereo:** Linear balance (unity at `pan == 0.0`): `L = sL * std::min(1.0F, 1.0F - pan)`, `R = sR * std::min(1.0F, 1.0F + pan)`.
 - Summed in ascending `slot_index` order (`0..max_voices-1`). No implicit limiter; samples with `|x| > 1.0F` are preserved in float32 and counted in `RenderReport::clipped_sample_count`.
+- **Non-finite guard:** Every accumulated stereo output sample is checked with `std::isfinite(val)` before buffering or writing to disk; any non-finite intermediate/output fails deterministically with `RenderErrorCode::NonFiniteOutput` (and `render_midi_to_wav_file` removes any partial output file).
 
 ### 6.4 Voice-Steal Audio Behavior
 - **Explicit policy (hard cut):** When a slot is stolen (`slot_voice_id(i)` changes to the new `VoiceId`), the previous voice's `SampleCursor` is **immediately replaced** with zero residual tail from the stolen sample. De-clicking crossfades on stolen voices are explicitly deferred to KSE-006.
@@ -238,9 +291,9 @@ enum class MidiEventType : std::uint8_t { NoteOn = 0, NoteOff, SustainPedal };
 
 enum class MidiErrorCode : std::uint8_t {
     None = 0, IoError, FileTooLarge, InvalidHeader, UnsupportedFormat,
-    UnsupportedTimeDivision, TruncatedChunk, InvalidVlq, InvalidRunningStatus,
-    InvalidMidiData, InvalidTempo, MissingEndOfTrack, TooManyTracks,
-    TooManyEvents, PayloadTooLarge, TickOverflow,
+    InvalidTimeDivision, UnsupportedTimeDivision, TruncatedChunk, InvalidVlq,
+    InvalidRunningStatus, InvalidMidiData, InvalidTempo, MissingEndOfTrack,
+    TooManyTracks, TooManyEvents, PayloadTooLarge, TickOverflow,
 };
 
 struct MidiError final {
@@ -342,13 +395,31 @@ struct ZoneAssetBinding final {
 };
 
 /// Immutable offline decoded sample store owned by caller for the render duration.
+/// Move-only to avoid accidental copies of large decoded AudioBuffers.
 class SampleBank final {
 public:
+    SampleBank(SampleBank&&) noexcept = default;
+    SampleBank& operator=(SampleBank&&) noexcept = default;
+    SampleBank(const SampleBank&) = delete;
+    SampleBank& operator=(const SampleBank&) = delete;
+
     [[nodiscard]] std::size_t asset_count() const noexcept;
     [[nodiscard]] std::size_t zone_count() const noexcept;
     [[nodiscard]] std::size_t total_decoded_bytes() const noexcept;
     [[nodiscard]] const DecodedSampleAsset* asset(std::size_t asset_index) const noexcept;
     [[nodiscard]] const ZoneAssetBinding* zone_binding(std::size_t zone_index) const noexcept;
+
+private:
+    friend SampleBankLoadResult load_sample_bank(
+        const InstrumentManifest& manifest,
+        const std::filesystem::path& asset_root,
+        const SampleBankConfig& config);
+
+    SampleBank() = default;
+
+    std::vector<DecodedSampleAsset> assets_;
+    std::vector<ZoneAssetBinding> zone_bindings_;
+    std::size_t total_decoded_bytes_{0U};
 };
 
 struct SampleBankLoadResult final {
@@ -371,12 +442,15 @@ struct SampleBankLoadResult final {
 #include "kestrel/audio_buffer.hpp"
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <optional>
+#include <span>
 #include <string>
 
 namespace kestrel {
 
 enum class WavWriteErrorCode : std::uint8_t {
-    None = 0, IoError, InvalidBuffer, OutputTooLarge,
+    None = 0, IoError, InvalidBuffer, OutputTooLarge, AlreadyFinalized,
 };
 
 struct WavWriteError final {
@@ -391,6 +465,52 @@ struct WavWriteResult final {
     [[nodiscard]] bool ok() const noexcept { return success; }
 };
 
+class WavFloat32StreamWriter;
+
+struct WavStreamOpenResult final {
+    std::optional<WavFloat32StreamWriter> writer;
+    WavWriteError error;
+    [[nodiscard]] bool ok() const noexcept { return writer.has_value(); }
+};
+
+/// Bounded-block streaming 32-bit IEEE float WAV writer.
+/// Destructor calls abort_and_remove() if opened and not finalized.
+class WavFloat32StreamWriter final {
+public:
+    WavFloat32StreamWriter(WavFloat32StreamWriter&&) noexcept;
+    WavFloat32StreamWriter& operator=(WavFloat32StreamWriter&&) noexcept;
+    WavFloat32StreamWriter(const WavFloat32StreamWriter&) = delete;
+    WavFloat32StreamWriter& operator=(const WavFloat32StreamWriter&) = delete;
+    ~WavFloat32StreamWriter();
+
+    [[nodiscard]] static WavStreamOpenResult open(
+        const std::filesystem::path& path,
+        std::uint32_t sample_rate = 48000U,
+        std::uint16_t channel_count = 2U);
+
+    /// Appends interleaved float32 samples (size must be divisible by channel_count).
+    /// Enforces 4 GiB RIFF size limit; on error aborts and removes partial file.
+    [[nodiscard]] WavWriteResult append_interleaved_block(
+        std::span<const float> interleaved_samples);
+
+    /// Seeks to offsets 4 and 40 to finalize RIFF/data sizes, flushes, and closes.
+    [[nodiscard]] WavWriteResult finalize();
+
+    void abort_and_remove() noexcept;
+
+    [[nodiscard]] std::uint64_t frames_written() const noexcept { return frames_written_; }
+
+private:
+    WavFloat32StreamWriter() = default;
+    std::filesystem::path path_;
+    std::ofstream stream_;
+    std::uint32_t sample_rate_{48000U};
+    std::uint16_t channel_count_{2U};
+    std::uint64_t frames_written_{0U};
+    bool open_{false};
+    bool finalized_{false};
+};
+
 [[nodiscard]] WavWriteResult write_wav_float32_file(
     const std::filesystem::path& path,
     const AudioBuffer& buffer,
@@ -398,6 +518,7 @@ struct WavWriteResult final {
 
 } // namespace kestrel
 ```
+- `render_midi_to_wav_file()` always opens `WavFloat32StreamWriter::open(output_wav_path, kOfflineOutputSampleRate, 2U)` (fixed `48,000 Hz`, `2` channels).
 
 ### 8.4 `include/kestrel/offline_renderer.hpp`
 ```cpp
@@ -425,7 +546,7 @@ inline constexpr std::uint64_t kMaxTailFrames = 48000ULL * 60ULL;
 enum class RenderErrorCode : std::uint8_t {
     None = 0, InvalidConfig, EngineCreateFailed, SelectorBuildFailed,
     SampleBankMismatch, VoiceEventFailed, DurationLimitExceeded,
-    MemoryBudgetExceeded, OutputTooLarge, OutputWriteFailed,
+    MemoryBudgetExceeded, NonFiniteOutput, OutputTooLarge, OutputWriteFailed,
 };
 
 struct RenderError final {
@@ -485,6 +606,9 @@ struct OfflineRenderFileResult final {
 
 } // namespace kestrel
 ```
+- **Clock & Release-Articulation Policy (`OfflineRenderConfig`):**
+  - `config.voice_config.sample_rate` **must** equal `static_cast<double>(kOfflineOutputSampleRate)` (`48000.0`). Any other value fails immediately with `RenderErrorCode::InvalidConfig` (preventing ADSR/one-shot duration drift relative to rendered frames).
+  - `config.voice_config.trigger_release_articulation` respects the caller's explicit setting (`false` by default in `VoiceEngineConfig`, no silent override); golden tests for EOT/note-off Release-zone rendering explicitly set it to `true`.
 
 ### 8.5 `include/kestrel/audio_analysis.hpp` (Offline Analysis Only)
 ```cpp
