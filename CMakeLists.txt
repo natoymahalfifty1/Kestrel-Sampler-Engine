@@ -94,4 +94,18 @@ if(KESTREL_BUILD_TESTS)
         target_compile_options(kestrel_voice_engine_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
     add_test(NAME kestrel_voice_engine_tests COMMAND kestrel_voice_engine_tests)
+
+    add_executable(kestrel_bounded_arena_tests
+        tests/bounded_arena_tests.cpp
+    )
+    target_include_directories(kestrel_bounded_arena_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    target_compile_features(kestrel_bounded_arena_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(kestrel_bounded_arena_tests PRIVATE /W4 /WX /permissive-)
+    else()
+        target_compile_options(kestrel_bounded_arena_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME kestrel_bounded_arena_tests COMMAND kestrel_bounded_arena_tests)
 endif()
