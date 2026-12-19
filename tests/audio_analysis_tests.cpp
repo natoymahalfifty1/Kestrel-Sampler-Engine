@@ -234,6 +234,119 @@ void test_hop_averaging_short_buffer_and_determinism() {
             "short buffer centroid must be finite and positive");
 }
 
+void test_multiframe_spectral_averaging() {
+    // R2: Distinct spectral content across overlapping FFT windows (8192 frames => 3 frames, hop=2048).
+    // Frames [0, 4096): unit-amplitude bin-centered sine at k0=100 (1171.875 Hz, band 3).
+    // Frames [4096, 8192): silence (0.0F).
+    // Frame 0 [0, 4096): full sine -> band 3 energy = 1.50.
+    // Frame 1 [2048, 6144): symmetric half-Hann sine -> band 3 energy = 0.75.
+    // Frame 2 [4096, 8192): silence -> band 3 energy = 0.00.
+    // Average across 3 frames = (1.50 + 0.75 + 0.00) / 3 = 0.75 (-1.2494 dBFS).
+    // A buggy unaveraged sum would yield 2.25 (+3.522 dBFS).
+    constexpr std::uint32_t kSr = 48000U;
+    kestrel::AudioBuffer mixed(1U, 8192U);
+    for (std::size_t n = 0U; n < 4096U; ++n) {
+        mixed.set_sample(
+            0U,
+            n,
+            static_cast<float>(std::sin(2.0 * std::numbers::pi * 100.0 * static_cast<double>(n) / 4096.0)));
+    }
+    const auto r1 = kestrel::analyze_audio_buffer(mixed, kSr);
+    const auto r2 = kestrel::analyze_audio_buffer(mixed, kSr);
+
+    require(r1.valid && r1.fft_frames_analyzed == 3U, "mixed 8192-frame buffer must analyze 3 FFT frames");
+    require_near(r1.bands[3].energy_linear, 0.75, 0.03,
+                 "averaged band 3 energy must match (1.50 + 0.75 + 0.00) / 3 == 0.75");
+    require_near(r1.bands[3].energy_dbfs, 10.0 * std::log10(0.75), 0.2,
+                 "averaged band 3 energy_dbfs must match -1.249 dBFS");
+    require(r1.bands[3].energy_linear < 1.0F,
+            "result must be an average (< 1.0), not a single-frame value (1.5) or sum (2.25)");
+    require_near(r1.spectral_centroid_hz, 1171.875, 2.0,
+                 "averaged centroid must stay centered on 1171.875 Hz");
+
+    // Bit-exact repeat determinism.
+    require(
+        std::bit_cast<std::uint32_t>(r1.bands[3].energy_linear) ==
+            std::bit_cast<std::uint32_t>(r2.bands[3].energy_linear),
+        "mixed multi-frame band 3 energy_linear must be bit-exact across repeats");
+    require(
+        std::bit_cast<std::uint64_t>(r1.spectral_centroid_hz) ==
+            std::bit_cast<std::uint64_t>(r2.spectral_centroid_hz),
+        "mixed multi-frame centroid must be bit-exact across repeats");
+}
+
+void test_exact_band_boundaries() {
+    // R3: Choose sample_rate = 40960 Hz with N = 4096 so bin_hz = 10.0 Hz EXACTLY.
+    // Every band edge (20, 80, 250, 1000, 4000, 12000 Hz) lands on an exact integer bin.
+    // For a unit sine at exact boundary bin k_b (frequency f_b):
+    //   Half-open [low_hz, high_hz) places P[k_b]=1.0 and P[k_b+1]=0.25 in the UPPER band (sum = 1.25),
+    //   and only side-lobe P[k_b-1]=0.25 in the LOWER band (sum = 0.25).
+    constexpr std::uint32_t kSr = 40960U;
+    constexpr std::size_t kN = 4096U;
+
+    auto make_bin_sine = [&](const std::size_t bin) {
+        kestrel::AudioBuffer buf(1U, kN);
+        for (std::size_t n = 0U; n < kN; ++n) {
+            buf.set_sample(
+                0U,
+                n,
+                static_cast<float>(std::sin(
+                    2.0 * std::numbers::pi * static_cast<double>(bin) *
+                    static_cast<double>(n) / static_cast<double>(kN))));
+        }
+        return buf;
+    };
+
+    // Lower edge of band 0: k=2 => 20.0 Hz (included in [20, 80)).
+    const auto r20 = kestrel::analyze_audio_buffer(make_bin_sine(2U), kSr);
+    require_near(r20.bands[0].energy_linear, 1.25, 0.02,
+                 "20.0 Hz exact lower edge must be included in band 0 [20, 80)");
+
+    // Internal boundaries: (bin, lower_band_idx, upper_band_idx)
+    struct EdgeCase final {
+        std::size_t bin;
+        std::size_t lower_band;
+        std::size_t upper_band;
+        const char* label;
+    };
+    const EdgeCase edges[] = {
+        {8U, 0U, 1U, "80 Hz boundary [20,80) vs [80,250)"},
+        {25U, 1U, 2U, "250 Hz boundary [80,250) vs [250,1000)"},
+        {100U, 2U, 3U, "1000 Hz boundary [250,1000) vs [1000,4000)"},
+        {400U, 3U, 4U, "4000 Hz boundary [1000,4000) vs [4000,12000)"},
+        {1200U, 4U, 5U, "12000 Hz boundary [4000,12000) vs [12000,24000)"},
+    };
+    for (const EdgeCase& edge : edges) {
+        const auto r = kestrel::analyze_audio_buffer(make_bin_sine(edge.bin), kSr);
+        require_near(r.bands[edge.lower_band].energy_linear, 0.25, 0.02, edge.label);
+        require_near(r.bands[edge.upper_band].energy_linear, 1.25, 0.02, edge.label);
+    }
+}
+
+void test_empty_buffer_contract() {
+    // R1: Public AudioBuffer::resize(2, 0) rejects zero frames with std::invalid_argument,
+    // so a valid mono/stereo zero-frame AudioBuffer cannot be constructed via public API.
+    bool threw_invalid = false;
+    try {
+        const kestrel::AudioBuffer zero_stereo(2U, 0U);
+        (void)zero_stereo;
+    } catch (const std::invalid_argument&) {
+        threw_invalid = true;
+    }
+    require(threw_invalid, "AudioBuffer(2, 0) contract remains std::invalid_argument");
+
+    // Default-constructed AudioBuffer{} (0x0) is rejected cleanly by analyze_audio_buffer().
+    const kestrel::AudioBuffer empty{};
+    const auto r = kestrel::analyze_audio_buffer(empty, 48000U);
+    require(!r.valid, "default 0x0 AudioBuffer must report valid == false");
+    require(r.fft_frames_analyzed == 0U && r.spectral_centroid_hz == 0.0,
+            "empty AudioBuffer report must have 0 frames analyzed and 0.0 centroid");
+    for (const auto& band : r.bands) {
+        require(band.energy_linear == 0.0F && band.energy_dbfs == -144.0F,
+                "empty AudioBuffer bands must remain default 0 / -144 dBFS");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -243,6 +356,9 @@ int main() {
         test_clipping_boundary_and_mono_stereo_combined();
         test_fft_sine_centroid_bands_and_mid();
         test_hop_averaging_short_buffer_and_determinism();
+        test_multiframe_spectral_averaging();
+        test_exact_band_boundaries();
+        test_empty_buffer_contract();
         std::cout << "kestrel_audio_analysis_tests: all tests passed\n";
         return 0;
     } catch (const std::exception& ex) {

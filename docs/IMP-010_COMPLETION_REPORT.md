@@ -82,8 +82,47 @@ Exact match to KSE-005 v14 Section 8.5:
   - Job `155966078700` (`build-and-test`) — `completed` / `success` — https://github.com/natoymahalfifty1/Kestrel-Sampler-Engine/actions/runs/50546602669/job/155966078700
   - Result: `100% tests passed out of 13` (`kestrel_audio_analysis_tests` passed in `0.01 sec`, `-Wall -Wextra -Wpedantic -Werror`).
 
+## PR #20 Independent Review Remediation (R1–R3)
+
+Following independent review of PR #20 (`1f7bb2bd89592f390b4b9d7874b693a42d723bf2`):
+
+- **R1 — Empty-buffer contract (`AudioBuffer` vs Section 8.5):**
+  - Confirmed that `AudioBuffer::resize(channels, frames)` (KSE-001) throws `std::invalid_argument` when `channels == 0 || frames == 0`, so a valid mono/stereo zero-frame `AudioBuffer` cannot be constructed via the public API.
+  - Preserved KSE-001 `AudioBuffer` behavior unchanged (no silent API modification, no UB/layout hacks). Retained the defensive `if (frames == 0U)` branch in `src/audio_analysis.cpp` for future compatibility.
+  - Added `test_empty_buffer_contract()` verifying both that `AudioBuffer(2, 0)` still throws `std::invalid_argument` and that a default-constructed `0x0` `AudioBuffer{}` returns `valid == false`, `fft_frames_analyzed == 0`, `spectral_centroid_hz == 0.0`, and all bands `0 / -144.0 dBFS`.
+  - Documented this spec/API limitation honestly under Known Limitations below.
+- **R2 — Multi-frame spectral averaging test (`test_multiframe_spectral_averaging`):**
+  - 8,192-frame mono fixture at 48 kHz (`3` overlapping FFT frames, `hop = 2048`): `[0, 4096)` contains a unit-amplitude bin-centered sine at `k0 = 100` (`1171.875 Hz`, band 3); `[4096, 8192)` is silence.
+  - Analytical band-3 energies: Frame 0 = `1.50`, Frame 1 (symmetric half-Hann) = `0.75`, Frame 2 = `0.00`. Expected average = `(1.50 + 0.75 + 0.00) / 3 = 0.75` (`-1.249 dBFS`), whereas an unaveraged sum would be `2.25` (`+3.522 dBFS`).
+  - Verified `fft_frames_analyzed == 3`, `energy_linear` within `±0.03` of `0.75` (and strictly `< 1.0`), `energy_dbfs` within `±0.2` of `-1.2494 dBFS`, centroid centered at `1171.875 Hz ± 2.0 Hz`, and bit-exact repeat determinism.
+- **R3 — Exact frequency-band boundary tests (`test_exact_band_boundaries`):**
+  - Uses `sample_rate = 40960 Hz` with `N = 4096` so `bin_hz = 10.0 Hz` **exact**, placing every band edge (`20, 80, 250, 1000, 4000, 12000 Hz`) on an exact integer bin (`k = 2, 8, 25, 100, 400, 1200`).
+  - For a unit Hann-windowed sine at exact boundary bin `k_b`, half-open `[low_hz, high_hz)` places `P[k_b] = 1.0` and `P[k_b + 1] = 0.25` in the upper band (`1.25`) and only `P[k_b - 1] = 0.25` in the lower band (`0.25`).
+  - Verified lower edge `20 Hz` inclusion (`band 0 ≈ 1.25 ± 0.02`) and all five internal boundaries (`80, 250, 1000, 4000, 12000 Hz`: `lower ≈ 0.25 ± 0.02`, `upper ≈ 1.25 ± 0.02`).
+
+### Remediation Local Validation Evidence (Windows Release)
+
+- **Compiler:** `MSVC 19.51.36256.0` (`Visual Studio 18 2026`, Windows SDK `10.0.26100.0`)
+- **Build directory:** `%LOCALAPPDATA%\Temp\kse-build-imp-010-r1` (clean configure, Release build, `/W4 /WX /permissive-`)
+- **Compiler warnings:** 0 warnings from project source files (MSBuild emitted `MSB8029` only because the build dir resides under `Temp`).
+- **CTest result:** `100% tests passed out of 13` (`1.16 sec`):
+  1. `kestrel_core_tests` — Passed (0.04s)
+  2. `kestrel_wav_reader_tests` — Passed (0.03s)
+  3. `kestrel_manifest_tests` — Passed (0.03s)
+  4. `kestrel_zone_selector_tests` — Passed (0.12s)
+  5. `kestrel_voice_engine_tests` — Passed (0.03s)
+  6. `kestrel_bounded_arena_tests` — Passed (0.02s)
+  7. `kestrel_sample_bank_tests` — Passed (0.08s)
+  8. `kestrel_midi_file_tests` — Passed (0.53s)
+  9. `kestrel_midi_scheduler_tests` — Passed (0.02s)
+  10. `kestrel_sample_cursor_tests` — Passed (0.05s)
+  11. `kestrel_wav_writer_tests` — Passed (0.06s)
+  12. `kestrel_offline_renderer_tests` — Passed (0.05s)
+  13. `kestrel_audio_analysis_tests` — Passed (0.04s)
+
 ## Known Limitations / Unresolved Findings
 
+- **Spec/API mismatch on valid zero-frame `AudioBuffer`:** KSE-005 v14 Section 8.7 defines behavior for a valid mono/stereo buffer with `frame_count == 0`, but KSE-001 `AudioBuffer::resize()` rejects zero frames with `std::invalid_argument`. The `if (frames == 0U)` branch in `analyze_audio_buffer()` is therefore unreachable through the public `AudioBuffer` API without a separately approved API change. Default-constructed `0x0` `AudioBuffer{}` is properly rejected with `valid == false`.
 - Controlled golden-reference renders and matched-loudness listening tests remain a separate future task.
 - Non-trailing-padded framing (`start + N <= frames`): for buffers `>= 4096` frames whose length is not an exact multiple of `hop_size` past `4096`, trailing partial frames `< 4096` are not zero-padded into an extra FFT frame.
 - Local host has no `g++`, `clang++`, or WSL; Linux GCC verification runs via GitHub Actions CI.
