@@ -99,32 +99,38 @@ Let `start = static_cast<std::size_t>(binding->sample_start)`, `end = static_cas
 1. **Looped playback (`binding->loop_enabled == true`):**
    - Wrap `pos` identically to KSE-005 (`if (pos >= loop_end) pos = loop_start + std::fmod(pos - loop_start, loop_len);` with guard clamp if rounding produces `pos >= loop_end || pos < loop_start`).
    - Let `i1 = static_cast<std::size_t>(pos)`. Two distinct `sample_start` vs `loop_start_frame` cases exist:
-     - **Case A â€” Pre-loop attack (`sample_start < loop_start_frame`):**
-       - While `i1 < lstart` (cursor has not yet entered the loop): **do NOT subtract `lstart`** (avoids unsigned underflow) and **do NOT read before `sample_start`**. Use non-loop edge-clamping inside `[start, end)`:
-         - `i0 = (i1 > start) ? (i1 - 1U) : start`
-         - `i2 = (i1 + 1U < end) ? (i1 + 1U) : (end - 1U)`
-         - `i3 = (i1 + 2U < end) ? (i1 + 2U) : (end - 1U)`
-       - Once `i1 >= lstart`, switch to modulo loop-domain wrapping below.
-     - **Case B â€” Start inside or past loop (`sample_start >= loop_start_frame`):**
-       - When `sample_start > loop_start_frame` (and `< loop_end_frame`), initial playback begins inside the declared loop region `[lstart, lend)`. Modulo wrapping **is explicitly permitted** to read valid loop frames in `[lstart, sample_start - 1]` for `i0` (and across `lend - 1 â†’ lstart` for `i2`/`i3`), because the asset defines `[lstart, lend)` as a continuous periodic loop; it will **never** read outside `[lstart, lend)`.
-       - When `sample_start >= loop_end_frame`, KSE-005's initial `if (pos >= loop_end)` wrap immediately places `pos` inside `[lstart, lend)`, and the same modulo rule applies.
-   - Loop-domain modulo tap rule (`i1 >= lstart && i1 < lend`, `offset = i1 - lstart`):
-     - `i0 = lstart + ((offset + llen - 1U) % llen)`
-     - `i1 = lstart + offset`
-     - `i2 = lstart + ((offset + 1U) % llen)`
-     - `i3 = lstart + ((offset + 2U) % llen)`
+     - **Case A — Pre-loop attack (`sample_start < loop_start_frame`):**
+       - While `i1 < lstart` (cursor has not yet entered the loop): **do NOT subtract `lstart`** (avoids unsigned underflow) and **do NOT read before `sample_start`**. Use the overflow-safe non-loop edge-clamp rule inside `[start, end)` below.
+       - Once `i1 >= lstart`, switch to the overflow-safe loop-domain tap rule below.
+     - **Case B — Start inside or past loop (`sample_start >= loop_start_frame`):**
+       - When `sample_start > loop_start_frame` (and `< loop_end_frame`), initial playback begins inside the declared loop region `[lstart, lend)`. Wrapping **is explicitly permitted** to read valid loop frames in `[lstart, sample_start - 1]` for `i0` (and across `lend - 1 -> lstart` for `i2`/`i3`), because the asset defines `[lstart, lend)` as a continuous periodic loop; it will **never** read outside `[lstart, lend)`.
+       - When `sample_start >= loop_end_frame`, KSE-005's initial `if (pos >= loop_end)` wrap immediately places `pos` inside `[lstart, lend)`, and the same rule applies.
+   - **Overflow-safe loop-domain tap rule** (`lstart <= i1 < lend`, `llen = lend - lstart >= 1`, `offset = i1 - lstart < llen`, `rem_after = (llen - 1U) - offset`):
+     ```cpp
+     const std::size_t off0 = (offset > 0U) ? (offset - 1U) : (llen - 1U);
+     const std::size_t off2 = (rem_after >= 1U) ? (offset + 1U) : 0U;
+     const std::size_t off3 = (rem_after >= 2U)
+         ? (offset + 2U)
+         : ((rem_after == 1U) ? 0U : ((llen >= 2U) ? 1U : 0U));
+     const std::size_t i0 = lstart + off0;
+     const std::size_t i2 = lstart + off2;
+     const std::size_t i3 = lstart + off3;
+     ```
+     - **Proof of overflow/underflow freedom:** `offset + 1U` is only evaluated when `(llen - 1U) - offset >= 1U`; `offset + 2U` is only evaluated when `(llen - 1U) - offset >= 2U`; `offset - 1U` only when `offset > 0U`; `llen - 1U` only when `llen >= 1U`; and `lstart + offK < lend <= frame_count <= SIZE_MAX`. No tap calculation relies on unsigned overflow.
    - **Special short-loop verification:**
-     - `llen == 1`: `i0 = i1 = i2 = i3 = lstart` â†’ outputs constant `x[lstart]` (no division by zero, no OOB).
-     - `llen == 2`: `i0 = lstart + ((offset + 1) % 2)`, `i2 = i0`, `i3 = i1` (symmetric wrap, exact bounds).
-     - `llen == 3`: `(offset + 2) % 3`, `offset`, `(offset + 1) % 3`, `(offset + 2) % 3` (all strictly in `[lstart, lend)`).
+     - `llen == 1` (`offset = 0, rem_after = 0`): `(off0, off1, off2, off3) = (0, 0, 0, 0)` -> constant `x[lstart]`.
+     - `llen == 2`: `offset = 0 -> (1, 0, 1, 0)`; `offset = 1 -> (0, 1, 0, 1)`.
+     - `llen == 3`: `offset = 0 -> (2, 0, 1, 2)`; `offset = 1 -> (0, 1, 2, 0)`; `offset = 2 -> (1, 2, 0, 1)`.
 2. **Non-looping playback (`binding->loop_enabled == false`):**
-   - Active while `pos < effective_end`; `i1` satisfies `start <= i1 < end`.
-   - Edge-clamp all four taps strictly inside `[start, end)` (matching KSE-005's non-loop hold-last-sample policy):
-     - `i0 = (i1 > start) ? (i1 - 1U) : start`
-     - `i1 = i1`
-     - `i2 = (i1 + 1U < end) ? (i1 + 1U) : (end - 1U)`
-     - `i3 = (i1 + 2U < end) ? (i1 + 2U) : (end - 1U)`
-   - **Important:** When `sample_start > 0`, `i0` clamps to `sample_start` (never reads frames before `sample_start`). When `i1` is near `effective_end`, `i2`/`i3` clamp to `effective_end - 1` (never reads past `effective_end`).
+   - Active while `pos < effective_end`; `i1` satisfies `start <= i1 < end` (so `end >= 1U` and `rem = (end - 1U) - i1` cannot underflow).
+   - **Overflow-safe edge-clamp rule** inside `[start, end)` (matching KSE-005's non-loop hold-last-sample policy):
+     ```cpp
+     const std::size_t rem = (end - 1U) - i1;
+     const std::size_t i0 = (i1 > start) ? (i1 - 1U) : start;
+     const std::size_t i2 = (rem >= 1U) ? (i1 + 1U) : (end - 1U);
+     const std::size_t i3 = (rem >= 2U) ? (i1 + 2U) : (end - 1U);
+     ```
+   - `i1 + 1U` and `i1 + 2U` are guarded by `rem >= 1U` and `rem >= 2U`, so neither can overflow or read past `end - 1U`. `i0` clamps to `start` (never reads before `sample_start`).
    - Advance `pos += cursor.phase_increment`; clamp `if (pos > effective_end) pos = effective_end;`.
 
 ### 2.5 Determinism, Error Handling & Real-Time Safety
@@ -180,10 +186,23 @@ Let `start = static_cast<std::size_t>(binding->sample_start)`, `end = static_cas
 1. **Bit-exact `Linear` regression:** All 15 existing CTest suites pass, including `kestrel_golden_reference_tests` verifying all 24 WAVs (`69,712` frames, `559,040` bytes) and unchanged `golden_manifest.json` SHA-256 (`972BB8234068145467753852DA158278AEFCBF9BE286DAACEFB275AFF0E0A721`).
 2. **`CubicHermite4` DC & linear-ramp exactness:** Constant DC reproduces exact `C`; linear ramp reproduces exact `a + b*(1 + t)` within `1e-5`.
 3. **`CubicHermite4` impulse response:** Verify exact 4-tap Catmull-Rom impulse kernel shape at `t = 0.0, 0.25, 0.5, 0.75` including expected slight overshoot.
-4. **Band-limited sine-wave reconstruction (explicit scope â€” NOT alias rejection):**
-   - Source signals at `48,000 Hz`: pure sines at **`f = 1,000 Hz`** (`~0.0208 Ã— f_s`) and **`f = 6,000 Hz`** (`0.125 Ã— f_s`).
-   - Fractional step / offset conditions: **`phase_increment = 0.5`** (half-step), **`phase_increment = 1.0 / 3.0`**, and fixed mid-sample offset **`t = 0.5`**.
-   - Assertion: on these specific band-limited low/mid-frequency test signals with `phase_increment <= 1.0`, **reconstruction error** (RMS and max absolute error vs the analytic sine) is strictly lower for `CubicHermite4` than for `Linear`.
+4. **Band-limited sine-wave reconstruction (deterministic protocol - NOT alias rejection):**
+   - **Source asset generation:** Mono `48,000 Hz` float32 WAV, `N_src = 960` frames (`20` exact cycles of `1,000 Hz`; `120` exact cycles of `6,000 Hz`), looped over `[0, 960)` so loop boundaries are C-infinity continuous:
+     `x[n] = static_cast<float>(std::sin(2.0 * std::numbers::pi * f * static_cast<double>(n) / 48000.0))` for `n in [0, 960)`.
+   - **Independent test matrix (`6` separate cases):** `{f = 1,000 Hz, f = 6,000 Hz} x`
+     - Case 1: `phase_increment = 0.5`, initial `pos_0 = 0.0` (fractional phase cycles `0.0, 0.5, ...`)
+     - Case 2: `phase_increment = 1.0 / 3.0`, initial `pos_0 = 0.0` (fractional phase cycles `0.0, 1/3, 2/3, ...`)
+     - Case 3: `phase_increment = 1.0`, initial `pos_0 = 0.5` (fixed mid-sample fractional offset `t = 0.5` on every frame)
+   - **Output frame count & render settings:** `N_out = 480` frames per case; `gain_db = 0.0`, `pan = 0.0` (center mono pan gain `sqrt(0.5)`), `attack_ms = 0.0`, `sustain_level = 1.0`.
+   - **Analytic reference position:** For each output frame `k in [0, 480)`, compute in `double`:
+     `pos_k = pos_0 + static_cast<double>(k) * phase_increment`
+     `ref[k] = std::sqrt(0.5) * std::sin(2.0 * std::numbers::pi * f * pos_k / 48000.0)`
+   - **Error aggregation (per case independently, no cross-case averaging):**
+     - `e[k] = static_cast<double>(out_left[k]) - ref[k]`
+     - `rms_err = std::sqrt(sum_{k=0}^{479} (e[k] * e[k]) / 480.0)`
+     - `max_abs_err = max_{k=0..479} std::fabs(e[k])`
+   - **Strict-improvement assertion:** Evaluated **independently** for each of the `6` `(f, case)` pairs:
+     `hermite.rms_err < linear.rms_err && hermite.max_abs_err < linear.max_abs_err`.
    - Do **not** generalize this assertion into a claim of universal superiority across all frequencies, sharp transients, or `phase_increment > 1.0`. Report **reconstruction error** separately from **alias rejection** (alias rejection for `phase_increment > 1.0` belongs to `DSP-001b`).
 5. **Loop-boundary tests:** Lengths `1`, `2`, `3`, and `128`, **plus both** `sample_start < loop_start_frame` (pre-loop edge-clamp, zero reads before `sample_start`) and `sample_start > loop_start_frame` (mid-loop start, modulo tap wrap stays strictly within `[lstart, lend)`).
 6. **Non-looping boundary tests:** `sample_start > 0`, frames near `effective_end - 1`, `frame_count = 1, 2, 3`, and clamping without reading outside `[sample_start, effective_end)`.
