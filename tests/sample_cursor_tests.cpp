@@ -1170,6 +1170,30 @@ void test_cubic_hermite_non_finite_and_pitch_ratios(const std::filesystem::path&
     run_ratio_case("hr_p12", "h_ratio_48k.wav", 72U, 2.0, false);
 }
 
+void test_windowed_sinc_missing_table_error(const std::filesystem::path& dir) {
+    const std::vector<float> src(64U, 0.25F);
+    write_float32_wav(dir / "ws_null_table.wav", 48000U, 1U, src);
+    const auto manifest = make_manifest(
+        "ws_null",
+        {make_group("g0", 0.0F, 0.0F)},
+        {make_zone("z0", "g0", "ws_null_table.wav", 0U, 127U, 60U)});
+
+    const auto bank_res = kestrel::load_sample_bank(manifest, dir);
+    require(bank_res.ok(), "ws_null load_sample_bank failed");
+    const auto sel_res = kestrel::ZoneSelector::create_bounded(manifest);
+    require(sel_res.ok(), "ws_null create_bounded failed");
+    auto eng_res = kestrel::VoiceEngine::create({.sample_rate = 48000.0, .max_voices = 1U});
+    require(eng_res.ok(), "ws_null VoiceEngine::create failed");
+
+    std::vector<kestrel::SampleCursor> cursors(1U);
+    std::vector<float> env(16U), out_l(16U), out_r(16U);
+    const auto err = kestrel::render_active_voices_block(
+        *eng_res.engine, *bank_res.bank, cursors, env, out_l, out_r,
+        kestrel::InterpolationMode::WindowedSinc32, nullptr);
+    require(err == kestrel::PlaybackErrorCode::MissingResamplerTable,
+            "WindowedSinc32 with nullptr table must return MissingResamplerTable");
+}
+
 } // namespace
 
 int main() {
@@ -1188,6 +1212,7 @@ int main() {
         test_cubic_hermite_sine_reconstruction_protocol(tmp.path);
         test_cubic_hermite_boundaries_and_zero_alloc(tmp.path);
         test_cubic_hermite_non_finite_and_pitch_ratios(tmp.path);
+        test_windowed_sinc_missing_table_error(tmp.path);
         std::cout << "kestrel_sample_cursor_tests: all tests passed\n";
         return 0;
     } catch (const std::exception& ex) {

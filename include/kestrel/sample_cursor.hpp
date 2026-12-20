@@ -10,9 +10,12 @@
 
 namespace kestrel {
 
+class ResamplerTable;
+
 enum class InterpolationMode : std::uint8_t {
     Linear = 0,
     CubicHermite4 = 1,
+    WindowedSinc32 = 2,
 };
 
 enum class PlaybackErrorCode : std::uint8_t {
@@ -26,6 +29,7 @@ enum class PlaybackErrorCode : std::uint8_t {
     NonFiniteSample,
     NonFiniteOutput,
     InvalidInterpolationMode,
+    MissingResamplerTable,
 };
 
 /// Per-voice sample cursor matching KSE-005 v14 Section 6.1 layout.
@@ -64,6 +68,7 @@ static_assert(
     std::span<float> envelope_scratch,
     std::span<float> out_left,
     std::span<float> out_right,
-    InterpolationMode interpolation_mode = InterpolationMode::Linear) noexcept;
+    InterpolationMode interpolation_mode = InterpolationMode::Linear,
+    const ResamplerTable* resampler_table = nullptr) noexcept;
 
 } // namespace kestrel

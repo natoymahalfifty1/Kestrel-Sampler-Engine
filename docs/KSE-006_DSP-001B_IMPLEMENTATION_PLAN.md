@@ -203,23 +203,32 @@ Using `eff_i1` (after nearest-phase rollover carry) and signed `rel = static_cas
   - `f_fold_below = f_fold(f_src * inc_below)`, `f_fold_above = f_fold(f_src * inc_above)`
   - `cutoff_below = 0.7 * f_out_cutoff(b_below, inc_below)`, `cutoff_above = 0.7 * f_out_cutoff(b_above, inc_above)`
   - **Excluded:** if either `f_fold_below` or `f_fold_above` is outside **`[58.59 Hz, 23,941.41 Hz]`** (`>= 5` bins from DC/Nyquist).
-  - **In-Band Acceptance:** valid under the DC/Nyquist guard **AND** `f_fold_below <= cutoff_below` **AND** `f_fold_above <= cutoff_above`.
-  - **Upper-Band Attenuation:** valid, not in-band, actual band switch (`b_below != b_above`), and `f_src ∈ [0.8 * f_src_cutoff(b_above), 1.0 * f_src_cutoff(b_below)]`.
-  - **Supplementary:** all remaining valid cells (reported for completeness).
+  - **Actual band-switch pairs (`b_below != b_above`: `0.999→1.001`, `1.499→1.501`, `1.999→2.001`, `2.999→3.001`):**
+    - **In-Band Acceptance:** valid under the DC/Nyquist guard **AND** `f_fold_below <= cutoff_below` **AND** `f_fold_above <= cutoff_above`.
+    - **Upper-Band Attenuation:** valid, not in-band, and `f_src ∈ [0.8 * f_src_cutoff(b_above), 1.0 * f_src_cutoff(b_below)]`.
+    - **Supplementary:** all remaining valid cells (reported for completeness).
+  - **Same-band clamp pair (`b_below == b_above == 4`: `3.999 → 4.001`, `B4 → B4`, `f_src_cutoff(4) = 5,400.0 Hz`):**
+    Because `WindowedSinc32` filters in the **source-sample domain**, valid `3.999 → 4.001` cells are classified using **source-domain frequency** relative to `f_src_cutoff(4) = 5,400.0 Hz` (not folded output frequency, which maps deep stopband tones back inside `[0, 15.1 kHz]`):
+    - **Source-Domain Passband Acceptance:** valid **AND** `f_src <= 0.7 * f_src_cutoff(4)` (`<= 3,780.0 Hz`).
+    - **Stopband Residual Acceptance:** valid **AND** `f_src >= 1.6 * f_src_cutoff(4)` (`>= 8,640.0 Hz`).
+    - **Transition-Band Supplementary:** valid **AND** `f_src ∈ (0.7 * f_src_cutoff(4), 1.6 * f_src_cutoff(4))` (`(3,780.0, 8,640.0) Hz`).
 
-| Transition Pair (`cutoff_below / cutoff_above`) | In-Band Acceptance (`\|ΔA_dB\| <= 0.5 dB`, or `<= 0.1 dB` clamp) | Upper-Band Attenuation (`ΔA_dB < 0`, measured & published) | Supplementary (Valid) | Excluded (DC/Nyquist Guard Violation) |
+| Transition Pair (`cutoff_below / cutoff_above`) | In-Band Acceptance (`\|ΔA_dB\| <= 0.5 dB`, or `<= 0.1 dB` clamp) | Upper-Band / Stopband Acceptance | Supplementary (Valid) | Excluded (DC/Nyquist Guard Violation) |
 |---|---|---|---|---|
-| `0.999 → 1.001` (`B0 → B1`, `15,104.9 / 10,090.1 Hz`) | **`1, 4, 6, 8, 10 kHz`** | `12, 16, 18 kHz` (`[11.52, 21.60] kHz`) | None | None |
-| `1.499 → 1.501` (`B1 → B2`, `15,109.9 / 11,347.6 Hz`) | **`1, 4, 6 kHz`** | `10, 12 kHz` (`[8.64, 14.40] kHz`) | `8, 18 kHz` | `16 kHz` (`23,984.0 Hz`, Nyquist) |
-| `1.999 → 2.001` (`B2 → B3`, `15,112.4 / 10,085.0 Hz`) | **`1, 4 kHz`** | `6, 8, 10 kHz` (`[5.76, 10.80] kHz`) | `16, 18 kHz` | `12 kHz` (`23,988.0 Hz`, Nyquist) |
-| `2.999 → 3.001` (`B3 → B4`, `15,115.0 / 11,343.8 Hz`) | **`1, 18 kHz`** *(`18 kHz` folds to `5,982/6,018 Hz`)* | `6 kHz` (`[4.32, 7.20] kHz`) | `4, 10, 12 kHz` | `8 kHz` (`23,992.0 Hz`), `16 kHz` (`16.0 Hz`) |
-| `3.999 → 4.001` (`B4 → B4` clamp, `15,116.2 / 15,123.8 Hz`) | **`1, 10 kHz`** (`\|ΔA_dB\| <= 0.1 dB`; `f_fold = 3,999/4,001, 8,010/7,990 Hz`) | N/A (same Band `4`) | `4, 8, 16 kHz` (`\|ΔA_dB\| <= 0.1 dB`) | `6 kHz` (`23,994.0 Hz`), `12 kHz` (`12.0 Hz`), `18 kHz` (`23,982.0 Hz`) |
+| `0.999 → 1.001` (`B0 → B1`, `15,104.9 / 10,090.1 Hz`) | **`1, 4, 6, 8, 10 kHz`** | `12, 16, 18 kHz` (`ΔA_dB < 0`, `[11.52, 21.60] kHz`) | None | None |
+| `1.499 → 1.501` (`B1 → B2`, `15,109.9 / 11,347.6 Hz`) | **`1, 4, 6 kHz`** | `10, 12 kHz` (`ΔA_dB < 0`, `[8.64, 14.40] kHz`) | `8, 18 kHz` | `16 kHz` (`23,984.0 Hz`, Nyquist) |
+| `1.999 → 2.001` (`B2 → B3`, `15,112.4 / 10,085.0 Hz`) | **`1, 4 kHz`** | `6, 8, 10 kHz` (`ΔA_dB < 0`, `[5.76, 10.80] kHz`) | `16, 18 kHz` | `12 kHz` (`23,988.0 Hz`, Nyquist) |
+| `2.999 → 3.001` (`B3 → B4`, `15,115.0 / 11,343.8 Hz`) | **`1, 18 kHz`** *(`18 kHz` folds to `5,982/6,018 Hz`)* | `6 kHz` (`ΔA_dB < 0`, `[4.32, 7.20] kHz`) | `4, 10, 12 kHz` | `8 kHz` (`23,992.0 Hz`), `16 kHz` (`16.0 Hz`) |
+| `3.999 → 4.001` (`B4 → B4` clamp, source-domain `0.7*f_src_cut = 3,780 Hz`, `1.6*f_src_cut = 8,640 Hz`) | **`1 kHz`** (`\|ΔA_dB\| <= 0.1 dB`; `f_fold = 3,999/4,001 Hz`) | **`10, 16 kHz`** (`alias_dBc <= -60.0 dBc` on both sides; `f_fold = 8,010/7,990, 15,984/16,016 Hz`) | `4, 8 kHz` (`f_fold = 15,996/16,004, 16,008/15,992 Hz`, transition band) | `6 kHz` (`23,994.0 Hz`), `12 kHz` (`12.0 Hz`), `18 kHz` (`23,982.0 Hz`) |
 
 - **Executable transition acceptance assertions (enforced in `kestrel_windowed_sinc_tests`):**
   1. **Every In-Band Acceptance cell** on the four actual band-switch transitions (`0.999→1.001`, `1.499→1.501`, `1.999→2.001`, `2.999→3.001`): assert **`std::fabs(ΔA_dB) <= 0.5`**.
   2. **Every Upper-Band Attenuation cell** on the four actual band-switch transitions: assert **`ΔA_dB < 0.0`**.
-  3. **Same-band clamp transition (`3.999 → 4.001`, `B4 → B4`):** assert **`std::fabs(ΔA_dB) <= 0.1`** as a mandatory pass/fail test assertion (not merely a reporting annotation) for **every** valid cell carrying that limit (`1, 10 kHz` in-band and `4, 8, 16 kHz` supplementary).
-  4. **Published measurements:** Actual measured numerical `ΔA_dB` values MUST be printed/published for **every valid transition cell**, including all supplementary cells (no pre-filled or invented results).
+  3. **Same-band clamp transition (`3.999 → 4.001`, `B4 → B4`):**
+     - **Source-domain passband cell (`1 kHz`, `f_src <= 3,780.0 Hz`):** assert **`std::fabs(ΔA_dB) <= 0.1`** as a mandatory pass/fail test assertion.
+     - **Stopband residual cells (`10, 16 kHz`, `f_src >= 8,640.0 Hz`):** compute `alias_dBc(inc, f_src) = 20.0 * log10(max(A_src(inc, f_src), 1e-12) / max(A_ref(inc), 1e-12))` with `A_ref(inc) = A_src(inc, 1,000.0 / inc)` (Section 5.2 convention) and assert **`alias_dBc(3.999, f_src) <= -60.0`** **AND** **`alias_dBc(4.001, f_src) <= -60.0`** as mandatory pass/fail assertions (no `±0.1 dB` stability gate is applied to deep stopband residuals).
+     - **Transition-band supplementary cells (`4, 8 kHz`, `f_src ∈ (3,780.0, 8,640.0) Hz`):** measure and report `ΔA_dB` (and both-side `alias_dBc` for transparency; no stopband pass/fail ceiling applied).
+  4. **Published measurements:** Actual measured numerical `ΔA_dB` values MUST be printed/published for **every valid transition cell** — including all supplementary cells (`4, 8 kHz` on `3.999 → 4.001` and all other pairs) and all stopband residual cells (`10, 16 kHz`, explicitly reported alongside their `alias_dBc` values on both sides; no pre-filled or invented results).
   5. **Excluded cells:** Excluded cells are explicitly **omitted from amplitude acceptance assertions** because they violate the documented DC/Nyquist estimator-validity guard (`[58.59 Hz, 23,941.41 Hz]`).
 
 ### 5.4 Boundaries, Compatibility & Real-Time Safety Tests
