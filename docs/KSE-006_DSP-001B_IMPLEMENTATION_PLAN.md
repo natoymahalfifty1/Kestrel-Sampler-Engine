@@ -132,9 +132,13 @@ Using `eff_i1` (after nearest-phase rollover carry) and signed `rel = static_cas
 **Separate metrics:** Reconstruction error (`phase_increment <= 1.0`) and anti-alias rejection (`phase_increment > 1.0`) MUST be measured and reported independently.
 
 ### 5.1 FFT Methodology & Derived One-Sided Parseval Estimator
-- **Source sine generation:** Mono `48,000 Hz` float32 WAV, `N_src = 8,192` frames, amplitude `A_src = 0.80`, initial phase `φ_0 = 0.0`:
-  `x[n] = static_cast<float>(0.80 * std::sin(2.0 * std::numbers::pi * f_src * static_cast<double>(n) / 48000.0))`
-  Looped over `[0, 8,192)` with `gain_db = 0.0`, `pan = 0.0` (mono center gain `√0.5`).
+- **Why the previous looped `N_src = 8,192` source is rejected:** At `48,000 Hz` over `N_src = 8,192` frames (`Δf_src = 5.859375 Hz/cycle`), nearly all test frequencies (`20,000`, `16,000`, `12,000`, `10,000`, `6,000`, `1,000`, `666.67`, `500`, `333.33`, `250`, `200` Hz) have **non-integer** cycle counts in `8,192` frames (e.g., `20,000 * 8192 / 48000 = 3,413.33` cycles; `1,000 * 8192 / 48000 = 170.67` cycles). Looping them creates a step/slope discontinuity at frame `8,191 -> 0` that injects broadband harmonics and contaminates FFT alias-rejection measurements!
+- **Deterministic zero-discontinuity solution (applied uniformly to ALL alias, reference, passband, and band-transition tests):**
+  Use **non-looping** (`loop_enabled = false`) mono `48,000 Hz` float32 buffers of length **`N_src = 24,576` frames** (`0.512 s`, `96 KiB`) with initial cursor **`pos_0 = 16.0`** (`sample_start = 16`):
+  `x[n] = static_cast<float>(0.80 * std::sin(2.0 * std::numbers::pi * f_src * static_cast<double>(n) / 48000.0))` for `n ∈ [0, 24,576)`.
+  - At max `phase_increment = 5.0×` over `N_out = 4,096` output frames: minimum tap index is `16 - 7 = 9 >= 0`; maximum tap index is `16 + 4,095 * 5.0 + 8 = 20,499 < 24,576`.
+  - Guarantees **zero loop-wrap discontinuities** and **zero boundary-clamp artifacts** for every test frequency (coherent or non-coherent).
+  - Rendered with `gain_db = 0.0`, `pan = 0.0` (mono center gain `√0.5`), `attack_ms = 0.0`, `sustain_level = 1.0`.
 - **DFT convention & resolution:** Standard **unnormalized** forward radix-2 DFT `X[k] = Σ_{n=0}^{N-1} w_a[n] y[n] e^{-j 2πkn/N}` with `N = N_out = 4,096` @ `48,000 Hz` (`Δf = 48,000 / 4,096 = 11.71875 Hz/bin`).
 - **Analysis window (test harness only):** 4-term Blackman-Harris window `w_a[n]` with energy norm `E_w = Σ_{n=0}^{N-1} w_a[n]^2`.
 - **One-sided positive-frequency Parseval derivation (real sinusoid, `0 < f < f_s / 2`):**
@@ -164,21 +168,29 @@ Using `eff_i1` (after nearest-phase rollover carry) and signed `rel = static_cas
 - **Initial threshold:** Require `WindowedSinc16` to achieve **at least `12 dB` greater alias rejection** than both `Linear` and `CubicHermite4` across `{1.5×, 2.0×, 3.0×, 4.0×}`. Publish actual measured `dBc` values for all 3 modes (do not assume theoretical `-92 dB`).
 
 ### 5.3 Passband Coverage & Quantitative Band-Transition Protocol
-- **Deterministic passband frequency points:** For each supported band `inc ∈ {1.0, 1.5, 2.0, 3.0, 4.0}`, evaluate output frequencies `f_out ∈ {100, 250, 500, 1000, 2000, 4000, 6000, 8000, 10000, 12000, 14000, 16000, 18000, 20000} Hz` (for `f_out < 24,000 Hz`) using source tone `f_src = f_out / inc` (`A_src = 0.80`, `φ_0 = 0.0`, `N_src = 8,192`, `N_out = 4,096`).
-- **Measurement procedure:** Compute `A(inc, f_out)` with the identical Parseval windowed energy estimator from Section 5.1 (isolating filter magnitude response from FFT leakage; distinct from time-domain interpolation error).
-  - `gain_dB(inc, f_out) = 20 * log10(A(inc, f_out) / A(inc, 100))`
+- **Explicit estimator naming (no ambiguity between `f_src` and `f_out`):**
+  - `A_out(inc, f_out)`: output tone amplitude measured when rendering source tone `f_src = f_out / inc` at step `inc` (holds output frequency at `f_out`).
+  - `A_src(inc, f_src)`: output tone amplitude measured when rendering fixed source tone `f_src` at step `inc` (output frequency `f_out = f_src * inc`).
+- **Deterministic passband frequency points:** Using the non-looping `N_src = 24,576` (`pos_0 = 16.0`) source from Section 5.1, evaluate each supported band `inc ∈ {1.0, 1.5, 2.0, 3.0, 4.0}` across output frequencies `f_out ∈ {100, 250, 500, 1000, 2000, 4000, 6000, 8000, 10000, 12000, 14000, 16000, 18000, 20000} Hz` (`N_out = 4,096`).
+  - `gain_dB(inc, f_out) = 20 * log10(A_out(inc, f_out) / A_out(inc, 100))`
   - **Passband ripple:** `max(gain_dB) - min(gain_dB)` across `f_out ∈ [100 Hz, 0.7 * f_c(b) * 48000 / inc]` (initial gate: `<= 1.0 dB`).
   - **Transition attenuation:** Report `gain_dB` at `0.5, 0.8, 1.0, 1.2 × (f_c(b) * 48000 / inc)`.
 - **Quantitative band-transition comparison (absolute amplitude delta — NO per-increment `100 Hz` renormalization):**
-  Pairs tested: `{(0.999, 1.001), (1.499, 1.501), (1.999, 2.001), (2.999, 3.001), (3.999, 4.001)}` using **identical** source assets (`f_src ∈ {1000, 4000, 6000, 10000} Hz`, `A_src = 0.80`, `φ_0 = 0.0`, `gain_db = 0.0`, `N_out = 4,096`).
-  Let `b_below = select_band(inc_below)` and `b_above = select_band(inc_above)`. Measure the **absolute** output amplitude ratio directly (so any amplitude jump is never hidden by re-normalizing to `100 Hz`):
-  **`ΔA_dB = 20 * log10(A(inc_above, f_src) / A(inc_below, f_src))`**
+  Test pairs: `{(0.999, 1.001), (1.499, 1.501), (1.999, 2.001), (2.999, 3.001), (3.999, 4.001)}` using **identical** non-looping source assets (`N_src = 24,576`, `pos_0 = 16.0`, `A_src = 0.80`, `φ_0 = 0.0`, `gain_db = 0.0`, `N_out = 4,096`) across:
+  **`f_src ∈ {1000, 4000, 6000, 8000, 10000, 12000, 16000, 18000} Hz`**
+  *(covers every transition's upper-band interval `[0.8 * f_c(b_above), 1.0 * f_c(b_below)] * 48,000`:
+  `0.999→1.001`: `[11.52, 21.60] kHz` covered by `12, 16, 18 kHz`;
+  `1.499→1.501`: `[8.64, 14.40] kHz` covered by `10, 12 kHz`;
+  `1.999→2.001`: `[5.76, 10.80] kHz` covered by `6, 8, 10 kHz`;
+  `2.999→3.001`: `[4.32, 7.20] kHz` covered by `6 kHz`).*
+  Let `b_below = select_band(inc_below)` and `b_above = select_band(inc_above)`. Compute the **absolute** amplitude ratio directly:
+  **`ΔA_dB(f_src) = 20 * log10(A_src(inc_above, f_src) / A_src(inc_below, f_src))`**
   - **Acceptance limits by transition type:**
-    - **Four actual band-switch pairs (`b_above = b_below + 1`: `0.999→1.001`, `1.499→1.501`, `1.999→2.001`, `2.999→3.001`):**
-      - In-band tones well below the higher band's corner (`f_src <= 0.5 * f_c(b_above) * 48000`): **`|ΔA_dB| <= 0.5 dB`**.
-      - Upper-band tones between the two bands' corners (`f_src ∈ [0.8 * f_c(b_above), 1.0 * f_c(b_below)] * 48000`): expected negative attenuation step (`ΔA_dB < 0`) is measured, published, and reviewed (never hidden).
-    - **Final `3.999 → 4.001` clamp transition (`b_below = 4`, `b_above = 4` — NO band switch, clamped to Band `4`):**
-      - Both increments use the identical Band `4` (`4.0×`) table (`f_c = 0.1125`). Assert **`|ΔA_dB| <= 0.1 dB`** across all tested `f_src ∈ {1000, 4000, 6000, 10000} Hz` (confirming continuity across the clamp threshold).
+    - **Four actual band-switch pairs (`b_above = b_below + 1`):**
+      - In-band tones well below the higher band's corner (`f_src <= 0.5 * f_c(b_above) * 48000`): **`|ΔA_dB(f_src)| <= 0.5 dB`**.
+      - Upper-band tones inside `[0.8 * f_c(b_above), 1.0 * f_c(b_below)] * 48000`: expected negative attenuation step (`ΔA_dB < 0`) is measured, published, and reviewed for **every** band switch (never hidden).
+    - **Final `3.999 → 4.001` clamp transition (`b_below = b_above = 4` — NO band switch, clamped to Band `4`):**
+      - Assert **`|ΔA_dB(f_src)| <= 0.1 dB`** across all tested `f_src` (confirming continuity across the clamp threshold).
 
 ### 5.4 Other Required Tests
 - Phase lookup boundary & rollover carry cases (Section 2.3).
