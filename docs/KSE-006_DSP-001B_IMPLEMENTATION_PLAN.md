@@ -1,6 +1,6 @@
 # KSE-006 DSP-001b — Implementation Plan (`WindowedSinc16` Anti-Alias Resampling)
 
-**Status:** `PLANNING ONLY — Awaiting Independent Review & Implementation Authorization`
+**Status:** `PLANNING ONLY — Revised Blueprint Awaiting Independent Review`
 **Repository:** `natoymahalfifty1/Kestrel-Sampler-Engine`
 **Verified baseline (`main`):** `480426f9cc00e05ee1ae73ab361c25ff0d521c61` (merged PR #22, `DSP-001a`)
 **Parent accepted design:** `docs/KSE-006_PLAYBACK_QUALITY_DSP_PLAN.md` (`4f94f23050f2cb9df4d6aef5f5db50cb1bcd5350`)
@@ -10,21 +10,11 @@
 
 ## 1. Baseline Audit (Verified From `main` @ `480426f9`)
 
-### 1.1 Existing `DSP-001a` Interpolation API & Implementation
-- `include/kestrel/sample_cursor.hpp`:
-  - `enum class InterpolationMode : std::uint8_t { Linear = 0, CubicHermite4 = 1 };`
-  - `PlaybackErrorCode` values `0..9` (`InvalidInterpolationMode = 9`).
-  - `SampleCursor` is locked to `sizeof == 48` bytes on 64-bit targets via `static_assert`.
-  - `render_active_voices_block(...)` accepts a defaulted trailing `InterpolationMode interpolation_mode = InterpolationMode::Linear` (`noexcept`, zero-allocation, lock-free).
-- `src/sample_cursor.cpp`:
-  - `lerp_channel_sample()` (`Linear`) is untouched from KSE-005.
-  - `hermite4_channel_sample()` (`CubicHermite4`) evaluates 4-point Catmull-Rom in `double` using overflow-safe helpers `compute_clamped_hermite_taps()` and `compute_loop_hermite_taps()`.
-  - `phase_increment = (asset.sample_rate / 48000.0) * exp2((semitone_offset + tuning_cents / 100.0) / 12.0)`.
-- `include/kestrel/offline_renderer.hpp` & `src/offline_renderer.cpp`:
-  - Explicitly includes `"kestrel/sample_cursor.hpp"`.
-  - `OfflineRenderConfig::interpolation_mode{InterpolationMode::Linear}` is validated in `validate_config()` and forwarded into `render_active_voices_block()`.
-- `src/sample_bank.cpp:369`: enforces `loop_start_frame >= sample_start` during bank load.
-- **Confirmed gap:** Neither `Linear` nor `CubicHermite4` provides anti-alias low-pass filtering when `phase_increment > 1.0`. Energy above output Nyquist (`24,000 Hz` @ `48 kHz`) folds back into the audible band.
+- `include/kestrel/sample_cursor.hpp`: `InterpolationMode { Linear = 0, CubicHermite4 = 1 }`, `PlaybackErrorCode` (`0..9`), `SampleCursor` locked to `48` bytes on 64-bit targets via `static_assert`.
+- `src/sample_cursor.cpp`: `lerp_channel_sample()` untouched from KSE-005; `hermite4_channel_sample()` uses overflow-safe 4-tap indexing (`compute_clamped_hermite_taps`, `compute_loop_hermite_taps`).
+- `include/kestrel/offline_renderer.hpp` & `src/offline_renderer.cpp`: explicit `#include "kestrel/sample_cursor.hpp"`, `OfflineRenderConfig::interpolation_mode{Linear}` validated and forwarded.
+- `src/sample_bank.cpp:369`: enforces `loop_start_frame >= sample_start`.
+- **Confirmed gap:** Neither `Linear` nor `CubicHermite4` provides anti-alias low-pass filtering for `phase_increment > 1.0`.
 
 ---
 
@@ -34,168 +24,150 @@
 
 | Constant | Value | Rationale |
 |---|---:|---|
-| `kSincTaps` | `16` | Even symmetric FIR length (`k ∈ [0, 15]`, center between taps `7` and `8` at `μ = 0`). |
-| `kSincPhases` | `256` | Uniform fractional bins `μ = p / 256.0` for `p ∈ [0, 255]`. Nearest-phase lookup initially. |
-| `kSincHalfTaps` | `8` | `kSincTaps / 2`; tap offset relative to floor index `i1` is `m = k - (kSincHalfTaps - 1)` ⇒ `m ∈ [-7, +8]`. |
+| `kSincTaps` | `16` | Even-length FIR (`k ∈ [0, 15]`). |
+| `kSincPhases` | `256` | Uniform grid `μ_p = p / 256.0` for `p ∈ [0, 255]`, nearest-phase lookup. |
+| `kSincHalfTaps` | `8` | Relative tap offset `rel_k = k - 7` ⇒ `rel ∈ [-7, +8]`. |
 | `kSincCutoffBands` | `5` | Ratios `{1.0, 1.5, 2.0, 3.0, 4.0}`. |
-| **Window** | 4-term **Blackman-Harris** | Zero tuning parameters; ideal continuous sidelobes ~`-92 dB` (actual finite-tap attenuation measured in Section 5). |
+| **Window** | 4-term **Blackman-Harris** | `a0=0.35875, a1=0.48829, a2=0.14128, a3=0.01168`. |
 
-### 2.2 Cutoff-Band Selection & Exact Math
+### 2.2 Exact 16-Tap Coefficient Derivation & Even-Tap Alignment
 
-For each band `b ∈ [0, 4]` with ratio `B_b ∈ {1.0, 1.5, 2.0, 3.0, 4.0}`:
-
-- Normalized cutoff frequency (cycles per source sample):
+For each band `b ∈ [0, 4]` (`B_b ∈ {1.0, 1.5, 2.0, 3.0, 4.0}`):
+- Normalized cutoff (cycles / source sample):
   `f_c(b) = min(0.45, 0.45 / max(1.0, B_b))`
-  - Band `0` (`B = 1.0×`): `f_c = 0.4500`
-  - Band `1` (`B = 1.5×`): `f_c = 0.3000`
-  - Band `2` (`B = 2.0×`): `f_c = 0.2250`
-  - Band `3` (`B = 3.0×`): `f_c = 0.1500`
-  - Band `4` (`B = 4.0×`): `f_c = 0.1125`
+  ⇒ `{0.4500, 0.3000, 0.2250, 0.1500, 0.1125}`.
 - For each phase `p ∈ [0, 255]` (`μ = p / 256.0`) and tap `k ∈ [0, 15]`:
-  - Tap position relative to interpolation instant: `x = (k - 7.0) - μ` (so `x ∈ [-7.996, +8.0]`).
-  - Window argument mapped over `[0, 1]` centered at `x = 0`:
-    `u = (x + 8.0) / 16.0` (clamped to `[0.0, 1.0]`).
+  - Signed tap offset relative to floor index `eff_i1`: `rel_k = k - 7` (`rel ∈ [-7, +8]`).
+  - Distance from interpolation instant: `x_k(μ) = rel_k - μ` (`x ∈ [-7 - μ, +8 - μ]`).
+  - **Even-tap support note:** At `μ = 0.0`, the 16 taps cover `[-7, +8]` (slightly asymmetric at the far edge `k = 15`, where `x = +8` and `w(1.0) ≈ 6e-5`). At `μ = 0.5`, the taps cover `[-7.5, +7.5]` (perfectly symmetric around `x = 0`).
+  - Symmetric window argument centered at `x = 0`:
+    `u_k(μ) = clamp((x_k(μ) + 8.0) / 16.0, 0.0, 1.0)`
     `w(u) = a0 - a1*cos(2πu) + a2*cos(4πu) - a3*cos(6πu)`
-    with exact 4-term Blackman-Harris coefficients:
-    `a0 = 0.35875`, `a1 = 0.48829`, `a2 = 0.14128`, `a3 = 0.01168`.
-  - Ideal low-pass sinc kernel (`sinc(z) = (z == 0) ? 1.0 : sin(πz) / (πz)`):
-    `raw[k] = w(u) * (2.0 * f_c) * sinc(2.0 * f_c * x)`
+  - Raw low-pass sinc tap (`sinc(z) = (z == 0) ? 1.0 : sin(πz) / (πz)`):
+    `raw[k] = w(u_k(μ)) * (2.0 * f_c(b)) * sinc(2.0 * f_c(b) * x_k(μ))`
   - **Per-phase DC normalization (in `double`):**
-    `sum = Σ_{k=0}^{15} raw[k]`
-    `coeff[b][p][k] = static_cast<float>(raw[k] / sum)`
-    Guarantees unity DC gain (`Σ coeff == 1.0 ± float rounding`) and prevents phase-dependent amplitude ripple.
+    `coeff[b][p][k] = static_cast<float>(raw[k] / Σ_{j=0}^{15} raw[j])`
 
-### 2.3 Runtime Band & Phase Selection
+**Valid Mathematical Table-Integrity & Symmetry Assertions** *(replaces the incorrect earlier claim that `coeff[0][0][7] ≈ 1.0`)*:
+- **Why `coeff[b][0][7]` is NOT `1.0`:** A band-limited low-pass sinc with `f_c < 0.5` has center value `raw[7] = w(0.5) * 2.0 * f_c(b) * 1.0 = 2.0 * f_c(b)` (`≈ 0.90` for Band `0`, `≈ 0.45` for Band `2`, `≈ 0.225` for Band `4`), with **non-zero** damped sidelobes on neighboring taps!
+- **Required assertions for every `(b, p)`:**
+  1. All entries finite: `std::isfinite(coeff[b][p][k])`.
+  2. Per-phase DC unity: `|Σ_{k=0}^{15} coeff[b][p][k] - 1.0| <= 1e-5`.
+  3. Phase-0 interior symmetry (`m ∈ [1, 7]`): `|coeff[b][0][7 - m] - coeff[b][0][7 + m]| <= 1e-6`.
+  4. Half-phase full symmetry (`p = 128`, `μ = 0.5`, `k ∈ [0, 7]`): `|coeff[b][128][k] - coeff[b][128][15 - k]| <= 1e-6`.
+  5. Cross-phase mirror symmetry (`p ∈ [1, 255]`, `k ∈ [0, 14]`): `|coeff[b][p][k] - coeff[b][256 - p][14 - k]| <= 1e-6`.
+  6. Center-tap band trend at `p = 0`: `coeff[b][0][7]` within `±0.05` of `2.0 * f_c(b)` and strictly decreasing across `b = 0..4`.
 
-- **Band selection (per voice, `noexcept`, O(1)):**
-  - `if (phase_increment <= 1.0) return 0;` (`1.0×`)
-  - `if (phase_increment <= 1.5) return 1;` (`1.5×`)
-  - `if (phase_increment <= 2.0) return 2;` (`2.0×`)
-  - `if (phase_increment <= 3.0) return 3;` (`3.0×`)
-  - `return 4;` (`4.0×` — **deterministic clamp when `phase_increment > 4.0×`**)
-- **Behavior above `4.0×`:** Always clamps deterministically to band `4` (`4.0×`) with zero allocation and no dynamic coefficient generation. Stopband attenuation above `4.0×` is **explicitly limited** (frequencies above `0.1125 * f_src` are attenuated relative to `1.0×`, not fully eliminated above `f_out_nyq / phase_increment`). Optional strict off-RT validation may be considered separately if a caller requires rejecting `phase_increment > 4.0×`.
-- **Phase index (per sample, `noexcept`, O(1)):**
-  - Given `frac ∈ [0.0, 1.0)`:
-    `phase = min(255U, static_cast<std::size_t>(std::llround(frac * 256.0)))` — wait: careful! If `frac = 0.999`, `llround(frac * 256.0) = 256` which corresponds to **next integer sample `i1 + 1`, phase `0`**, NOT `phase = 255`!
-    **Exact rule (zero half-phase bias):**
-    Use truncation with explicit clamp: `phase = std::min<std::size_t>(kSincPhases - 1U, static_cast<std::size_t>(frac * static_cast<double>(kSincPhases)))` (matches uniform table grid `μ = p / 256.0` for `[p/256, (p+1)/256)` — or add `0.5` phase offset at table build time `μ = (p + 0.5) / 256.0` for zero mean rounding bias! **Recommended: `μ = p / 256.0` with `std::size_t(frac * 256.0)`** for exact `t = 0.0` tap alignment where `phase = 0` reproduces exact sample `x[i1]`!).
+### 2.3 Nearest-Phase Lookup & Rollover Carry (Reconciled With Parent Design)
 
-### 2.4 Memory Footprint & Ownership
+For `pos >= 0` with `base_i1 = static_cast<std::size_t>(pos)` and `frac = pos - static_cast<double>(base_i1)` (`frac ∈ [0.0, 1.0)`):
 
-- Table size: `5 × 256 × 16 × sizeof(float) = 81,920 bytes` (**`80 KiB`**).
-- Ownership: Immutable `ResamplerTable` object constructed **once off-RT** (`ResamplerTable::create()`) backed by a `std::array` inside a heap-allocated `std::unique_ptr<const ResamplerTable>` (or `std::array` directly — `80 KiB` is small enough for `std::unique_ptr` to avoid blowing stack frames!).
-- **Real-time safety guarantees:**
-  - **Zero** dynamic allocation inside the audio callback.
-  - **Zero** dynamic coefficient generation or table construction inside the audio callback.
-  - **Zero** coefficient mutation (`const` table pointer / `const` accessors only).
-  - **Zero** mutexes or global mutable lazy-init singletons (table is passed explicitly as a `const ResamplerTable*` or owned by `OfflineRenderer` setup off-RT).
+```cpp
+std::size_t phase = static_cast<std::size_t>(std::llround(frac * static_cast<double>(kSincPhases)));
+std::size_t eff_i1 = base_i1;
+if (phase >= kSincPhases) {
+    phase = 0U;
+    if (in_loop) {
+        eff_i1 = (base_i1 + 1U < lend_u) ? (base_i1 + 1U) : lstart_u;
+    } else {
+        const std::size_t rem = (end_u - 1U) - base_i1;
+        eff_i1 = (rem >= 1U) ? (base_i1 + 1U) : (end_u - 1U);
+    }
+}
+```
+
+- Matches the parent design's **nearest-phase** requirement exactly with zero half-phase bias.
+- **Deterministic boundary test cases:**
+  - `frac = 0.0` ⇒ `phase = 0`, `carry = 0`
+  - `frac = (0.5 / 256.0) - 1e-6` ⇒ `phase = 0`, `carry = 0`
+  - `frac = (0.5 / 256.0) + 1e-6` ⇒ `phase = 1`, `carry = 0`
+  - `frac = 255.0 / 256.0` ⇒ `phase = 255`, `carry = 0`
+  - `frac = (255.5 / 256.0) + 1e-6` ⇒ `phase = 0`, `carry = 1` (tested both at interior `base_i1 < lend - 1` and wrap edge `base_i1 == lend - 1`).
+
+### 2.4 Cutoff-Band Quantization Analysis (No Dynamic RT Coefficients)
+
+Band selection chooses the smallest `B_b >= phase_increment` (clamping `phase_increment > 4.0×` deterministically to Band `4`). Stepping across a band boundary causes a discrete step drop in cutoff frequency:
+
+| Transition | Band Step | `f_c` Step (cycles/src) | Cutoff Drop | Worst-Case Output Corner (`f_c * 48k / inc`) |
+|---|---|---:|---:|---:|
+| `1.000 → 1.001` | `1.0× → 1.5×` | `0.4500 → 0.3000` | `-33.3%` | `21.6 kHz → 14.4 kHz` |
+| `1.500 → 1.501` | `1.5× → 2.0×` | `0.3000 → 0.2250` | `-25.0%` | `14.4 kHz → 10.8 kHz` |
+| `2.000 → 2.001` | `2.0× → 3.0×` | `0.2250 → 0.1500` | `-33.3%` | `10.8 kHz → 7.2 kHz` |
+| `3.000 → 3.001` | `3.0× → 4.0×` | `0.1500 → 0.1125` | `-25.0%` | `7.2 kHz → 5.4 kHz` |
+
+- **Accepted tradeoff:** Fixed 5-band immutable tables guarantee **zero** RT coefficient generation, allocation, or mutation. Slight over-filtering immediately above a band threshold is expected and documented. Above `4.0×`, clamping to Band `4` provides partial attenuation only.
+
+### 2.5 Memory Footprint & Real-Time Safety
+- Table footprint: `5 × 256 × 16 × 4 B = 81,920 bytes` (`80 KiB`), held in `std::unique_ptr<const ResamplerTable>` built once off-RT.
+- Zero allocation, zero coefficient generation, zero table construction, zero mutation, and zero mutexes inside `render_active_voices_block()`.
 
 ---
 
 ## 3. Overflow-Safe 16-Tap Boundary & Loop Indexing
 
-For each tap `k ∈ [0, 15]` (signed relative offset `rel = static_cast<std::ptrdiff_t>(k) - 7`, range `[-7, +8]`):
-
-1. **Looped playback (`binding->loop_enabled == true`):**
-   - If `i1 < lstart` (Case A: pre-loop attack `sample_start < loop_start_frame`): use non-loop edge-clamp inside `[start, end)`.
-   - If `lstart <= i1 < lend`: `llen = lend - lstart >= 1`, `offset = i1 - lstart < llen`.
-     Compute overflow-safe wrapped offset:
-     - If `rel >= 0`: `dist = static_cast<std::size_t>(rel) % llen`; `off_k = (dist < llen - offset) ? (offset + dist) : (dist - (llen - offset))`.
-     - If `rel < 0`: `dist = static_cast<std::size_t>(-rel) % llen`; `off_k = (dist <= offset) ? (offset - dist) : (llen - (dist - offset))`.
-     - `tap_idx = lstart + off_k`.
-   - **Proof:** Handles `llen = 1, 2, 3, ..., SIZE_MAX` with zero signed/unsigned overflow or underflow!
-2. **Non-looping playback (`binding->loop_enabled == false`):**
-   - `start <= i1 < end`:
-     - If `rel >= 0`: `rem = (end - 1U) - i1`; `tap_idx = (static_cast<std::size_t>(rel) <= rem) ? (i1 + static_cast<std::size_t>(rel)) : (end - 1U)`.
-     - If `rel < 0`: `back = i1 - start`; `tap_idx = (static_cast<std::size_t>(-rel) <= back) ? (i1 - static_cast<std::size_t>(-rel)) : start`.
-   - **Non-finite check:** Check `std::isfinite()` on every loaded tap and on the narrowed output `float`; return `PlaybackErrorCode::NonFiniteSample` if any tap is non-finite.
+Using `eff_i1` (after nearest-phase rollover carry) and signed `rel = static_cast<std::ptrdiff_t>(k) - 7` (`[-7, +8]`):
+- **Looped (`lstart <= eff_i1 < lend`, `llen = lend - lstart >= 1`, `offset = eff_i1 - lstart`):**
+  - If `rel >= 0`: `dist = static_cast<std::size_t>(rel) % llen`; `off_k = (dist < llen - offset) ? (offset + dist) : (dist - (llen - offset))`.
+  - If `rel < 0`: `dist = static_cast<std::size_t>(-rel) % llen`; `off_k = (dist <= offset) ? (offset - dist) : (llen - (dist - offset))`.
+  - `tap_idx = lstart + off_k`. (Handles `llen = 1, 2, 3, ..., SIZE_MAX` with zero overflow/underflow.)
+- **Pre-loop (`eff_i1 < lstart`) & Non-loop (`start <= eff_i1 < end`):**
+  - If `rel >= 0`: `rem = (end - 1U) - eff_i1`; `tap_idx = (static_cast<std::size_t>(rel) <= rem) ? (eff_i1 + static_cast<std::size_t>(rel)) : (end - 1U)`.
+  - If `rel < 0`: `back = eff_i1 - start`; `tap_idx = (static_cast<std::size_t>(-rel) <= back) ? (eff_i1 - static_cast<std::size_t>(-rel)) : start`.
+- Check `std::isfinite()` on every loaded tap and output `float`; return `PlaybackErrorCode::NonFiniteSample` on failure.
 
 ---
 
 ## 4. Proposed File Scope & API Changes
 
-### New Files (2 production + 1 test)
-| File | Purpose |
-|---|---|
-| `include/kestrel/resampler_table.hpp` | `kSincTaps`, `kSincPhases`, `kSincCutoffBands`, `ResamplerTable` immutable class (`create()`, `select_band(double phase_increment)`, `phase_coeffs(std::size_t band, std::size_t phase)`). |
-| `src/resampler_table.cpp` | Off-RT 4-term Blackman-Harris windowed-sinc table generator with `double` per-phase DC normalization. |
-| `tests/windowed_sinc_tests.cpp` | Dedicated unit + spectral (FFT) + boundary + zero-alloc test suite for `DSP-001b`. |
-
-### Modified Files (5 files)
-| File | Minimal Change |
-|---|---|
-| `include/kestrel/sample_cursor.hpp` | Append `WindowedSinc16 = 2` to `InterpolationMode`, append `MissingResamplerTable` to `PlaybackErrorCode` (preserving `0..9`), add defaulted trailing `const ResamplerTable* resampler_table = nullptr` to `render_active_voices_block()`. Keep `SampleCursor` at `48` bytes. |
-| `src/sample_cursor.cpp` | Reject `WindowedSinc16` with `resampler_table == nullptr` (`MissingResamplerTable`); add overflow-safe `sinc16_channel_sample()` path; leave `Linear` and `CubicHermite4` paths untouched. |
-| `src/offline_renderer.cpp` | When `config.interpolation_mode == WindowedSinc16`, build immutable `ResamplerTable` **once off-RT** before entering the render loop and pass `table.get()` into `render_active_voices_block()`. |
-| `CMakeLists.txt` | Add `src/resampler_table.cpp` to `kestrel_core` and register `kestrel_windowed_sinc_tests` (16th CTest suite). |
-| `tests/sample_cursor_tests.cpp` | Optional focused test confirming `WindowedSinc16` with `nullptr` table returns `MissingResamplerTable` (leaving all existing assertions untouched). |
-
-### Files That MUST Remain Untouched
-- `tests/golden_reference_tests.cpp` (24 KSE-005 golden WAVs & `golden_manifest.json` unchanged)
-- `tests/extended_listening_tests.cpp` (11 extended listening WAVs unchanged)
-- `include/kestrel/voice_engine.hpp`, `src/voice_engine.cpp`
-- `include/kestrel/sample_bank.hpp`, `src/sample_bank.cpp`
-- `include/kestrel/instrument_manifest.hpp`, `src/instrument_manifest.cpp`
-- `include/kestrel/zone_selector.hpp`, `src/zone_selector.cpp`
-- `.github/workflows/ci.yml`
-- `docs/ROADMAP.md`
+- **New:** `include/kestrel/resampler_table.hpp`, `src/resampler_table.cpp`, `tests/windowed_sinc_tests.cpp`.
+- **Modified:** `include/kestrel/sample_cursor.hpp` (append `WindowedSinc16 = 2` and `MissingResamplerTable`; defaulted `const ResamplerTable* resampler_table = nullptr`; `SampleCursor` stays `48` bytes), `src/sample_cursor.cpp` (leave `Linear` and `CubicHermite4` untouched), `src/offline_renderer.cpp` (build table once off-RT when `WindowedSinc16` is selected), `CMakeLists.txt` (16th CTest suite `kestrel_windowed_sinc_tests`), `tests/sample_cursor_tests.cpp` (`nullptr` table returns `MissingResamplerTable`).
+- **Untouched:** `tests/golden_reference_tests.cpp`, `tests/extended_listening_tests.cpp`, `voice_engine.*`, `sample_bank.*`, `instrument_manifest.*`, `zone_selector.*`, `.github/workflows/ci.yml`, `docs/ROADMAP.md`.
 
 ---
 
-## 5. Reproducible Test & Spectral Validation Plan
+## 5. Reproducible Spectral & Passband Test Protocol
 
-**Strict separation:** All claims of anti-alias performance MUST be backed by measured FFT spectra. **Interpolation/reconstruction error** (`phase_increment <= 1.0`) and **anti-alias rejection** (`phase_increment > 1.0`) MUST be reported as **separate** metrics.
+**Separate metrics:** Reconstruction error (`phase_increment <= 1.0`) and anti-alias rejection (`phase_increment > 1.0`) MUST be measured and reported independently.
 
-1. **Table integrity tests (`ResamplerTable`):**
-   - For all `5` bands × `256` phases: all coefficients finite, per-phase DC sum `Σ coeff == 1.0` within `1e-5`, symmetry check at `phase = 0` (`coeff[0][0][7] ≈ 1.0`, off-center near `0.0`).
-   - Exact band-selection boundaries (`0.5, 1.0, 1.001, 1.5, 2.0, 3.0, 4.0, 4.001, 16.0`).
-2. **Passband frequency response:**
-   - Measure steady-state gain in `dB` at `phase_increment = 1.0×` across `{100, 1000, 6000, 12000, 18000, 20000} Hz` at `48 kHz` (target flat within `±0.5 dB` up to `18 kHz`; report exact measured curve).
-3. **Stopband attenuation & alias rejection (`phase_increment > 1.0`):**
-   - Feed high-frequency sines that **would** fold into the audible band at `phase_increment ∈ {1.5×, 2.0×, 3.0×, 4.0×}` (plus `5.0×` to explicitly document above-max-band residual aliasing!).
-   - Measure folded alias peak in **`dBc`** relative to an in-band reference tone using existing `kestrel::analyze_audio_buffer()` / radix-2 FFT.
-   - Compare `Linear` vs `CubicHermite4` vs `WindowedSinc16` side-by-side and record actual measured `dBc` values (do **not** hardcode theoretical `-92 dB` as an unverified claim!).
-4. **Log frequency sweep (`20 Hz – 22 kHz`):** Compare spectral floor and aliasing trajectories for all 3 modes (offline synthetic render).
-5. **Loop-boundary continuity & short samples:**
-   - Periodic `128`-frame loop wrapped across `127.5 → 0.0`.
-   - Short loops `llen = 1, 2, 3`; non-loop `frame_count = 1, 2, 3`; Case A (`sample_start < loop_start_frame`); non-finite tap in tap `k = 15` (`NonFiniteSample`).
-6. **Invalid config & RT safety:**
-   - `WindowedSinc16` with `resampler_table == nullptr` returns `MissingResamplerTable`.
-   - `ScopedNoAllocations` confirms `0` allocations during `render_active_voices_block()` in `WindowedSinc16` mode.
-7. **Regression preservation:**
-   - All `15` existing CTest suites pass; `golden_manifest.json` SHA-256 unchanged (`972BB8234068145467753852DA158278AEFCBF9BE286DAACEFB275AFF0E0A721`).
+### 5.1 FFT Methodology
+- **Output count:** `N_out = 4,096` frames @ `48,000 Hz` (`Δf = 11.71875 Hz/bin`).
+- **Source asset:** Mono `48,000 Hz` float32 WAV, `N_src = 8,192` frames, peak amplitude `0.80`, looped `[0, 8,192)`.
+- **Analysis window (test harness only):** 4-term Blackman-Harris window applied before radix-2 FFT to suppress spectral leakage on non-integer pitch ratios.
+- **Peak measurement:** Magnitude peak within `±3` bins of the target frequency bin.
 
----
+### 5.2 Exact Alias-Rejection Matrix (`f_out_nyq = 24,000 Hz`)
 
-## 6. Standalone Release Benchmark Plan (Separate From CTest)
+| `phase_increment` | Active Band | `f_src` (Hz) | Apparent `f` (Hz) | Expected Folded Alias (Hz) | Reference In-Band Tone |
+|---:|---|---:|---:|---:|---|
+| `1.5×` | Band 1 (`f_c=0.3000`) | `20,000` | `30,000` | `18,000` | `1,000 Hz` out (`f_src=666.67`) |
+| `2.0×` | Band 2 (`f_c=0.2250`) | `16,000` | `32,000` | `16,000` | `1,000 Hz` out (`f_src=500.0`) |
+| `3.0×` | Band 3 (`f_c=0.1500`) | `12,000` | `36,000` | `12,000` | `1,000 Hz` out (`f_src=333.33`) |
+| `4.0×` | Band 4 (`f_c=0.1125`) | `10,000` | `40,000` | `8,000` | `1,000 Hz` out (`f_src=250.0`) |
+| `5.0×` *(clamped)* | Band 4 (`4.0×` clamp) | `6,000` | `30,000` | `18,000` *(documented residual)* | `1,000 Hz` out (`f_src=200.0`) |
 
-Compare `Linear`, `CubicHermite4`, and `WindowedSinc16` in a standalone Release executable (no timing gates in CTest):
-- **Required metadata:** OS + version, CPU model + core/thread count, architecture, exact compiler version, build configuration + flags, sample rate (`48,000 Hz`), block sizes (`64, 128, 512`), active voice counts (`1, 16, 64`).
-- **Metrics:** median `ns/frame/voice` and `RTF` over `5` trials after `1` warmup (`2.0 s` audio per trial), plus static table memory footprint (`81,920` bytes).
+- **Metric:** `alias_dBc = 20 * log10(alias_peak / ref_in_band_peak)`.
+- **Initial threshold:** Require `WindowedSinc16` to achieve **at least `12 dB` greater alias rejection** than both `Linear` and `CubicHermite4` across `{1.5×, 2.0×, 3.0×, 4.0×}`. Publish actual measured `dBc` values for all 3 modes (do not assume theoretical `-92 dB`).
 
----
+### 5.3 Passband Coverage Across Every Band & Transition
+- Measure gain (`dB` relative to `100 Hz` reference) across every supported band (`1.0×, 1.5×, 2.0×, 3.0×, 4.0×`) AND immediately below/above each transition:
+  `{0.999, 1.000, 1.001, 1.499, 1.500, 1.501, 1.999, 2.000, 2.001, 2.999, 3.000, 3.001, 3.999, 4.000, 4.001}`.
+- Report measured **passband ripple** (`max_dB - min_dB` up to `0.7 * f_c * f_out / inc`) and **attenuation** at `0.5 * f_c`, `0.8 * f_c`, `1.0 * f_c`, and `1.2 * f_c`.
+- Initial passband threshold: ripple `<= 1.0 dB` inside `[100 Hz, 0.7 * f_c * f_src / inc]` for each band.
 
-## 7. Risks, Acceptance Criteria & Unresolved Questions
-
-### Risks
-1. **16-tap stopband transition width:** With only `16` taps and 4-term Blackman-Harris window, attenuation just past `f_c` is gentler than a 32- or 64-tap filter. Measured FFT spectra will determine whether `16` taps is sufficient or whether a future `WindowedSinc32` tier is warranted.
-2. **Phase quantization noise:** Nearest-phase (`256` phases) introduces small quantization error; measure whether linear phase interpolation between adjacent phases is needed.
-3. **CPU cost on future Android backend (`KSE-009`):** `WindowedSinc16` is expected to be slower than `CubicHermite4`; keep `Linear` as default and `WindowedSinc16` strictly opt-in until benchmarked.
-4. **Ratios above `4.0×`:** Clamping to band `4.0×` is deterministic and RT-safe, but leaves residual aliasing above `4.0×`.
-
-### Measurable Acceptance Criteria
-- `16/16` CTest suites pass on Windows Release (`/W4 /WX /permissive-`, `0` project warnings) and Linux CI (`-Wall -Wextra -Wpedantic -Werror`).
-- `Linear` and `CubicHermite4` regression tests and all `24` KSE-005 golden WAV hashes remain byte-for-byte unchanged.
-- Measured alias rejection (`dBc`) for `WindowedSinc16` at `1.5×, 2.0×, 3.0×, 4.0×` strictly exceeds both `Linear` and `CubicHermite4` on the above-output-Nyquist test sines, with exact numbers published.
-- `0` dynamic allocations in `render_active_voices_block()` for `WindowedSinc16`.
-- `sizeof(SampleCursor) == 48` on 64-bit targets preserved.
-- Standalone Release benchmark completed with all required metadata.
-
-### Unresolved Questions for Review
-1. Should `phase` lookup use `μ = p / 256.0` with `std::size_t(frac * 256.0)` (exact `t = 0` tap alignment) or `μ = (p + 0.5) / 256.0` (symmetric rounding)?
-2. Should `OfflineRenderConfig::interpolation_mode == WindowedSinc16` automatically build the immutable `ResamplerTable` once off-RT inside `render_midi_to_*()`, or accept an optional caller-owned `const ResamplerTable*` for reuse across multiple renders? *(Plan recommends auto-build once off-RT inside `render_midi_to_*()`, with `const ResamplerTable*` directly on `render_active_voices_block()`.)*
-3. Should we retain `Linear` as the default or document recommended defaults per quality tier (`Fast = Linear`, `Balanced = CubicHermite4`, `High = WindowedSinc16`)?
+### 5.4 Other Required Tests
+- Phase lookup boundary & rollover carry cases (Section 2.3).
+- Table integrity & symmetry assertions (Section 2.2).
+- `128`-frame loop wrap across `127.5 → 0.0`, short loops `1, 2, 3`, non-loop `1, 2, 3`, Case A (`sample_start < loop_start_frame`), non-finite 16th tap (`NonFiniteSample`), `nullptr` table (`MissingResamplerTable`).
+- `ScopedNoAllocations` zero-alloc check for `WindowedSinc16`.
+- All `15` existing CTest suites & `golden_manifest.json` SHA-256 unchanged (`972BB8234068145467753852DA158278AEFCBF9BE286DAACEFB275AFF0E0A721`).
 
 ---
 
-**Workflow gate:** Planning and documentation only. Do not begin `DSP-001b` implementation until independent review and explicit user authorization.
+## 6. Standalone Release Benchmark & Acceptance Criteria
+
+- Separate Release benchmark comparing `Linear`, `CubicHermite4`, and `WindowedSinc16` with full metadata (OS, CPU, architecture, compiler version, build config/flags, `48 kHz`, block sizes `{64, 128, 512}`, voices `{1, 16, 64}`, median `ns/frame/voice` and `RTF` of `5` trials after `1` warmup, static table size `81,920` B).
+- **Acceptance criteria:** `16/16` CTest suites green on Windows Release & Linux CI (`0` warnings), all `24` golden WAV hashes unchanged, measured spectral thresholds met and published, `0` RT allocations, `sizeof(SampleCursor) == 48` on 64-bit targets.
+
+---
+
+**Workflow gate:** Documentation-only revision. Stop for independent review; do not begin `DSP-001b` implementation without explicit user authorization.
