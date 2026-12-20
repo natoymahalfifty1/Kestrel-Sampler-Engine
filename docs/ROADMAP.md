@@ -44,8 +44,8 @@
 - [x] IMP-007 — `SampleCursor` and sample playback core (accepted; PR #13 merged to `main`, merge commit `229069a2fe7dbc17b9f74103959b76a1d39a8349`).
 - [x] IMP-008 — Bounded-block float32 WAV stream writer (accepted; PR #16 merged to `main`, merge commit `955a577dbde62ddc8a15380ed1ab499651434826`).
 - [x] IMP-009 — Integrated offline MIDI-to-WAV renderer (accepted; PR #18 merged to `main`, merge commit `4775fdbc42345276485b8734891dfc077e074753`).
-- [ ] IMP-010 — Peak/RMS/crest factor and FFT spectral analysis report (in progress; pending review).
-- [ ] Controlled reference renders and matched-loudness listening tests.
+- [x] IMP-010 — Deterministic audio analysis and FFT report (accepted; PR #20 merged to `main`, merge commit `c890aa417c2905eed9a17a2ca6bc8d5abb787854`).
+- [ ] IMP-011 — Controlled golden reference renders and matched-loudness listening tests (implemented; pending independent review and user listening).
 
 ## KSE-006 — Playback Quality and DSP
 - Interpolation and resampling evaluation.

@@ -4,7 +4,7 @@
 **Tracking Issue:** #5  
 **Base Commit:** `41ac9747e12179b9c7fc83be98747add423a1a92`  
 **Prior v13 Commit:** `f47ba5177b01b64a1062ce91fb5fc40f170837da`  
-**Prototype and implementation status:** Pre-v13 C++20 scratch prototype independently reviewed as `PROTOTYPE PASS` (GCC 14.2 and Clang 17 independently passed all 5 translation units including ASan/UBSan; MSVC 19.51.36256 passed per user-supplied execution report). This prototype evidence is distinct from production implementation evidence. Production implementation has started: IMP-001 through IMP-009 are merged into `main` (including the bounded-block streaming float32 WAV writer in PR #16, merge commit `955a577dbde62ddc8a15380ed1ab499651434826`, and the integrated offline MIDI-to-WAV renderer in PR #18, merge commit `4775fdbc42345276485b8734891dfc077e074753`). The audio-analysis/FFT report and controlled golden-reference renders remain outstanding.
+**Prototype and implementation status:** Pre-v13 C++20 scratch prototype independently reviewed as `PROTOTYPE PASS` (GCC 14.2 and Clang 17 independently passed all 5 translation units including ASan/UBSan; MSVC 19.51.36256 passed per user-supplied execution report). This prototype evidence is distinct from production implementation evidence. Production implementation has started: IMP-001 through IMP-010 are merged into `main` (including PR #16 WAV writer `955a577dbde62ddc8a15380ed1ab499651434826`, PR #18 offline renderer `4775fdbc42345276485b8734891dfc077e074753`, and PR #20 audio analysis/FFT report `c890aa417c2905eed9a17a2ca6bc8d5abb787854`). IMP-011 (controlled golden-reference renders and matched-loudness listening package) is implemented on a feature branch pending independent review and user listening.
 
 ---
 

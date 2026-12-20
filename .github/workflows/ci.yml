@@ -17,3 +17,18 @@ jobs:
         run: cmake --build build --parallel
       - name: Test
         run: ctest --test-dir build --output-on-failure
+      - name: Generate Golden Reference Audio Artifacts
+        env:
+          KESTREL_GOLDEN_OUT_DIR: ${{ github.workspace }}/golden-artifacts
+        run: ./build/kestrel_golden_reference_tests
+      - name: Generate Extended Listening-Only Audio Artifacts
+        env:
+          KESTREL_EXTENDED_LISTENING_DIR: ${{ github.workspace }}/golden-artifacts/listening_extended
+        run: ./build/kestrel_extended_listening_tests
+      - name: Upload Golden Reference Audio Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kse-005-imp-011-golden-audio-${{ github.run_number }}
+          path: golden-artifacts/
+          retention-days: 30
+          if-no-files-found: error
