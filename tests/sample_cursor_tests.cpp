@@ -810,10 +810,15 @@ void test_cubic_hermite_boundaries_and_zero_alloc(const std::filesystem::path& r
     const double sqrt_half = std::sqrt(0.5);
 
     // Short loops len = 1, 2, 3, and 128
+    std::vector<float> loop128(128U);
+    for (std::size_t n = 0U; n < 128U; ++n) {
+        loop128[n] = static_cast<float>(std::sin(2.0 * std::numbers::pi * static_cast<double>(n) / 128.0));
+    }
     const std::vector<std::vector<float>> short_samples = {
         {0.42F},
         {0.25F, 0.75F},
         {0.10F, 0.60F, -0.30F},
+        loop128,
     };
     for (std::size_t idx = 0U; idx < short_samples.size(); ++idx) {
         const std::size_t llen = short_samples[idx].size();
@@ -937,6 +942,47 @@ void test_cubic_hermite_boundaries_and_zero_alloc(const std::filesystem::path& r
         require_near(out_l[0U], 0.625 * sqrt_half, 1e-5, "case B exact mid-loop wrapped hermite sample");
     }
 
+    // Non-looping short-frame tests: frame_count = 1, 2, 3
+    for (std::size_t fc = 1U; fc <= 3U; ++fc) {
+        std::vector<float> data(fc);
+        for (std::size_t n = 0U; n < fc; ++n) {
+            data[n] = 0.25F + 0.20F * static_cast<float>(n);
+        }
+        const std::string fname = "h_nl_fc_" + std::to_string(fc) + ".wav";
+        write_float32_wav(root / fname, 48000U, 1U, data);
+        const auto m = make_manifest("h_nl_fc_" + std::to_string(fc), {make_group("g")},
+                                     {make_zone("z", "g", fname, 60U, 60U, 60U)});
+        const auto bank = kestrel::load_sample_bank(m, root);
+        require(bank.ok(), "nonloop short-frame bank failed");
+        const auto sel = kestrel::ZoneSelector::create_bounded(m);
+        require(sel.ok(), "nonloop short-frame selector failed");
+        kestrel::VoiceEngineConfig cfg{};
+        cfg.sample_rate = 48000.0;
+        cfg.max_voices = 1U;
+        cfg.default_envelope = {.attack_ms = 0.0F, .decay_ms = 0.0F, .sustain_level = 1.0F, .release_ms = 0.0F};
+        auto eng = kestrel::VoiceEngine::create(cfg);
+        require(eng.ok(), "nonloop short-frame engine failed");
+        const auto on = eng.engine->note_on(*sel.selector, 0U, 60U, 100U);
+        std::vector<kestrel::SampleCursor> cursors(1U);
+        const auto snap = eng.engine->voice_snapshot_at_slot(on.slot_index);
+        require(kestrel::initialize_sample_cursor(cursors[0U], *snap, *bank.bank) == kestrel::PlaybackErrorCode::None,
+                "nonloop short-frame cursor init failed");
+        cursors[0U].phase_increment = 0.5;
+        std::vector<float> env(16U), out_l(16U), out_r(16U);
+        const auto err = kestrel::render_active_voices_block(
+            *eng.engine, *bank.bank, cursors, env, out_l, out_r, kestrel::InterpolationMode::CubicHermite4);
+        require(err == kestrel::PlaybackErrorCode::None, "nonloop short-frame hermite render failed");
+        for (std::size_t f = 0U; f < 16U; ++f) {
+            require(std::isfinite(out_l[f]) && std::isfinite(out_r[f]),
+                    "nonloop short-frame output must be finite");
+        }
+        if (fc == 1U) {
+            require_near(out_l[0U], 0.25 * sqrt_half, 1e-5, "nonloop fc=1 frame 0");
+            require_near(out_l[1U], 0.25 * sqrt_half, 1e-5, "nonloop fc=1 frame 1");
+            require(out_l[2U] == 0.0F, "nonloop fc=1 past end must be silent");
+        }
+    }
+
     // Non-looping edge clamp (sample_start > 0) + zero-allocation check for both modes
     {
         write_float32_wav(root / "h_nonloop.wav", 48000U, 1U, {9.0F, 0.5F, 0.5F, 0.5F});
@@ -978,6 +1024,106 @@ void test_cubic_hermite_boundaries_and_zero_alloc(const std::filesystem::path& r
     }
 }
 
+void test_cubic_hermite_non_finite_and_pitch_ratios(const std::filesystem::path& root) {
+    // 1. Dedicated non-finite Hermite tap test (NaN in 4th tap h3=3; pos=1.5 => h0=0, i1=1, h2=2, h3=3).
+    //    Linear reads only [1, 2] and succeeds; CubicHermite4 reads [0, 1, 2, 3] and must return NonFiniteSample.
+    {
+        write_float32_wav(root / "h_nf.wav", 48000U, 1U, {0.1F, 0.2F, 0.3F, 0.4F, 0.5F});
+        const auto m = make_manifest("h_nf", {make_group("g")},
+                                     {make_zone("z", "g", "h_nf.wav", 60U, 60U, 60U)});
+        const auto bank = kestrel::load_sample_bank(m, root);
+        require(bank.ok(), "non-finite hermite bank failed");
+        float* raw = const_cast<float*>(bank.bank->asset_channel_data(0U, 0U));
+        require(raw != nullptr, "non-finite hermite channel_data null");
+        raw[3U] = std::numeric_limits<float>::quiet_NaN();
+
+        const auto sel = kestrel::ZoneSelector::create_bounded(m);
+        require(sel.ok(), "non-finite hermite selector failed");
+        kestrel::VoiceEngineConfig cfg{};
+        cfg.sample_rate = 48000.0;
+        cfg.max_voices = 1U;
+        cfg.default_envelope = {.attack_ms = 0.0F, .decay_ms = 0.0F, .sustain_level = 1.0F, .release_ms = 0.0F};
+        auto eng = kestrel::VoiceEngine::create(cfg);
+        require(eng.ok(), "non-finite hermite engine failed");
+        const auto on = eng.engine->note_on(*sel.selector, 0U, 60U, 100U);
+        std::vector<kestrel::SampleCursor> cursors(1U);
+        const auto snap = eng.engine->voice_snapshot_at_slot(on.slot_index);
+        require(kestrel::initialize_sample_cursor(cursors[0U], *snap, *bank.bank) == kestrel::PlaybackErrorCode::None,
+                "non-finite hermite init failed");
+
+        std::vector<float> env(1U), out_l(1U), out_r(1U);
+        cursors[0U].position_frames = 1.5;
+        cursors[0U].phase_increment = 1.0;
+        require(kestrel::render_active_voices_block(
+                    *eng.engine, *bank.bank, cursors, env, out_l, out_r, kestrel::InterpolationMode::Linear) ==
+                    kestrel::PlaybackErrorCode::None,
+                "Linear should not touch tap h3=3");
+
+        cursors[0U].position_frames = 1.5;
+        require(kestrel::render_active_voices_block(
+                    *eng.engine, *bank.bank, cursors, env, out_l, out_r, kestrel::InterpolationMode::CubicHermite4) ==
+                    kestrel::PlaybackErrorCode::NonFiniteSample,
+                "CubicHermite4 must return NonFiniteSample when h3 is NaN");
+    }
+
+    // 2. Deterministic fractional phase / sample-rate / pitch-ratio tests via real initialize_sample_cursor():
+    //    44100/48000 SRC ratio, 1.25 phase_increment, +7 semitones, +12 semitones.
+    std::vector<float> sine96(96U);
+    for (std::size_t n = 0U; n < 96U; ++n) {
+        sine96[n] = static_cast<float>(std::sin(2.0 * std::numbers::pi * static_cast<double>(n) / 96.0));
+    }
+    write_float32_wav(root / "h_ratio_48k.wav", 48000U, 1U, sine96);
+    write_float32_wav(root / "h_ratio_44k.wav", 44100U, 1U, sine96);
+
+    auto run_ratio_case = [&](const std::string& id,
+                              const std::string& wav,
+                              const std::uint8_t note_key,
+                              const double expected_inc,
+                              const bool override_inc) {
+        auto z = make_zone("z", "g", wav, 60U, 72U, 60U);
+        z.loop.enabled = true;
+        z.loop.start_frame = 0U;
+        z.loop.end_frame = 96U;
+        const auto m = make_manifest(id, {make_group("g")}, {z});
+        const auto bank = kestrel::load_sample_bank(m, root);
+        require(bank.ok(), "ratio case bank failed");
+        const auto sel = kestrel::ZoneSelector::create_bounded(m);
+        require(sel.ok(), "ratio case selector failed");
+        kestrel::VoiceEngineConfig cfg{};
+        cfg.sample_rate = 48000.0;
+        cfg.max_voices = 1U;
+        cfg.default_envelope = {.attack_ms = 0.0F, .decay_ms = 0.0F, .sustain_level = 1.0F, .release_ms = 0.0F};
+        auto eng = kestrel::VoiceEngine::create(cfg);
+        require(eng.ok(), "ratio case engine failed");
+        const auto on = eng.engine->note_on(*sel.selector, 0U, note_key, 100U);
+        require(on.status == kestrel::VoiceEventStatus::Ok, "ratio case note_on failed");
+        std::vector<kestrel::SampleCursor> cursors(1U);
+        const auto snap = eng.engine->voice_snapshot_at_slot(on.slot_index);
+        require(kestrel::initialize_sample_cursor(cursors[0U], *snap, *bank.bank) == kestrel::PlaybackErrorCode::None,
+                "ratio case init failed");
+        if (override_inc) {
+            cursors[0U].phase_increment = expected_inc;
+        } else {
+            require_near(cursors[0U].phase_increment, expected_inc, 1e-12, "ratio case phase_increment");
+        }
+        std::vector<float> env(128U), out_l(128U), out_r(128U);
+        const auto err = kestrel::render_active_voices_block(
+            *eng.engine, *bank.bank, cursors, env, out_l, out_r, kestrel::InterpolationMode::CubicHermite4);
+        require(err == kestrel::PlaybackErrorCode::None, "ratio case render failed");
+        for (std::size_t f = 0U; f < 128U; ++f) {
+            require(std::isfinite(out_l[f]) && std::isfinite(out_r[f]),
+                    "ratio case output must be finite");
+        }
+        require(cursors[0U].position_frames >= 0.0 && std::isfinite(cursors[0U].position_frames),
+                "ratio case final cursor position must be valid");
+    };
+
+    run_ratio_case("hr_44k", "h_ratio_44k.wav", 60U, 44100.0 / 48000.0, false);
+    run_ratio_case("hr_125", "h_ratio_48k.wav", 60U, 1.25, true);
+    run_ratio_case("hr_p7", "h_ratio_48k.wav", 67U, std::exp2(7.0 / 12.0), false);
+    run_ratio_case("hr_p12", "h_ratio_48k.wav", 72U, 2.0, false);
+}
+
 } // namespace
 
 int main() {
@@ -995,6 +1141,7 @@ int main() {
         test_cubic_hermite_dc_ramp_impulse_and_errors(tmp.path);
         test_cubic_hermite_sine_reconstruction_protocol(tmp.path);
         test_cubic_hermite_boundaries_and_zero_alloc(tmp.path);
+        test_cubic_hermite_non_finite_and_pitch_ratios(tmp.path);
         std::cout << "kestrel_sample_cursor_tests: all tests passed\n";
         return 0;
     } catch (const std::exception& ex) {
