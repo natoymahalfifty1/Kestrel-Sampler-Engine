@@ -78,6 +78,72 @@ namespace {
     return std::isfinite(out_sample);
 }
 
+[[nodiscard]] bool hermite4_channel_sample(
+    const float* channel_data,
+    const std::size_t idx0,
+    const std::size_t idx1,
+    const std::size_t idx2,
+    const std::size_t idx3,
+    const double frac,
+    float& out_sample) noexcept {
+    const float raw0 = channel_data[idx0];
+    const float raw1 = channel_data[idx1];
+    const float raw2 = channel_data[idx2];
+    const float raw3 = channel_data[idx3];
+    if (!std::isfinite(raw0) || !std::isfinite(raw1) ||
+        !std::isfinite(raw2) || !std::isfinite(raw3)) {
+        return false;
+    }
+    const double y0 = static_cast<double>(raw0);
+    const double y1 = static_cast<double>(raw1);
+    const double y2 = static_cast<double>(raw2);
+    const double y3 = static_cast<double>(raw3);
+    const double c0 = y1;
+    const double c1 = 0.5 * (y2 - y0);
+    const double c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+    const double c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+    const double interpolated = ((c3 * frac + c2) * frac + c1) * frac + c0;
+    out_sample = static_cast<float>(interpolated);
+    return std::isfinite(out_sample);
+}
+
+void compute_clamped_hermite_taps(
+    const std::size_t start,
+    const std::size_t end,
+    const std::size_t i1,
+    std::size_t& i0,
+    std::size_t& i2,
+    std::size_t& i3) noexcept {
+    const std::size_t rem = (end - 1U) - i1;
+    i0 = (i1 > start) ? (i1 - 1U) : start;
+    i2 = (rem >= 1U) ? (i1 + 1U) : (end - 1U);
+    i3 = (rem >= 2U) ? (i1 + 2U) : (end - 1U);
+}
+
+void compute_loop_hermite_taps(
+    const std::size_t lstart,
+    const std::size_t lend,
+    const std::size_t i1,
+    std::size_t& i0,
+    std::size_t& i2,
+    std::size_t& i3) noexcept {
+    const std::size_t llen = lend - lstart;
+    const std::size_t offset = i1 - lstart;
+    const std::size_t rem_after = (llen - 1U) - offset;
+    const std::size_t off0 = (offset > 0U) ? (offset - 1U) : (llen - 1U);
+    const std::size_t off2 = (rem_after >= 1U) ? (offset + 1U) : 0U;
+    const std::size_t off3 = (rem_after >= 2U)
+        ? (offset + 2U)
+        : ((rem_after == 1U) ? 0U : ((llen >= 2U) ? 1U : 0U));
+    i0 = lstart + off0;
+    i2 = lstart + off2;
+    i3 = lstart + off3;
+}
+
+[[nodiscard]] bool is_valid_interpolation_mode(const InterpolationMode mode) noexcept {
+    return mode == InterpolationMode::Linear || mode == InterpolationMode::CubicHermite4;
+}
+
 } // namespace
 
 PlaybackErrorCode initialize_sample_cursor(
@@ -135,7 +201,11 @@ PlaybackErrorCode render_active_voices_block(
     const std::span<SampleCursor> cursors,
     const std::span<float> envelope_scratch,
     const std::span<float> out_left,
-    const std::span<float> out_right) noexcept {
+    const std::span<float> out_right,
+    const InterpolationMode interpolation_mode) noexcept {
+    if (!is_valid_interpolation_mode(interpolation_mode)) {
+        return PlaybackErrorCode::InvalidInterpolationMode;
+    }
     if (engine.sample_rate() != static_cast<double>(kOfflineOutputSampleRate)) {
         return PlaybackErrorCode::UnsupportedSampleRate;
     }
@@ -213,6 +283,11 @@ PlaybackErrorCode render_active_voices_block(
         const double loop_start = static_cast<double>(binding->loop_start_frame);
         const double loop_end = static_cast<double>(binding->loop_end_frame);
         const double loop_len = loop_end - loop_start;
+        const std::size_t start_u = static_cast<std::size_t>(binding->sample_start);
+        const std::size_t end_u = static_cast<std::size_t>(binding->effective_end);
+        const std::size_t lstart_u = static_cast<std::size_t>(binding->loop_start_frame);
+        const std::size_t lend_u = static_cast<std::size_t>(binding->loop_end_frame);
+        const bool use_hermite = (interpolation_mode == InterpolationMode::CubicHermite4);
 
         // Precompute constant pan gains (Section 6.3).
         float mono_gain_l = 0.0F;
@@ -250,41 +325,10 @@ PlaybackErrorCode render_active_voices_block(
 
                 const std::size_t idx0 = static_cast<std::size_t>(pos);
                 const double frac = pos - static_cast<double>(idx0);
-                const std::size_t idx1 =
-                    (idx0 + 1U < static_cast<std::size_t>(binding->loop_end_frame))
-                        ? (idx0 + 1U)
-                        : static_cast<std::size_t>(binding->loop_start_frame);
 
-                if (asset->channel_count == 1U) {
-                    float sample = 0.0F;
-                    if (!lerp_channel_sample(ch0, idx0, idx1, frac, sample)) {
-                        return PlaybackErrorCode::NonFiniteSample;
-                    }
-                    const float scaled = sample * cursor.linear_gain * env;
-                    left = scaled * mono_gain_l;
-                    right = scaled * mono_gain_r;
-                } else {
-                    float sample_l = 0.0F;
-                    float sample_r = 0.0F;
-                    if (!lerp_channel_sample(ch0, idx0, idx1, frac, sample_l) ||
-                        !lerp_channel_sample(ch1, idx0, idx1, frac, sample_r)) {
-                        return PlaybackErrorCode::NonFiniteSample;
-                    }
-                    const float scale = cursor.linear_gain * env;
-                    left = sample_l * scale * stereo_gain_l;
-                    right = sample_r * scale * stereo_gain_r;
-                }
-
-                pos += cursor.phase_increment;
-            } else {
-                if (pos < effective_end) {
-                    const std::size_t idx0 = static_cast<std::size_t>(pos);
-                    const double frac = pos - static_cast<double>(idx0);
+                if (!use_hermite) {
                     const std::size_t idx1 =
-                        (idx0 + 1U < static_cast<std::size_t>(binding->effective_end))
-                            ? (idx0 + 1U)
-                            : idx0;
-
+                        (idx0 + 1U < lend_u) ? (idx0 + 1U) : lstart_u;
                     if (asset->channel_count == 1U) {
                         float sample = 0.0F;
                         if (!lerp_channel_sample(ch0, idx0, idx1, frac, sample)) {
@@ -303,6 +347,89 @@ PlaybackErrorCode render_active_voices_block(
                         const float scale = cursor.linear_gain * env;
                         left = sample_l * scale * stereo_gain_l;
                         right = sample_r * scale * stereo_gain_r;
+                    }
+                } else {
+                    std::size_t h0 = 0U;
+                    std::size_t h2 = 0U;
+                    std::size_t h3 = 0U;
+                    if (idx0 >= lstart_u && idx0 < lend_u) {
+                        compute_loop_hermite_taps(lstart_u, lend_u, idx0, h0, h2, h3);
+                    } else {
+                        compute_clamped_hermite_taps(start_u, end_u, idx0, h0, h2, h3);
+                    }
+                    if (asset->channel_count == 1U) {
+                        float sample = 0.0F;
+                        if (!hermite4_channel_sample(ch0, h0, idx0, h2, h3, frac, sample)) {
+                            return PlaybackErrorCode::NonFiniteSample;
+                        }
+                        const float scaled = sample * cursor.linear_gain * env;
+                        left = scaled * mono_gain_l;
+                        right = scaled * mono_gain_r;
+                    } else {
+                        float sample_l = 0.0F;
+                        float sample_r = 0.0F;
+                        if (!hermite4_channel_sample(ch0, h0, idx0, h2, h3, frac, sample_l) ||
+                            !hermite4_channel_sample(ch1, h0, idx0, h2, h3, frac, sample_r)) {
+                            return PlaybackErrorCode::NonFiniteSample;
+                        }
+                        const float scale = cursor.linear_gain * env;
+                        left = sample_l * scale * stereo_gain_l;
+                        right = sample_r * scale * stereo_gain_r;
+                    }
+                }
+
+                pos += cursor.phase_increment;
+            } else {
+                if (pos < effective_end) {
+                    const std::size_t idx0 = static_cast<std::size_t>(pos);
+                    const double frac = pos - static_cast<double>(idx0);
+
+                    if (!use_hermite) {
+                        const std::size_t idx1 =
+                            (idx0 + 1U < end_u) ? (idx0 + 1U) : idx0;
+                        if (asset->channel_count == 1U) {
+                            float sample = 0.0F;
+                            if (!lerp_channel_sample(ch0, idx0, idx1, frac, sample)) {
+                                return PlaybackErrorCode::NonFiniteSample;
+                            }
+                            const float scaled = sample * cursor.linear_gain * env;
+                            left = scaled * mono_gain_l;
+                            right = scaled * mono_gain_r;
+                        } else {
+                            float sample_l = 0.0F;
+                            float sample_r = 0.0F;
+                            if (!lerp_channel_sample(ch0, idx0, idx1, frac, sample_l) ||
+                                !lerp_channel_sample(ch1, idx0, idx1, frac, sample_r)) {
+                                return PlaybackErrorCode::NonFiniteSample;
+                            }
+                            const float scale = cursor.linear_gain * env;
+                            left = sample_l * scale * stereo_gain_l;
+                            right = sample_r * scale * stereo_gain_r;
+                        }
+                    } else {
+                        std::size_t h0 = 0U;
+                        std::size_t h2 = 0U;
+                        std::size_t h3 = 0U;
+                        compute_clamped_hermite_taps(start_u, end_u, idx0, h0, h2, h3);
+                        if (asset->channel_count == 1U) {
+                            float sample = 0.0F;
+                            if (!hermite4_channel_sample(ch0, h0, idx0, h2, h3, frac, sample)) {
+                                return PlaybackErrorCode::NonFiniteSample;
+                            }
+                            const float scaled = sample * cursor.linear_gain * env;
+                            left = scaled * mono_gain_l;
+                            right = scaled * mono_gain_r;
+                        } else {
+                            float sample_l = 0.0F;
+                            float sample_r = 0.0F;
+                            if (!hermite4_channel_sample(ch0, h0, idx0, h2, h3, frac, sample_l) ||
+                                !hermite4_channel_sample(ch1, h0, idx0, h2, h3, frac, sample_r)) {
+                                return PlaybackErrorCode::NonFiniteSample;
+                            }
+                            const float scale = cursor.linear_gain * env;
+                            left = sample_l * scale * stereo_gain_l;
+                            right = sample_r * scale * stereo_gain_r;
+                        }
                     }
 
                     pos += cursor.phase_increment;

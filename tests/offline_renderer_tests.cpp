@@ -584,6 +584,40 @@ void test_zero_frame_and_single_allocation_output(const std::filesystem::path& r
             "largest allocation must be the single exact-sized AudioBuffer");
 }
 
+void test_interpolation_mode_config_forwarding_and_validation(const std::filesystem::path& root) {
+    write_float32_wav(root / "im_sine.wav", 48000U, 1U, {0.0F, 0.5F, 1.0F, 0.5F, 0.0F, -0.5F, -1.0F, -0.5F});
+    auto z = make_zone("z", "g", "im_sine.wav", 60U, 60U, 60U);
+    z.loop.enabled = true;
+    z.loop.start_frame = 0U;
+    z.loop.end_frame = 8U;
+    const auto m = make_manifest("im_test", {make_group("g")}, {z});
+    const auto bank = kestrel::load_sample_bank(m, root);
+    require(bank.ok(), "im_test bank failed");
+    const auto midi = make_midi(480U, 16U, {note_on(0U, 0U, 60U, 100U, 0U)}, 320000U); // 32 fpt
+
+    kestrel::OfflineRenderConfig cfg{};
+    require(cfg.interpolation_mode == kestrel::InterpolationMode::Linear,
+            "OfflineRenderConfig default interpolation_mode must be Linear");
+    cfg.block_size = 16U;
+    cfg.max_tail_frames = 0U;
+    cfg.voice_config.sample_rate = 48000.0;
+    cfg.voice_config.max_voices = 1U;
+    cfg.voice_config.default_envelope = {.attack_ms = 0.0F, .decay_ms = 0.0F, .sustain_level = 1.0F, .release_ms = 0.0F};
+
+    const auto lin = kestrel::render_midi_to_buffer(m, *bank.bank, midi, cfg);
+    require(lin.ok(), "Linear config render failed");
+
+    cfg.interpolation_mode = kestrel::InterpolationMode::CubicHermite4;
+    const auto her = kestrel::render_midi_to_buffer(m, *bank.bank, midi, cfg);
+    require(her.ok(), "CubicHermite4 config render failed");
+    require(her.report->rendered_frames == lin.report->rendered_frames, "frame counts must match");
+
+    cfg.interpolation_mode = static_cast<kestrel::InterpolationMode>(255U);
+    const auto bad = kestrel::render_midi_to_buffer(m, *bank.bank, midi, cfg);
+    require(!bad.ok() && bad.error.code == kestrel::RenderErrorCode::InvalidConfig,
+            "invalid interpolation_mode must return InvalidConfig");
+}
+
 } // namespace
 
 int main() {
@@ -594,6 +628,7 @@ int main() {
         test_sustain_eot_release_articulation_and_stealing(tmp.path);
         test_limits_nonfinite_and_cleanup(tmp.path);
         test_zero_frame_and_single_allocation_output(tmp.path);
+        test_interpolation_mode_config_forwarding_and_validation(tmp.path);
         std::cout << "kestrel_offline_renderer_tests: all tests passed\n";
         return 0;
     } catch (const std::exception& ex) {

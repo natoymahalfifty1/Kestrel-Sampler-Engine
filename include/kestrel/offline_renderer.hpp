@@ -5,6 +5,7 @@
 #include "kestrel/midi_file.hpp"
 #include "kestrel/midi_scheduler.hpp"
 #include "kestrel/sample_bank.hpp"
+#include "kestrel/sample_cursor.hpp"
 #include "kestrel/voice_engine.hpp"
 
 #include <cstddef>
@@ -48,6 +49,7 @@ struct OfflineRenderConfig final {
     bool fail_on_missing_or_ambiguous_zone{true};
     ZoneSelectorLimits selector_limits{};
     VoiceEngineConfig voice_config{};
+    InterpolationMode interpolation_mode{InterpolationMode::Linear};
 };
 
 struct RenderReport final {
