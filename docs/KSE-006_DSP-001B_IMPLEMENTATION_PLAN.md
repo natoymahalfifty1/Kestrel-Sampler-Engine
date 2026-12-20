@@ -55,7 +55,9 @@ For each band `b ∈ [0, 4]` (`B_b ∈ {1.0, 1.5, 2.0, 3.0, 4.0}`):
   2. Per-phase DC unity: `|Σ_{k=0}^{15} coeff[b][p][k] - 1.0| <= 1e-5`.
   3. Phase-0 interior symmetry (`m ∈ [1, 7]`): `|coeff[b][0][7 - m] - coeff[b][0][7 + m]| <= 1e-6`.
   4. Half-phase full symmetry (`p = 128`, `μ = 0.5`, `k ∈ [0, 7]`): `|coeff[b][128][k] - coeff[b][128][15 - k]| <= 1e-6`.
-  5. Cross-phase mirror symmetry (`p ∈ [1, 255]`, `k ∈ [0, 14]`): `|coeff[b][p][k] - coeff[b][256 - p][14 - k]| <= 1e-6`.
+  5. Cross-phase mirror symmetry (`p ∈ [1, 255]`, **`k ∈ [0, 15]`**):
+     `|coeff[b][p][k] - coeff[b][256 - p][15 - k]| <= 1e-6`.
+     - **Derivation:** Given `rel_k = k - 7` and `μ = p / 256`, `x_k(p) = (k - 7) - μ`. For mirrored phase `p' = 256 - p` (`μ' = 1 - μ`) and index `k'`, `x_{k'}(p') = (k' - 7) - (1 - μ) = (k' - 8) + μ`. Mirror symmetry requires `x_{k'}(p') = -x_k(p) = (7 - k) + μ`, yielding **`k' = 15 - k`** across all `16` taps (`k = 0 ↔ 15`, `k = 7 ↔ 8`). Because the symmetric Blackman-Harris window satisfies `w(1 - u) = w(u)` and `sinc(-z) = sinc(z)`, `raw[b][256 - p][15 - k] == raw[b][p][k]` identically for all `k ∈ [0, 15]`.
   6. Center-tap band trend at `p = 0`: `coeff[b][0][7]` within `±0.05` of `2.0 * f_c(b)` and strictly decreasing across `b = 0..4`.
 
 ### 2.3 Nearest-Phase Lookup & Rollover Carry (Reconciled With Parent Design)
@@ -129,11 +131,20 @@ Using `eff_i1` (after nearest-phase rollover carry) and signed `rel = static_cas
 
 **Separate metrics:** Reconstruction error (`phase_increment <= 1.0`) and anti-alias rejection (`phase_increment > 1.0`) MUST be measured and reported independently.
 
-### 5.1 FFT Methodology
-- **Output count:** `N_out = 4,096` frames @ `48,000 Hz` (`Δf = 11.71875 Hz/bin`).
-- **Source asset:** Mono `48,000 Hz` float32 WAV, `N_src = 8,192` frames, peak amplitude `0.80`, looped `[0, 8,192)`.
-- **Analysis window (test harness only):** 4-term Blackman-Harris window applied before radix-2 FFT to suppress spectral leakage on non-integer pitch ratios.
-- **Peak measurement:** Magnitude peak within `±3` bins of the target frequency bin.
+### 5.1 FFT Methodology & Consistent Estimator
+- **Source sine generation:** Mono `48,000 Hz` float32 WAV, `N_src = 8,192` frames, amplitude `A_src = 0.80`, initial phase `φ_0 = 0.0`:
+  `x[n] = static_cast<float>(0.80 * std::sin(2.0 * std::numbers::pi * f_src * static_cast<double>(n) / 48000.0))`
+  Looped over `[0, 8,192)` with `gain_db = 0.0`, `pan = 0.0` (mono center gain `√0.5`).
+- **Output count & frequency resolution:** `N_out = 4,096` frames @ `48,000 Hz` (`Δf = 48,000 / 4,096 = 11.71875 Hz/bin`).
+- **Coherent vs non-coherent cases:**
+  - Coherent (exact integer cycles in `4,096` frames): `18,000 Hz` (`1,536.0` cycles), `12,000 Hz` (`1,024.0` cycles).
+  - Non-coherent (fractional cycles in `4,096` frames): `16,000 Hz` (`1,365.33` cycles), `8,000 Hz` (`682.67` cycles), and `1,000 Hz` reference (`85.33` cycles).
+- **Analysis window & coherent-gain correction (test harness only):** Apply a 4-term Blackman-Harris analysis window `w_a[n]` (`CG = (1 / N_out) * Σ w_a[n] ≈ 0.35875`; energy norm `E_w = Σ w_a[n]^2`) prior to the radix-2 FFT.
+- **Consistent tone-amplitude estimator (identical for alias & reference tones, scalloping-free):**
+  For target frequency bin `k_t = round(f_target / Δf)`, sum power across `±3` bins (full BH mainlobe):
+  `P_tone = Σ_{k = k_t - 3}^{k_t + 3} |X[k]|^2`
+  `A_tone = sqrt(P_tone / E_w)`
+  `alias_dBc = 20 * log10(A_alias / A_ref) = 10 * log10(P_alias / P_ref)`.
 
 ### 5.2 Exact Alias-Rejection Matrix (`f_out_nyq = 24,000 Hz`)
 
@@ -148,11 +159,18 @@ Using `eff_i1` (after nearest-phase rollover carry) and signed `rel = static_cas
 - **Metric:** `alias_dBc = 20 * log10(alias_peak / ref_in_band_peak)`.
 - **Initial threshold:** Require `WindowedSinc16` to achieve **at least `12 dB` greater alias rejection** than both `Linear` and `CubicHermite4` across `{1.5×, 2.0×, 3.0×, 4.0×}`. Publish actual measured `dBc` values for all 3 modes (do not assume theoretical `-92 dB`).
 
-### 5.3 Passband Coverage Across Every Band & Transition
-- Measure gain (`dB` relative to `100 Hz` reference) across every supported band (`1.0×, 1.5×, 2.0×, 3.0×, 4.0×`) AND immediately below/above each transition:
-  `{0.999, 1.000, 1.001, 1.499, 1.500, 1.501, 1.999, 2.000, 2.001, 2.999, 3.000, 3.001, 3.999, 4.000, 4.001}`.
-- Report measured **passband ripple** (`max_dB - min_dB` up to `0.7 * f_c * f_out / inc`) and **attenuation** at `0.5 * f_c`, `0.8 * f_c`, `1.0 * f_c`, and `1.2 * f_c`.
-- Initial passband threshold: ripple `<= 1.0 dB` inside `[100 Hz, 0.7 * f_c * f_src / inc]` for each band.
+### 5.3 Passband Coverage & Quantitative Band-Transition Protocol
+- **Deterministic passband frequency points:** For each supported band `inc ∈ {1.0, 1.5, 2.0, 3.0, 4.0}`, evaluate output frequencies `f_out ∈ {100, 250, 500, 1000, 2000, 4000, 6000, 8000, 10000, 12000, 14000, 16000, 18000, 20000} Hz` (for `f_out < 24,000 Hz`) using source tone `f_src = f_out / inc` (`A_src = 0.80`, `φ_0 = 0.0`, `N_src = 8,192`, `N_out = 4,096`).
+- **Measurement procedure:** Compute `A(inc, f_out)` with the identical Parseval windowed energy estimator from Section 5.1 (isolating filter magnitude response from FFT leakage; distinct from time-domain interpolation error).
+  - `gain_dB(inc, f_out) = 20 * log10(A(inc, f_out) / A(inc, 100))`
+  - **Passband ripple:** `max(gain_dB) - min(gain_dB)` across `f_out ∈ [100 Hz, 0.7 * f_c(b) * 48000 / inc]` (initial gate: `<= 1.0 dB`).
+  - **Transition attenuation:** Report `gain_dB` at `0.5, 0.8, 1.0, 1.2 × (f_c(b) * 48000 / inc)`.
+- **Quantitative band-transition comparison (below vs above every threshold):**
+  Pairs tested: `{(0.999, 1.001), (1.499, 1.501), (1.999, 2.001), (2.999, 3.001), (3.999, 4.001)}` using **identical** source assets (`f_src ∈ {1000, 4000, 6000, 10000} Hz`, `A_src = 0.80`, `φ_0 = 0.0`, `gain_db = 0.0`, `N_out = 4,096`).
+  - Measure and publish `Δgain_dB = gain_dB(inc_above) - gain_dB(inc_below)` for every `(pair, f_src)`.
+  - **Acceptance limits:**
+    - In-band tones well below the higher band's corner (`f_src <= 0.5 * f_c(b+1) * 48000`): **`|Δgain_dB| <= 0.5 dB`**.
+    - Upper-band tones between the two bands' corners (`f_src ∈ [0.8 * f_c(b+1), 1.0 * f_c(b)] * 48000`): negative attenuation step (`Δgain_dB < 0`) is expected from immutable band quantization and **must be measured, published, and reviewed** (never hidden).
 
 ### 5.4 Other Required Tests
 - Phase lookup boundary & rollover carry cases (Section 2.3).
