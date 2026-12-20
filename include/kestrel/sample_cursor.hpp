@@ -30,7 +30,38 @@ enum class PlaybackErrorCode : std::uint8_t {
     NonFiniteOutput,
     InvalidInterpolationMode,
     MissingResamplerTable,
+    InvalidVelocityCurve,
+    InvalidVelocity,
 };
+
+inline constexpr float kMinVelocityGamma = 0.1F;
+inline constexpr float kMaxVelocityGamma = 4.0F;
+inline constexpr float kDefaultVelocityGamma = 1.0F;
+
+enum class VelocityCurve : std::uint8_t {
+    Bypass = 0,
+    Linear = 1,
+    Power = 2,
+};
+
+struct VelocityCurveConfig final {
+    VelocityCurve curve{VelocityCurve::Bypass};
+    float gamma{kDefaultVelocityGamma};
+};
+
+/// Validates VelocityCurveConfig (enum value, finite gamma in [0.1F, 4.0F]).
+/// Allocation-free, lock-free, and noexcept.
+[[nodiscard]] PlaybackErrorCode validate_velocity_curve_config(
+    const VelocityCurveConfig& config) noexcept;
+
+/// Validates VelocityCurveConfig and midi_velocity in [1, 127], then computes linear
+/// velocity gain in (0.0, 1.0]. For VelocityCurve::Bypass, always returns 1.0F for
+/// valid midi_velocity and valid config. Assigns out_gain only on success.
+/// Allocation-free, lock-free, and noexcept.
+[[nodiscard]] PlaybackErrorCode evaluate_velocity_gain(
+    std::uint8_t midi_velocity,
+    const VelocityCurveConfig& config,
+    float& out_gain) noexcept;
 
 /// Per-voice sample cursor matching KSE-005 v14 Section 6.1 layout.
 /// Exact size is 48 bytes on 64-bit targets.
@@ -54,7 +85,8 @@ static_assert(
 [[nodiscard]] PlaybackErrorCode initialize_sample_cursor(
     SampleCursor& cursor,
     const VoiceSnapshot& snapshot,
-    const SampleBank& bank) noexcept;
+    const SampleBank& bank,
+    const VelocityCurveConfig& velocity_config = {}) noexcept;
 
 /// Renders all active VoiceEngine slots for out_left.size() frames at the fixed
 /// 48 kHz offline output contract, accumulating into out_left/out_right in
@@ -69,6 +101,7 @@ static_assert(
     std::span<float> out_left,
     std::span<float> out_right,
     InterpolationMode interpolation_mode = InterpolationMode::Linear,
-    const ResamplerTable* resampler_table = nullptr) noexcept;
+    const ResamplerTable* resampler_table = nullptr,
+    const VelocityCurveConfig& velocity_config = {}) noexcept;
 
 } // namespace kestrel

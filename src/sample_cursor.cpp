@@ -226,14 +226,70 @@ void compute_loop_hermite_taps(
 
 } // namespace
 
+PlaybackErrorCode validate_velocity_curve_config(
+    const VelocityCurveConfig& config) noexcept {
+    if (config.curve != VelocityCurve::Bypass &&
+        config.curve != VelocityCurve::Linear &&
+        config.curve != VelocityCurve::Power) {
+        return PlaybackErrorCode::InvalidVelocityCurve;
+    }
+    if (!std::isfinite(config.gamma) ||
+        config.gamma < kMinVelocityGamma ||
+        config.gamma > kMaxVelocityGamma) {
+        return PlaybackErrorCode::InvalidVelocityCurve;
+    }
+    return PlaybackErrorCode::None;
+}
+
+PlaybackErrorCode evaluate_velocity_gain(
+    const std::uint8_t midi_velocity,
+    const VelocityCurveConfig& config,
+    float& out_gain) noexcept {
+    const PlaybackErrorCode cfg_err = validate_velocity_curve_config(config);
+    if (cfg_err != PlaybackErrorCode::None) {
+        return cfg_err;
+    }
+    if (midi_velocity == 0U || midi_velocity > 127U) {
+        return PlaybackErrorCode::InvalidVelocity;
+    }
+
+    float gain = 1.0F;
+    if (config.curve == VelocityCurve::Bypass) {
+        gain = 1.0F;
+    } else {
+        const double v = static_cast<double>(midi_velocity) / 127.0;
+        const double evaluated =
+            (config.curve == VelocityCurve::Linear)
+                ? v
+                : std::pow(v, static_cast<double>(config.gamma));
+        if (!std::isfinite(evaluated)) {
+            return PlaybackErrorCode::InvalidVelocityCurve;
+        }
+        gain = static_cast<float>(evaluated);
+    }
+
+    out_gain = gain;
+    return PlaybackErrorCode::None;
+}
+
 PlaybackErrorCode initialize_sample_cursor(
     SampleCursor& cursor,
     const VoiceSnapshot& snapshot,
-    const SampleBank& bank) noexcept {
+    const SampleBank& bank,
+    const VelocityCurveConfig& velocity_config) noexcept {
     cursor = SampleCursor{};
+
+    const PlaybackErrorCode vel_cfg_err = validate_velocity_curve_config(velocity_config);
+    if (vel_cfg_err != PlaybackErrorCode::None) {
+        return vel_cfg_err;
+    }
 
     if (!snapshot.active || snapshot.voice_id == 0U) {
         return PlaybackErrorCode::InvalidCursorState;
+    }
+
+    if (snapshot.note_on_velocity == 0U || snapshot.note_on_velocity > 127U) {
+        return PlaybackErrorCode::InvalidVelocity;
     }
 
     const ZoneAssetBinding* binding = bank.zone_binding(snapshot.zone.zone_index);
@@ -256,8 +312,29 @@ PlaybackErrorCode initialize_sample_cursor(
         (static_cast<double>(asset->sample_rate) /
          static_cast<double>(kOfflineOutputSampleRate)) *
         std::exp2(semitones / 12.0);
-    const float linear_gain = std::pow(
-        10.0F, (snapshot.zone.zone_gain_db + snapshot.zone.group_gain_db) / 20.0F);
+
+    // Exact F-07 precision contract:
+    // Bypass preserves the exact legacy float expression with no extra arithmetic.
+    // Linear/Power combine base_gain and velocity_gain in double and narrow once to float.
+    float linear_gain = 0.0F;
+    if (velocity_config.curve == VelocityCurve::Bypass) {
+        linear_gain = std::pow(
+            10.0F, (snapshot.zone.zone_gain_db + snapshot.zone.group_gain_db) / 20.0F);
+    } else {
+        float velocity_gain = 1.0F;
+        const PlaybackErrorCode vel_err =
+            evaluate_velocity_gain(snapshot.note_on_velocity, velocity_config, velocity_gain);
+        if (vel_err != PlaybackErrorCode::None) {
+            return vel_err;
+        }
+        const double base_gain = std::pow(
+            10.0,
+            (static_cast<double>(snapshot.zone.zone_gain_db) +
+             static_cast<double>(snapshot.zone.group_gain_db)) / 20.0);
+        const double combined_gain = base_gain * static_cast<double>(velocity_gain);
+        linear_gain = static_cast<float>(combined_gain);
+    }
+
     const float raw_pan = snapshot.zone.zone_pan + snapshot.zone.group_pan;
 
     if (!std::isfinite(position_frames) || !std::isfinite(phase_increment) ||
@@ -283,7 +360,14 @@ PlaybackErrorCode render_active_voices_block(
     const std::span<float> out_left,
     const std::span<float> out_right,
     const InterpolationMode interpolation_mode,
-    const ResamplerTable* const resampler_table) noexcept {
+    const ResamplerTable* const resampler_table,
+    const VelocityCurveConfig& velocity_config) noexcept {
+    // Unconditional entry validation before clearing outputs, mutating cursors,
+    // or returning early for zero frames / zero active voices.
+    const PlaybackErrorCode vel_cfg_err = validate_velocity_curve_config(velocity_config);
+    if (vel_cfg_err != PlaybackErrorCode::None) {
+        return vel_cfg_err;
+    }
     if (!is_valid_interpolation_mode(interpolation_mode)) {
         return PlaybackErrorCode::InvalidInterpolationMode;
     }
@@ -330,7 +414,7 @@ PlaybackErrorCode render_active_voices_block(
                 return PlaybackErrorCode::InvalidCursorState;
             }
             const PlaybackErrorCode init_err =
-                initialize_sample_cursor(cursor, *snapshot, bank);
+                initialize_sample_cursor(cursor, *snapshot, bank, velocity_config);
             if (init_err != PlaybackErrorCode::None) {
                 return init_err;
             }

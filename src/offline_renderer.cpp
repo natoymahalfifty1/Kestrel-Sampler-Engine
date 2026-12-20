@@ -62,6 +62,11 @@ namespace {
             RenderErrorCode::InvalidConfig,
             "interpolation_mode must be Linear, CubicHermite4, or WindowedSinc32");
     }
+    if (validate_velocity_curve_config(config.velocity_config) != PlaybackErrorCode::None) {
+        return make_render_error(
+            RenderErrorCode::InvalidConfig,
+            "velocity_config must have valid curve and finite gamma in [0.1, 4.0]");
+    }
     return RenderError{};
 }
 
@@ -308,7 +313,7 @@ template <typename EmitFn>
 
         const PlaybackErrorCode pb_err = render_active_voices_block(
             engine, samples, cursors, env_span, left_span, right_span,
-            config.interpolation_mode, resampler_table.get());
+            config.interpolation_mode, resampler_table.get(), config.velocity_config);
         if (pb_err != PlaybackErrorCode::None) {
             if (pb_err == PlaybackErrorCode::NonFiniteOutput ||
                 pb_err == PlaybackErrorCode::NonFiniteSample) {
