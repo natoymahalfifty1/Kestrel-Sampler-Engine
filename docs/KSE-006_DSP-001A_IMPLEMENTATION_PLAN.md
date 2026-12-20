@@ -1,0 +1,218 @@
+# KSE-006 DSP-001a — Implementation Plan (`Linear` + `CubicHermite4`)
+
+**Status:** `PLANNING ONLY — Awaiting Independent Review & Implementation Authorization`
+**Repository:** `natoymahalfifty1/Kestrel-Sampler-Engine`
+**Verified base branch / commit:** `main` @ `4f94f23050f2cb9df4d6aef5f5db50cb1bcd5350`
+**Parent accepted design:** `docs/KSE-006_PLAYBACK_QUALITY_DSP_PLAN.md` (`4f94f23050f2cb9df4d6aef5f5db50cb1bcd5350`)
+**Scope restriction:** Strictly planning documentation. Zero C++, test, CMake, CI, or `ROADMAP.md` changes. No `DSP-001b` / `WindowedSinc16` work. No implementation PR or merge.
+
+---
+
+## 1. Objective & Scope
+
+`DSP-001a` introduces explicit interpolation-mode selection inside the portable playback core (`sample_cursor`) and offline renderer (`offline_renderer`):
+
+- **`InterpolationMode::Linear`** (default): preserves **100% bit-exact** KSE-005 playback behavior and all 24 golden reference WAV hashes.
+- **`InterpolationMode::CubicHermite4`**: 4-point Catmull-Rom / cubic Hermite interpolation with zero heap tables, improved reconstruction smoothness, and bounded loop/edge tap indexing.
+
+> **Important technical boundary (per accepted KSE-006 plan Section 4):** `CubicHermite4` improves reconstruction smoothness and passband flatness relative to linear interpolation, **but is NOT by itself a sufficient anti-aliasing solution for `phase_increment > 1.0`**. True anti-aliasing belongs to `DSP-001b` (`WindowedSinc16` with immutable cutoff-band tables).
+
+---
+
+## 2. Exact Technical Specification
+
+### 2.1 `InterpolationMode` Definition & Placement
+
+Place in `include/kestrel/sample_cursor.hpp` (inside `namespace kestrel`):
+
+```cpp
+enum class InterpolationMode : std::uint8_t {
+    Linear = 0,
+    CubicHermite4 = 1,
+};
+```
+
+- `Linear` is enumerator `0`, guaranteeing zero-initialized structs default to `InterpolationMode::Linear`.
+- Do **not** add `WindowedSinc16` yet (deferred to `DSP-001b` so the enum never exposes an unimplemented mode).
+
+### 2.2 Public API Changes (Backward-Compatible)
+
+1. **`include/kestrel/sample_cursor.hpp`:**
+   - Keep `SampleCursor` **completely unchanged** (exact `sizeof == 48` bytes on 64-bit targets, `static_assert` preserved).
+   - Add a defaulted trailing parameter to `render_active_voices_block()`:
+     ```cpp
+     [[nodiscard]] PlaybackErrorCode render_active_voices_block(
+         VoiceEngine& engine,
+         const SampleBank& bank,
+         std::span<SampleCursor> cursors,
+         std::span<float> envelope_scratch,
+         std::span<float> out_left,
+         std::span<float> out_right,
+         InterpolationMode interpolation_mode = InterpolationMode::Linear) noexcept;
+     ```
+   - All existing 6-argument call sites remain source-compatible and default to `InterpolationMode::Linear`.
+2. **`include/kestrel/offline_renderer.hpp`:**
+   - Add field to `OfflineRenderConfig`:
+     ```cpp
+     InterpolationMode interpolation_mode{InterpolationMode::Linear};
+     ```
+   - Validate enum value in `validate_config()` (`src/offline_renderer.cpp:30-58`): reject any value other than `Linear` or `CubicHermite4` with `RenderErrorCode::InvalidConfig` (never silently fall back to `Linear`).
+   - Pass `config.interpolation_mode` at the existing call site in `src/offline_renderer.cpp:293-294`.
+
+### 2.3 Exact `CubicHermite4` Formula & Tap Ordering
+
+For fractional cursor position `pos` with integer index `i1 = static_cast<std::size_t>(pos)` and fractional offset `t = pos - static_cast<double>(i1)` (`t ∈ [0.0, 1.0)`), gather four source samples in ascending temporal order:
+
+- `y0 = x[i0]` (one frame before `i1`)
+- `y1 = x[i1]` (floor frame)
+- `y2 = x[i2]` (one frame after `i1`)
+- `y3 = x[i3]` (two frames after `i1`)
+
+Check `std::isfinite()` on all four taps (`y0..y3`); return `PlaybackErrorCode::NonFiniteSample` if any tap is non-finite.
+
+Promote to `double` and evaluate the standard 4-point Catmull-Rom / cubic Hermite polynomial (Horner form):
+
+```cpp
+const double c0 = y1;
+const double c1 = 0.5 * (y2 - y0);
+const double c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+const double c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+const double interpolated = ((c3 * t + c2) * t + c1) * t + c0;
+out_sample = static_cast<float>(interpolated);
+return std::isfinite(out_sample);
+```
+
+Properties:
+- At `t = 0.0`: returns exact `y1` (within floating-point identity).
+- At `t → 1.0⁻`: approaches `y2` with continuous first derivative across frame boundaries.
+- Constant DC input (`y0 = y1 = y2 = y3 = C`): returns exact `C` (note: `c1 = 0`, `c2 = 0`, `c3 = 0`).
+- Linear ramp (`y_k = a + b*k`): reproduces exact `a + b*(1 + t)`.
+- Matches existing `lerp_channel_sample()` precision policy: compute in `double`, narrow to `float`, verify `std::isfinite(out_sample)`.
+
+### 2.4 Boundary & Loop-Wrapping Behavior
+
+Let `start = static_cast<std::size_t>(binding->sample_start)`, `end = static_cast<std::size_t>(binding->effective_end)` (`start < end <= asset->frame_count`), `lstart = static_cast<std::size_t>(binding->loop_start_frame)`, `lend = static_cast<std::size_t>(binding->loop_end_frame)` (`lstart < lend <= asset->frame_count`), `llen = lend - lstart`.
+
+1. **Looped playback (`binding->loop_enabled == true`):**
+   - Wrap `pos` identically to KSE-005 (`pos = loop_start + std::fmod(pos - loop_start, loop_len)` with guard clamp if rounding produces `pos >= loop_end || pos < loop_start`).
+   - Compute `i1 = static_cast<std::size_t>(pos)` (`lstart <= i1 < lend`), `offset = i1 - lstart`.
+   - Wrap all four taps strictly inside `[lstart, lend)` using unsigned modulo arithmetic (no signed underflow):
+     - `i0 = lstart + ((offset + llen - 1U) % llen)`
+     - `i1 = lstart + offset`
+     - `i2 = lstart + ((offset + 1U) % llen)`
+     - `i3 = lstart + ((offset + 2U) % llen)`
+   - **Special short-loop verification:**
+     - `llen == 1`: `i0 = i1 = i2 = i3 = lstart` → outputs constant `x[lstart]` (no division by zero, no OOB).
+     - `llen == 2`: `i0 = lstart + ((offset + 1) % 2)`, `i2 = i0`, `i3 = i1` (symmetric wrap, exact bounds).
+     - `llen == 3`: `(offset + 2) % 3`, `offset`, `(offset + 1) % 3`, `(offset + 2) % 3` (all strictly in `[lstart, lend)`).
+2. **Non-looping playback (`binding->loop_enabled == false`):**
+   - Active while `pos < effective_end`; `i1` satisfies `start <= i1 < end`.
+   - Edge-clamp all four taps strictly inside `[start, end)` (matching KSE-005's non-loop hold-last-sample policy):
+     - `i0 = (i1 > start) ? (i1 - 1U) : start`
+     - `i1 = i1`
+     - `i2 = (i1 + 1U < end) ? (i1 + 1U) : (end - 1U)`
+     - `i3 = (i1 + 2U < end) ? (i1 + 2U) : (end - 1U)`
+   - **Important:** When `sample_start > 0`, `i0` clamps to `sample_start` (never reads frames before `sample_start`). When `i1` is near `effective_end`, `i2`/`i3` clamp to `effective_end - 1` (never reads past `effective_end`).
+   - Advance `pos += cursor.phase_increment`; clamp `if (pos > effective_end) pos = effective_end;`.
+
+### 2.5 Determinism, Error Handling & Real-Time Safety
+
+- Check invalid `interpolation_mode` once at the top of `render_active_voices_block()` (returning `PlaybackErrorCode::InvalidCursorState` or a new explicit enum value? — **note:** prefer adding `PlaybackErrorCode::InvalidInterpolationMode` or reusing `InvalidCursorState`; see Section 2.6).
+- **Zero heap allocations**, **zero mutexes**, **zero file I/O**, **no global mutable state**, strictly `noexcept`.
+- For `InterpolationMode::Linear`, execute the **exact existing `lerp_channel_sample()` code path untouched**, guaranteeing bit-exact KSE-005 outputs across MSVC, GCC, and Clang.
+- Loop wrap uses `std::fmod` identically to KSE-005.
+- `SampleCursor` layout and `static_assert(sizeof(std::size_t) != 8U || sizeof(SampleCursor) == 48U)` remain untouched.
+
+### 2.6 Technical Uncertainties Identified Before Implementation
+
+1. **Error code for invalid `InterpolationMode` passed directly to `render_active_voices_block()`:** Decide whether to add `PlaybackErrorCode::InvalidInterpolationMode` (tiny additive enum change) or reuse `PlaybackErrorCode::InvalidCursorState`. Recommendation: add `PlaybackErrorCode::InvalidInterpolationMode` for explicit diagnostics (no impact on existing callers).
+2. **`sample_start` vs `loop_start_frame` pre-loop region:** KSE-005's loop wrap in `src/sample_cursor.cpp:243-256` wraps only once `pos >= loop_end`. If `sample_start < loop_start_frame` and `pos` is inside `[sample_start, loop_start_frame)`, the formula `(i1 - lstart)` would underflow if used blindly! **Resolution:** in looped mode, only use modulo loop wrapping when `i1 >= lstart && i1 < lend`; if `i1 < lstart`, fall back to non-loop edge-clamping inside `[start, end)` (never underflow).
+3. **Overshoot / ringing on step discontinuities:** Cubic Hermite is not monotonicity-preserving and can slightly overshoot `±1.0F` near sharp transients (e.g., `G01` impulse). Expected mathematically; existing no-clamping float32 policy preserves these values faithfully.
+
+---
+
+## 3. Exact File-Level Change Plan
+
+### Files to Modify (4 files)
+
+| File | Intended Change | Why Necessary |
+|---|---|---|
+| `include/kestrel/sample_cursor.hpp` | Add `enum class InterpolationMode : std::uint8_t { Linear = 0, CubicHermite4 = 1 };`, optional `PlaybackErrorCode::InvalidInterpolationMode`, and defaulted trailing `interpolation_mode` parameter on `render_active_voices_block()`. Keep `SampleCursor` 48 bytes. | Exposes explicit, backward-compatible interpolation selection. |
+| `src/sample_cursor.cpp` | Validate `interpolation_mode`; add `hermite4_channel_sample()` and safe unsigned index helpers for looped & non-looped 4-tap reads (handling `i1 < lstart` safely); keep `Linear` path untouched. | Implements `CubicHermite4` without altering `Linear` or `SampleCursor`. |
+| `include/kestrel/offline_renderer.hpp` | Add `InterpolationMode interpolation_mode{InterpolationMode::Linear};` to `OfflineRenderConfig`. | Enables offline renderer selection with safe `Linear` default. |
+| `src/offline_renderer.cpp` | Validate `config.interpolation_mode` in `validate_config()`; pass it to `render_active_voices_block()`. | Ensures invalid modes are rejected cleanly and chosen mode flows through the render loop. |
+| `tests/sample_cursor_tests.cpp` | Add unit tests for `CubicHermite4`, boundaries, short loops, `i1 < lstart`, invalid mode, `SampleCursor` size assertion check, and `ScopedNoAllocations` zero-alloc check for both modes. | Verifies correctness and RT safety. |
+| `tests/offline_renderer_tests.cpp` *(optional minimal test)* | Verify `OfflineRenderConfig::interpolation_mode` default (`Linear`), `CubicHermite4` selection, and invalid-enum rejection (`InvalidConfig`). | Covers end-to-end config forwarding. |
+
+*(6 files total if adding the focused offline renderer config test; 5 files minimum.)*
+
+### Files That MUST Remain Untouched
+
+- `tests/golden_reference_tests.cpp` (all 24 KSE-005 golden WAVs & hashes stay 100% intact)
+- `tests/extended_listening_tests.cpp` (all 11 extended listening WAVs stay 100% intact)
+- `include/kestrel/voice_engine.hpp` & `src/voice_engine.cpp`
+- `include/kestrel/sample_bank.hpp` & `src/sample_bank.cpp`
+- `include/kestrel/instrument_manifest.hpp` & `src/instrument_manifest.cpp`
+- `include/kestrel/zone_selector.hpp` & `src/zone_selector.cpp`
+- `include/kestrel/audio_analysis.hpp` & `src/audio_analysis.cpp`
+- `include/kestrel/wav_reader.hpp`, `src/wav_reader.cpp`, `include/kestrel/wav_writer.hpp`, `src/wav_writer.cpp`
+- `CMakeLists.txt` (no new target required for correctness tests)
+- `.github/workflows/ci.yml`
+
+---
+
+## 4. Test & Verification Plan
+
+### 4.1 Correctness Tests (CTest — Strictly Deterministic, Zero Timing Gates)
+
+1. **Bit-exact `Linear` regression:** All 15 existing CTest suites pass, including `kestrel_golden_reference_tests` verifying all 24 WAVs (`69,712` frames, `559,040` bytes) and unchanged `golden_manifest.json` SHA-256 (`972BB8234068145467753852DA158278AEFCBF9BE286DAACEFB275AFF0E0A721`).
+2. **`CubicHermite4` DC & linear-ramp exactness:** Constant DC reproduces exact `C`; linear ramp reproduces exact `a + b*(1 + t)` within `1e-5`.
+3. **`CubicHermite4` impulse response:** Verify exact 4-tap Catmull-Rom impulse kernel shape at `t = 0.0, 0.25, 0.5, 0.75` including expected slight overshoot.
+4. **Sine-wave reconstruction:** Compare `Linear` vs `CubicHermite4` reconstruction error (RMS/max error in `dB`) on a band-limited sine at `phase_increment = 0.5×, 1.0×` and fractional offsets (verify `CubicHermite4` achieves strictly lower reconstruction error than `Linear` at `0.5×` / fractional step).
+5. **Loop-boundary tests:** Lengths `1`, `2`, `3`, and `128`, plus pre-loop `sample_start < loop_start_frame` case (assert zero OOB, finite output, expected wrap symmetry).
+6. **Non-looping boundary tests:** `sample_start > 0`, frames near `effective_end - 1`, `frame_count = 1, 2, 3`, and clamping without reading outside `[sample_start, effective_end)`.
+7. **Fractional cursor & sample-rate/pitch-ratio tests:** Non-integer `phase_increment` values (e.g., `44100/48000`, `1.25×`, `+7 st`, `+12 st`) and non-finite tap rejection (`PlaybackErrorCode::NonFiniteSample`).
+8. **Invalid enum rejection:** Out-of-range cast `static_cast<InterpolationMode>(255)` rejected explicitly by both `render_active_voices_block()` and `OfflineRenderConfig` validation.
+9. **Zero-allocation real-time verification:** Run both `Linear` and `CubicHermite4` inside `ScopedNoAllocations` (in `tests/sample_cursor_tests.cpp`) and assert `g_allocation_count == 0`.
+10. **`SampleCursor` layout assertion:** Existing `static_assert(sizeof(std::size_t) != 8U || sizeof(SampleCursor) == 48U)` passes unchanged.
+
+### 4.2 Build & CI Requirements
+
+- Clean Windows Release configure/build/CTest with `MSVC 19.51.36256.0`, `/W4 /WX /permissive-`, `0` project warnings, `15/15` CTest suites passing.
+- Linux GitHub Actions CI (`-Wall -Wextra -Wpedantic -Werror`, `Release`), `15/15` CTest suites passing, artifact `golden_manifest.json` hash unchanged.
+
+---
+
+## 5. Performance Evaluation Plan (Separate From CTest)
+
+Executed outside CTest via a standalone scratch benchmark program compiled in `Release` mode (no timing pass/fail gates inside CTest):
+
+- **Modes compared:** `Linear` vs `CubicHermite4`
+- **Active voice counts:** `1`, `16`, `64` voices
+- **Output sample rate:** `48,000 Hz`
+- **Block sizes:** `64`, `128`, `512` frames
+- **Required recorded metadata:** exact compiler version, build configuration (`Release`), optimization/warning flags, OS/CPU description
+- **Reported metrics:** `ns/frame/voice` and `RTF` (`render_wall_time / audio_duration`)
+- **Warmup:** discard warmup iterations before timing; report median of multiple runs.
+
+---
+
+## 6. Acceptance Gates & Regression Risks
+
+### Measurable Acceptance Gates
+- `Linear` mode produces **bit-exact** output matching all 24 KSE-005 golden WAVs (`0` LSB diff).
+- `CubicHermite4` achieves strictly lower sine reconstruction error than `Linear` at fractional `phase_increment <= 1.0`.
+- All boundary/short-loop/non-loop/`i1 < lstart`/invalid-enum/non-finite tests pass.
+- `0` dynamic allocations during `render_active_voices_block()` for both modes.
+- `sizeof(SampleCursor) == 48` on 64-bit targets preserved.
+- Clean Windows Release + Linux CI green (`15/15` suites, `0` warnings).
+- Separate performance comparison report recorded with all required metadata.
+
+### Possible Regression Risks
+1. **Unsigned underflow when `sample_start < loop_start_frame`:** Mitigated by explicit `i1 < lstart` fallback to non-loop clamped indexing.
+2. **Accidental change to `Linear` floating-point rounding:** Mitigated by keeping `lerp_channel_sample()` untouched and branching cleanly by `interpolation_mode`.
+3. **Misinterpreting `CubicHermite4` as anti-aliasing:** Mitigated by documenting clearly that `phase_increment > 1.0` still requires `DSP-001b` (`WindowedSinc16`).
+
+---
+
+**Workflow gate:** Planning artifact ONLY. Do not begin `DSP-001a` implementation until independent ChatGPT review and separate explicit user authorization.
