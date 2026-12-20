@@ -42,8 +42,22 @@ For each band `b ∈ [0, 4]` (`B_b ∈ {1.0, 1.5, 2.0, 3.0, 4.0}`):
 - Normalized cutoff (cycles / source sample):
   `f_c(b) = min(0.45, 0.45 / max(1.0, B_b))` ⇒ `{0.4500, 0.3000, 0.2250, 0.1500, 0.1125}`.
 - Modified Bessel function of the first kind, order `0` (off-RT convergent power series in `double`):
-  `I_0(z) = Σ_{m=0}^{39} (((z / 2)^m) / m!)^2`
-  computed iteratively (`term *= (z*z*0.25) / (m*m)`, early exit when `term < 1e-16 * sum`).
+  ```cpp
+  double bessel_i0(const double z) noexcept {
+      double sum = 1.0;
+      double term = 1.0;
+      const double y = z * z * 0.25;
+      for (int m = 1; m <= 39; ++m) {
+          term *= y / (static_cast<double>(m) * static_cast<double>(m));
+          sum += term;
+          if (term < 1e-16 * sum) {
+              break;
+          }
+      }
+      return sum;
+  }
+  ```
+  - Initializes `term = 1.0` and `sum = 1.0`; iterates `m = 1..39`; early termination occurs only when `term < 1e-16 * sum`.
 - For each phase `p ∈ [0, 255]` (`μ = p / 256.0`) and tap `k ∈ [0, 31]`:
   - Signed tap offset relative to floor index `eff_i1`: **`rel_k = k - 15`** (`rel ∈ [-15, +16]`).
   - Distance from interpolation instant: **`x_k(μ) = rel_k - μ`** (`x ∈ [-15 - μ, +16 - μ]`).
@@ -86,10 +100,20 @@ if (phase >= kSincPhases) {
 ```
 Boundary tests: `frac = 0.0`, `(0.5/256) - 1e-6`, `(0.5/256) + 1e-6`, `255.0/256.0`, and `(255.5/256) + 1e-6` (interior & loop-wrap edge).
 
-### 2.4 Cutoff-Band Mapping & Memory Footprint
-- `f_out = f_src * phase_increment`
-- `f_src_cutoff(b) = f_c(b) * 48,000 Hz`
-- `f_out_cutoff(b, inc) = f_c(b) * 48,000 Hz * inc` *(equals `21,600 Hz` at every exact band ratio `inc = B_b`)*
+### 2.4 Deterministic Cutoff-Band Selection, Mapping & Memory Footprint
+
+**Deterministic band-selection rule (`noexcept`, O(1), zero dynamic generation):**
+- Select the smallest pre-built band ratio `B_b >= phase_increment` from `{1.0, 1.5, 2.0, 3.0, 4.0}`:
+  - `phase_increment <= 1.0` ⇒ Band `0` (`B_0 = 1.0×`, `f_c = 0.4500`)
+  - `1.0 < phase_increment <= 1.5` ⇒ Band `1` (`B_1 = 1.5×`, `f_c = 0.3000`)
+  - `1.5 < phase_increment <= 2.0` ⇒ Band `2` (`B_2 = 2.0×`, `f_c = 0.2250`)
+  - `2.0 < phase_increment <= 3.0` ⇒ Band `3` (`B_3 = 3.0×`, `f_c = 0.1500`)
+  - `3.0 < phase_increment <= 4.0` ⇒ Band `4` (`B_4 = 4.0×`, `f_c = 0.1125`)
+  - `phase_increment > 4.0` ⇒ **deterministically clamp to Band `4` (`4.0×`, `f_c = 0.1125`)** with zero allocation, no fallback to dynamic coefficient generation, and explicitly documented partial stopband attenuation above `4.0×`.
+- **Cutoff relationships:**
+  - `f_out = f_src * phase_increment`
+  - `f_src_cutoff(b) = f_c(b) * 48,000 Hz`
+  - `f_out_cutoff(b, inc) = f_c(b) * 48,000 Hz * inc` *(equals `21,600 Hz` at every exact band ratio `inc = B_b`)*
 
 | Transition | Band Step | `f_c` Step | `f_src_cutoff` Step | `f_out_cutoff` (`f_c * 48k * inc`) |
 |---|---|---:|---:|---:|
@@ -126,17 +150,66 @@ Using `eff_i1` (after nearest-phase rollover carry) and signed `rel = static_cas
 
 ---
 
-## 5. Reproducible Spectral & Acceptance Protocol
+## 5. Fully Reproducible Spectral & Acceptance Protocol
 
-- **Non-looping source:** Mono `48,000 Hz` float32, `N_src = 24,576` frames (`0.512 s`, `96 KiB`), `sample_start = 32`, `pos_0 = 32.0`, `A_src = 0.80`, `φ_0 = 0.0`, `gain_db = 0.0`, `pan = 0.0` (`√0.5`).
-  - At `5.0×` over `N_out = 4,096` frames: min tap `= 32 - 15 = 17 >= 0`; max tap `= 32 + 4,095 * 5.0 + 16 = 20,523 < 24,576`. Zero loop discontinuities and zero boundary clamping.
-- **Estimator:** Standard unnormalized radix-2 DFT + 4-term Blackman-Harris window + one-sided `±4`-bin Parseval energy estimator: `A_tone = 2.0 * sqrt(P_1sided / (N * E_w))`, self-validated to `<= 0.05 dB` on coherent and fractional bins.
-- **Alias rejection matrix (`N_out = 4,096`, `Δf = 11.71875 Hz/bin`):**
-  `1.5×` (`f_src = 20 kHz → 18 kHz` alias), `2.0×` (`16 kHz → 16 kHz`), `3.0×` (`12 kHz → 12 kHz`), `4.0×` (`10 kHz → 8 kHz`), `5.0×` clamped residual (`6 kHz → 18 kHz`).
-  - Gate: `WindowedSinc32` achieves **`>= 12 dB` greater alias rejection** than both `Linear` and `CubicHermite4` across `{1.5×, 2.0×, 3.0×, 4.0×}` (actual measured `dBc` published for all 3 modes).
-- **Passband ripple (original criterion RETAINED):** **`<= 1.0 dB`** across `f_out ∈ [100 Hz, 0.7 * f_c(b) * 48,000 * inc]` for **all 5 bands** `{1.0×, 1.5×, 2.0×, 3.0×, 4.0×}`.
-- **DC/Nyquist-safe band transitions (`[58.59 Hz, 23,941.41 Hz]`):** Identical audited table across `{(0.999, 1.001), (1.499, 1.501), (1.999, 2.001), (2.999, 3.001), (3.999, 4.001)}`, absolute `ΔA_dB(f_src) = 20 * log10(A_src(inc_above, f_src) / A_src(inc_below, f_src))`, `|ΔA_dB| <= 0.5 dB` in-band, `|ΔA_dB| <= 0.1 dB` on `3.999→4.001` clamp (`1, 4 kHz`).
-- **Boundaries & RT safety:** `128`-frame loop wrap (`127.5 → 0.0`), short loops `1, 2, 3`, non-loop `1, 2, 3`, Case A (`sample_start < loop_start_frame`), non-finite 32nd tap (`k = 31` → `NonFiniteSample`), `nullptr` table (`MissingResamplerTable`), `ScopedNoAllocations` zero-alloc check, and all `24` KSE-005 golden WAV hashes unchanged (`972BB8234068145467753852DA158278AEFCBF9BE286DAACEFB275AFF0E0A721`).
+### 5.1 Signal Generation, DFT Convention & Exact One-Sided Parseval Estimator
+1. **Source sine generation:** Mono `48,000 Hz` IEEE-754 float32 buffer (`loop_enabled = false`), **`N_src = 24,576` frames** (`0.512 s`, `96 KiB`), amplitude `A_src = 0.80`, initial phase `φ_0 = 0.0`:
+   `x[n] = static_cast<float>(0.80 * std::sin(2.0 * std::numbers::pi * f_src * static_cast<double>(n) / 48000.0))` for `n ∈ [0, 24,576)`.
+2. **Initial cursor & safety margins:** `sample_start = 32`, `pos_0 = 32.0`, `gain_db = 0.0`, `pan = 0.0` (mono center gain `√0.5`), `attack_ms = 0.0`, `sustain_level = 1.0`.
+3. **Output frame count & tap bounds:** **`N_out = 4,096` frames** @ `48,000 Hz` (`Δf = 48,000 / 4,096 = 11.71875 Hz/bin`). At max `phase_increment = 5.0×`: minimum tap `= 32 - 15 = 17 >= 0`; maximum tap `= 32 + 4,095 * 5.0 + 16 = 20,523 < 24,576`. Zero loop discontinuities and zero boundary clamping.
+4. **Output & alias folding formulas:**
+   `f_out = f_src * phase_increment`
+   `m = fmod(f_out, 48000.0)`
+   `f_fold(f_out) = (m > 24000.0) ? (48000.0 - m) : m`.
+5. **Unnormalized forward radix-2 DFT convention:**
+   `X[k] = Σ_{n=0}^{N-1} w_a[n] * y[n] * exp(-j * 2π * k * n / N)` for `N = 4,096`, `k ∈ [0, 4,095]`.
+6. **Analysis window (test harness only):** 4-term Blackman-Harris window with exact coefficients `a0 = 0.35875, a1 = 0.48829, a2 = 0.14128, a3 = 0.01168`:
+   `w_a[n] = a0 - a1*cos(2πn/N) + a2*cos(4πn/N) - a3*cos(6πn/N)`.
+7. **Window energy normalization:** `E_w = Σ_{n=0}^{N-1} (w_a[n] * w_a[n])`.
+8. **Exact one-sided Parseval tone-amplitude estimator:** For target frequency `f_target`, center bin `k_t = llround(f_target / Δf)`, clamp `[k_lo, k_hi] = [max(1, k_t - 4), min(N/2 - 1, k_t + 4)]`:
+   `P_1sided = Σ_{k = k_lo}^{k_hi} (Re(X[k])^2 + Im(X[k])^2)`
+   **`A_tone = 2.0 * sqrt(P_1sided / (N * E_w))`**.
+9. **Estimator self-validation:** Verify `|20 * log10(A_tone / A_true)| <= 0.05 dB` for `A_true = 0.80 * √0.5` at coherent bins (`1024.0, 1536.0`) and fractional bins (`85.333, 85.5, 682.667, 1365.333`).
+10. **Named measurement helpers:**
+    - `A_src(inc, f_src)`: `A_tone` measured at `f_fold(f_src * inc)` when rendering fixed source frequency `f_src` at step `inc`.
+    - `A_out(inc, f_out)`: `A_tone` measured at `f_out` when rendering source frequency `f_src = f_out / inc` at step `inc`.
+
+### 5.2 Alias-Rejection Matrix (`N_out = 4,096`, `Δf = 11.71875 Hz/bin`)
+- **Reference-tone measurement:** For each row's `inc`, render `f_ref_src = 1,000.0 / inc` and measure `A_ref = A_src(inc, f_ref_src)` at `f_target = 1,000.0 Hz` (bin `85.333`).
+- **Alias dBc calculation:** `alias_dBc = 20.0 * log10(A_alias / A_ref)` (floor `1e-12` on zero amplitude).
+
+| `inc` | Band | `f_src` (Hz) | `f_out` (Hz) | `f_fold` Alias (Hz / Bin) | Coherent? | `f_ref_src` (Hz) |
+|---:|---|---:|---:|---|---|---:|
+| `1.5×` | Band `1` | `20,000` | `30,000` | `18,000` (`1536.00`) | Yes | `666.67` |
+| `2.0×` | Band `2` | `16,000` | `32,000` | `16,000` (`1365.33`) | No | `500.00` |
+| `3.0×` | Band `3` | `12,000` | `36,000` | `12,000` (`1024.00`) | Yes | `333.33` |
+| `4.0×` | Band `4` | `10,000` | `40,000` | `8,000` (`682.67`) | No | `250.00` |
+| `5.0×` *(clamp)* | Band `4` | `6,000` | `30,000` | `18,000` (`1536.00`, residual) | Yes | `200.00` |
+
+- **Gate:** `WindowedSinc32` achieves **`>= 12 dB` greater alias rejection** than both `Linear` and `CubicHermite4` across `{1.5×, 2.0×, 3.0×, 4.0×}`. Actual measured `dBc` values published for all 3 modes.
+
+### 5.3 Passband Ripple & Audited Band-Transition Matrix
+- **Passband sweep points (per band `inc ∈ {1.0, 1.5, 2.0, 3.0, 4.0}`):**
+  `f_out ∈ {100, 250, 500, 1000, 2000, 4000, 6000, 8000, 10000, 12000, 14000, 16000, 18000, 20000} Hz` (`f_out <= 0.7 * f_c(b) * 48,000 * inc`).
+- **Exact passband ripple calculation:**
+  `gain_dB(inc, f_out) = 20.0 * log10(A_out(inc, f_out) / A_out(inc, 100.0))`
+  `ripple_dB(b) = max(gain_dB) - min(gain_dB)`.
+  **Original criterion retained:** **`ripple_dB(b) <= 1.0 dB`** across all 5 bands.
+- **Deterministic DC/Nyquist estimator-validity guard:** Both `f_fold(f_src * inc_below)` and `f_fold(f_src * inc_above)` must lie inside **`[58.59 Hz, 23,941.41 Hz]`** (`>= 5` bins from DC bin `0` and Nyquist bin `2048`).
+- **Absolute transition delta (no per-increment `100 Hz` renormalization):**
+  `ΔA_dB(f_src) = 20.0 * log10(A_src(inc_above, f_src) / A_src(inc_below, f_src))`.
+
+| Transition Pair | In-Band Acceptance (`\|ΔA_dB\| <= 0.5 dB`, or `<= 0.1 dB` clamp) | Upper-Band Attenuation (`ΔA_dB < 0`, measured & published) | Supplementary (Valid) | Excluded (DC/Nyquist Guard Violation) |
+|---|---|---|---|---|
+| `0.999 → 1.001` (`B0 → B1`) | `1, 4, 6 kHz` | `12, 16, 18 kHz` (`[11.52, 21.60] kHz`) | `8, 10 kHz` | None |
+| `1.499 → 1.501` (`B1 → B2`) | `1, 4 kHz` | `10, 12 kHz` (`[8.64, 14.40] kHz`) | `6, 8, 18 kHz` | `16 kHz` (`23,984.0 Hz`, Nyquist) |
+| `1.999 → 2.001` (`B2 → B3`) | `1 kHz` | `6, 8, 10 kHz` (`[5.76, 10.80] kHz`) | `4, 16, 18 kHz` | `12 kHz` (`23,988.0 Hz`, Nyquist) |
+| `2.999 → 3.001` (`B3 → B4`) | `1 kHz` | `6 kHz` (`[4.32, 7.20] kHz`) | `4, 10, 12, 18 kHz` | `8 kHz` (`23,992.0 Hz`, Nyquist), `16 kHz` (`16.0 Hz`, DC) |
+| `3.999 → 4.001` (`B4 → B4` clamp) | **`1, 4 kHz`** (`\|ΔA_dB\| <= 0.1 dB`) | N/A (same Band `4`) | `8, 10, 16 kHz` (`\|ΔA_dB\| <= 0.1 dB`) | `6 kHz` (`23,994.0 Hz`), `12 kHz` (`12.0 Hz`), `18 kHz` (`23,982.0 Hz`) |
+
+### 5.4 Boundaries, Compatibility & Real-Time Safety Tests
+- Table coefficient finiteness, DC normalization, phase-0 interior symmetry, half-phase full symmetry, cross-phase mirror symmetry (`k' = 31 - k`), and center-tap decreasing trend across bands.
+- `128`-frame loop wrap (`127.5 → 0.0`), short loops `1, 2, 3`, non-loop `1, 2, 3`, Case A (`sample_start < loop_start_frame`), non-finite 32nd tap (`k = 31` → `NonFiniteSample`), `nullptr` table (`MissingResamplerTable`), `ScopedNoAllocations` zero-alloc check, and all `24` KSE-005 golden WAV hashes unchanged (`972BB8234068145467753852DA158278AEFCBF9BE286DAACEFB275AFF0E0A721`).
 
 ---
 
