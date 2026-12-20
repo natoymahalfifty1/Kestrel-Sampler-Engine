@@ -490,7 +490,7 @@ std::string build_listening_instructions_md(const std::vector<ExtendedEntry>& en
     oss << "## Playback Safety Warning\n\n";
     oss << "- Keep OS/interface volume and headphones/speakers **fixed** across the session (dry playback only; no EQ, limiter, or normalization).\n";
     oss << "- **Pair 7 (`G10_voice_steal_hard_cut_extended.wav`)** intentionally peaks at **`+1.072 dBFS`** (`1.131371F` pre-steal float32 sum) with no clamping or limiting. "
-           "Use a **conservative fixed playback volume with at least ~6 dB output headroom** before playing Pair 7.\n\n";
+           "Apply **at least `8 dB` of playback attenuation** (to provide approximately `6 dB` of digital headroom below `0 dBFS` full scale) at a conservative fixed volume before playing Pair 7.\n\n";
     oss << "## File Summary\n\n";
     oss << "| Pair | File | Mode | Gain (dB) | Duration (s) | Frames | Peak (dBFS) | RMS (dBFS) | Clipped |\n";
     oss << "|---|---|---|---:|---:|---:|---:|---:|---:|\n";
@@ -511,7 +511,7 @@ std::string build_listening_instructions_md(const std::vector<ExtendedEntry>& en
     oss << "- **Pair 4 (`G06_note_off_release_extended.wav` vs `G07_sustain_cc64_extended.wav`, 5.0 s each):**\n";
     oss << "  - `G06`: 400 Hz note held `0.0–1.5 s`, NoteOff at `1.5 s`, smooth `1.5 s` release tail `1.5–3.0 s`, silence `3.0–5.0 s`.\n";
     oss << "  - `G07`: 400 Hz note with CC64 ON, NoteOff at `1.5 s` **held** through `1.5–3.0 s`, CC64 OFF at `3.0 s`, `1.5 s` release tail `3.0–4.5 s`, silence `4.5–5.0 s`.\n";
-    oss << "- **Pair 5 (`G09_eot_held_extended.wav` vs `G09_eot_deferred_extended.wav`, 4.5 s each):** 400 Hz Normal tone held until EOT at `3.0 s`, then transitions to 600 Hz Release articulation fading over `3.0–4.5 s`. `G09_eot_deferred_extended.wav` receives NoteOff at `1.0 s` while CC64 is ON, demonstrating identical sustain-deferred EOT handoff.\n";
+    oss << "- **Pair 5 (`G09_eot_held_extended.wav` vs `G09_eot_deferred_extended.wav`, 4.5 s each — equivalence listening test):** Held and sustain-deferred EOT cases are **expected to sound identical**. Both play a 400 Hz Normal tone until EOT at `3.0 s`, then transition to a 600 Hz Release articulation fading over `3.0–4.5 s`. `G09_eot_deferred_extended.wav` receives NoteOff at `1.0 s` while CC64 is ON, proving sustain-deferred notes remain held until EOT and produce identical output to ordinary held notes.\n";
     oss << "- **Pair 6A (`G08_single_ref_matched_extended.wav` vs `G08_polyphony_chord_matched_extended.wav`, 4.0 s each):** Single 400 Hz tone vs 300/400/500 Hz 3-note chord, matched to `-18 dBFS` RMS (exact applied gain listed in table above).\n";
     oss << "- **Pair 6B (`G08_single_ref_native_extended.wav` vs `G08_polyphony_chord_native_extended.wav`, 4.0 s each):** Same 4.0 s single note vs chord at native `0.0 dB` gain — listen for the natural ~`+4.77 dB` loudness increase from 3-voice summation.\n";
     oss << "- **Pair 7 (`G10_voice_steal_hard_cut_extended.wav`, 4.0 s):** Two stacked 400 Hz voices (`+1.072 dBFS` intentional over-scale) on `0.0–2.0 s`, hard-cut voice steal at `2.0 s` introducing 600 Hz inverted voice for `2.0–4.0 s` (no limiting/clamping).\n";
