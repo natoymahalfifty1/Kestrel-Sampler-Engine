@@ -514,7 +514,8 @@ std::string build_listening_instructions_md(const std::vector<ExtendedEntry>& en
     oss << "- **Pair 5 (`G09_eot_held_extended.wav` vs `G09_eot_deferred_extended.wav`, 4.5 s each — equivalence listening test):** Held and sustain-deferred EOT cases are **expected to sound identical**. Both play a 400 Hz Normal tone until EOT at `3.0 s`, then transition to a 600 Hz Release articulation fading over `3.0–4.5 s`. `G09_eot_deferred_extended.wav` receives NoteOff at `1.0 s` while CC64 is ON, proving sustain-deferred notes remain held until EOT and produce identical output to ordinary held notes.\n";
     oss << "- **Pair 6A (`G08_single_ref_matched_extended.wav` vs `G08_polyphony_chord_matched_extended.wav`, 4.0 s each):** Single 400 Hz tone vs 300/400/500 Hz 3-note chord, matched to `-18 dBFS` RMS (exact applied gain listed in table above).\n";
     oss << "- **Pair 6B (`G08_single_ref_native_extended.wav` vs `G08_polyphony_chord_native_extended.wav`, 4.0 s each):** Same 4.0 s single note vs chord at native `0.0 dB` gain — listen for the natural ~`+4.77 dB` loudness increase from 3-voice summation.\n";
-    oss << "- **Pair 7 (`G10_voice_steal_hard_cut_extended.wav`, 4.0 s):** Two stacked 400 Hz voices (`+1.072 dBFS` intentional over-scale) on `0.0–2.0 s`, hard-cut voice steal at `2.0 s` introducing 600 Hz inverted voice for `2.0–4.0 s` (no limiting/clamping).\n";
+    oss << "- **Pair 7 (`G10_voice_steal_hard_cut_extended.wav`, 4.0 s — 2-voice over-scale math fixture):** Two stacked 400 Hz voices (`+1.072 dBFS` intentional over-scale, no limiting/clamping; apply **at least `8 dB` playback attenuation**) on `0.0–2.0 s`. At `2.0 s`, `V1` (`400 Hz`) is hard-cut and `V3` (`600 Hz` inverted) enters — **note that the second `400 Hz` voice (`V2`) intentionally survives and keeps sounding throughout `2.0–4.0 s`** at `-4.948 dBFS`.\n";
+    oss << "- **Pair 7 (`G10_voice_stealing_monophonic_cut_extended.wav`, 4.0 s — isolated hard-cut listening demo, listen here for the clear cut):** Configured with `max_voices = 1` (peak `-4.948 dBFS`, `0` clipped). Plays a single `400 Hz` note on `0.0–2.0 s`; at `2.0 s`, the incoming `600 Hz` note steals the only voice and **immediately terminates the `400 Hz` note with zero fade-out, zero crossfade, and zero residual `400 Hz`**. Native `0.0 dB` gain.\n";
     return oss.str();
 }
 
@@ -782,12 +783,53 @@ int main() {
             entries.push_back(c.entry);
         }
 
+        // Pair 7 (Option A) — Isolated Monophonic Hard-Cut Voice Stealing Demo (max_voices = 1, 4.0 s = 192,000 frames)
+        {
+            const auto m = make_manifest(
+                "g10_mono_ext",
+                {make_group("g")},
+                {make_looped_zone("z1", "g", "s400_08.wav", 60U, 120U),
+                 make_looped_zone("z2", "g", "s600_m05.wav", 62U, 80U)});
+            const auto b = kestrel::load_sample_bank(m, fix);
+            require(b.ok(), "G10 mono extended bank failed");
+            auto cfg = base_cfg;
+            cfg.voice_config.max_voices = 1U;
+            cfg.voice_config.default_envelope = {.attack_ms = 0.0F, .decay_ms = 0.0F, .sustain_level = 1.0F, .release_ms = 0.0F};
+
+            const auto midi = make_midi_1fpt(
+                192000U,
+                {ev_note_on(0U, 0U, 60U, 100U),
+                 ev_note_on(96000U, 1U, 62U, 100U)});
+            const auto c = render_and_verify_extended(
+                out_dir, "G10_voice_stealing_monophonic_cut_extended.wav", "Pair 7 (Mono Cut)", "G10_mono", "native",
+                m, *b.bank, midi, cfg, 192000U);
+
+            require(c.render_report.peak_active_voices == 1U, "G10 mono ext peak_active_voices must be 1");
+            require(c.render_report.stolen_voice_count == 1U, "G10 mono ext stolen_voice_count must be 1");
+            require(c.analysis.combined.clipped_sample_count == 0U, "G10 mono ext must not clip");
+            require_near(peak_abs_range(c.buffer, 0U, 0U, 96000U), 0.80 * kSqrtHalf, 1e-4, "G10 mono ext pre-steal peak");
+            require_near(peak_abs_range(c.buffer, 0U, 96000U, 192000U), 0.50 * kSqrtHalf, 1e-4, "G10 mono ext post-steal peak");
+            // Prove [0, 96,000) is pure 400 Hz and [96,000, 192,000) is pure 600 Hz with zero residual 400 Hz.
+            for (std::size_t f = 0U; f < 96000U; ++f) {
+                const double ref400 =
+                    0.80 * kSqrtHalf * std::sin(2.0 * std::numbers::pi * static_cast<double>(f % 120U) / 120.0);
+                require_near(c.buffer.sample(0U, f), ref400, 1e-4, "G10 mono ext pure 400 Hz pre-steal");
+            }
+            for (std::size_t f = 96000U; f < 192000U; ++f) {
+                const std::size_t rel = f - 96000U;
+                const double ref600 =
+                    -0.50 * kSqrtHalf * std::sin(2.0 * std::numbers::pi * static_cast<double>(rel % 80U) / 80.0);
+                require_near(c.buffer.sample(0U, f), ref600, 1e-4, "G10 mono ext pure 600 Hz post-steal");
+            }
+            entries.push_back(c.entry);
+        }
+
         // Write extended metadata files.
         write_text_file(out_dir / "extended_listening_manifest.json", build_manifest_json(entries));
         write_text_file(out_dir / "LISTENING_INSTRUCTIONS.md", build_listening_instructions_md(entries));
 
-        // Verify exact inventory: 10 WAVs + 2 metadata files.
-        require(entries.size() == 10U, "expected exactly 10 extended listening WAV entries");
+        // Verify exact inventory: 11 WAVs + 2 metadata files.
+        require(entries.size() == 11U, "expected exactly 11 extended listening WAV entries");
         std::uint64_t total_frames = 0U;
         std::uint64_t total_bytes = 0U;
         for (const ExtendedEntry& e : entries) {
@@ -801,7 +843,7 @@ int main() {
         require(std::filesystem::exists(out_dir / "LISTENING_INSTRUCTIONS.md"),
                 "missing extended LISTENING_INSTRUCTIONS.md");
 
-        std::cout << "kestrel_extended_listening_tests: all 10 extended WAVs ("
+        std::cout << "kestrel_extended_listening_tests: all 11 extended WAVs ("
                   << total_frames << " frames, " << total_bytes << " bytes) verified\n";
         return 0;
     } catch (const std::exception& ex) {
