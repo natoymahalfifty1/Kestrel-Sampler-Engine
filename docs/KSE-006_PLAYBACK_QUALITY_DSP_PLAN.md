@@ -118,11 +118,13 @@ These four concepts are distinct and must remain explicitly separated in APIs, d
 
 Before implementing `WindowedSinc16`, the following design parameters are proposed for review:
 
-- **Cutoff rule (phase-increment aware):**
+- **Cutoff rule (phase-increment aware, pre-built immutable bands ONLY):**
   - Normalized cutoff frequency in cycles per source sample:
     `f_c = min(0.45, 0.45 / max(1.0, phase_increment))`
-  - When `phase_increment <= 1.0`, the filter acts as a fractional-delay interpolator with passband up to `0.45` of source Nyquist.
-  - When `phase_increment > 1.0`, `f_c` scales inversely with `phase_increment` so the stopband attenuates energy above the output Nyquist frequency before decimation. For real-time efficiency, either compute kernel taps dynamically when `phase_increment` exceeds the cached band or pre-build a small immutable set of cutoff bands off-RT (e.g., `1.0×`, `1.5×`, `2.0×`, `3.0×`, `4.0×`, selecting the next-higher safe band).
+  - **Only supported real-time approach:** Pre-built **immutable cutoff-band polyphase tables** constructed once off-RT (e.g., bands at `1.0×, 1.5×, 2.0×, 3.0×, 4.0×`).
+  - **Strictly prohibited in the real-time render callback:** Dynamic coefficient generation, table construction, heap allocation, or coefficient mutation of any kind.
+  - **Band selection rule:** Using each voice's `phase_increment`, deterministically select the **next-higher safe cutoff band** (the smallest band ratio `B >= phase_increment`; for `phase_increment <= 1.0`, select the `1.0×` band).
+  - **Behavior when `phase_increment > 4.0×` (exceeds maximum supported band):** Deterministically clamp selection to the highest pre-built band (`4.0×`) with zero allocation and no fallback to dynamic coefficient generation, documenting reduced stopband anti-aliasing protection above `4.0×` (an optional strict validation mode may reject unsupported ratios off-RT when configuring a voice/asset).
 - **Tap count:** `kSincTaps = 16` symmetric taps per phase (even count, centered on fractional offset `μ ∈ [0, 1)`). A future `32`-tap tier may be evaluated separately if stopband rejection proves insufficient.
 - **Phase count:** `kSincPhases = 256` uniformly spaced fractional phases over `[0, 1)` (nearest-phase selection initially, with linear interpolation between adjacent phases documented as an optional refinement if phase-quantization noise is measurable).
 - **Window function:** 4-term **Blackman-Harris** window (zero tuning parameters, ~`-92 dB` peak sidelobe in the continuous ideal case; actual in-band attenuation depends on tap count and transition width).
@@ -147,13 +149,16 @@ Technical justification:
 
 ## 6. Proposed KSE-006 Phased Implementation Sequence
 
-### DSP-001 — Selectable Interpolation Quality (`Linear` + `CubicHermite4` + `WindowedSinc16` Evaluation)
-- **Objective & scope:** Introduce explicit `InterpolationMode` (`Linear`, `CubicHermite4`, optionally `WindowedSinc16` via immutable off-RT table), bounded multi-tap loop/edge indexing, and opt-in selection in `OfflineRenderConfig`.
+### DSP-001 — Selectable Interpolation Quality (`DSP-001a` and `DSP-001b`)
+- **Sub-milestone split:**
+  - **`DSP-001a`:** Implements `InterpolationMode::Linear` (default, preserving KSE-005 bit-exactness) and `InterpolationMode::CubicHermite4` (zero extra table memory, improved reconstruction smoothness).
+  - **`DSP-001b`:** Separately evaluates and implements `InterpolationMode::WindowedSinc16` using the pre-built immutable cutoff-band tables specified in Section 4.2, **subject to spectral and per-voice CPU benchmark results**.
+- **Objective & scope:** Introduce explicit `InterpolationMode`, bounded multi-tap loop/edge indexing, and opt-in selection in `OfflineRenderConfig`.
 - **Dependencies:** KSE-005 IMP-007 through IMP-011.
 - **Likely affected files/APIs:**
   - `include/kestrel/sample_cursor.hpp`, `src/sample_cursor.cpp` (keep `SampleCursor` 48 bytes; add overload or optional `InterpolationMode` parameter).
   - `include/kestrel/offline_renderer.hpp`, `src/offline_renderer.cpp` (`OfflineRenderConfig::interpolation_mode{InterpolationMode::Linear}`).
-  - New: `include/kestrel/resampler_table.hpp`, `src/resampler_table.cpp` (only if `WindowedSinc16` is approved for DSP-001b).
+  - New in `DSP-001b` only: `include/kestrel/resampler_table.hpp`, `src/resampler_table.cpp` (off-RT immutable cutoff-band table builder).
 - **Data flow:** Off-RT creates optional immutable polyphase table (per Section 4.2) → RT reads `2` (`Linear`), `4` (`CubicHermite4`), or `16` (`WindowedSinc16`) wrapped taps per frame in `double` → finite-checked float output.
 - **Risks & performance:** Multi-tap wrap edge cases (`loop_len < 4`, `loop_len < 16`, `frame_count < 16`, `sample_start > 0`). Fixed-band `WindowedSinc16` tables trade off memory (`bands × 256 × 16 × 4 B` = `16 KiB` per cutoff band) against stopband tightness. Benchmark `ns/frame/voice` separately from correctness tests.
 - **Required tests:**
