@@ -855,6 +855,24 @@ void test_cubic_hermite_boundaries_and_zero_alloc(const std::filesystem::path& r
                 require_near(out_l[f], 0.42 * sqrt_half, 1e-5, "llen=1 must stay constant");
             }
         }
+        if (llen == 128U) {
+            // Exercise actual wrap across the 128-frame loop boundary (127.5 -> 0.0 -> 0.5 -> ...).
+            cursors[0U].position_frames = 127.5;
+            cursors[0U].phase_increment = 0.5;
+            std::vector<float> wrap_env(16U), wrap_l(16U), wrap_r(16U);
+            const auto werr = kestrel::render_active_voices_block(
+                *eng.engine, *bank.bank, cursors, wrap_env, wrap_l, wrap_r,
+                kestrel::InterpolationMode::CubicHermite4);
+            require(werr == kestrel::PlaybackErrorCode::None, "llen=128 wrap render failed");
+            for (std::size_t f = 0U; f < 16U; ++f) {
+                const double pos_k = std::fmod(127.5 + 0.5 * static_cast<double>(f), 128.0);
+                const double expected =
+                    sqrt_half * std::sin(2.0 * std::numbers::pi * pos_k / 128.0);
+                require(std::isfinite(wrap_l[f]) && std::isfinite(wrap_r[f]),
+                        "llen=128 wrap output must be finite");
+                require_near(wrap_l[f], expected, 1e-4, "llen=128 wrapped periodic interpolation");
+            }
+        }
     }
 
     // Case A: sample_start < loop_start_frame (must NOT read before sample_start or underflow)
@@ -980,6 +998,34 @@ void test_cubic_hermite_boundaries_and_zero_alloc(const std::filesystem::path& r
             require_near(out_l[0U], 0.25 * sqrt_half, 1e-5, "nonloop fc=1 frame 0");
             require_near(out_l[1U], 0.25 * sqrt_half, 1e-5, "nonloop fc=1 frame 1");
             require(out_l[2U] == 0.0F, "nonloop fc=1 past end must be silent");
+        } else {
+            // Deterministic Catmull-Rom reference using clamped taps strictly inside [0, fc).
+            auto ref_hermite = [&](const double pos) {
+                const std::size_t i1 = static_cast<std::size_t>(pos);
+                const double t = pos - static_cast<double>(i1);
+                const std::size_t i0 = (i1 > 0U) ? (i1 - 1U) : 0U;
+                const std::size_t i2 = (i1 + 1U < fc) ? (i1 + 1U) : (fc - 1U);
+                const std::size_t i3 = (i1 + 2U < fc) ? (i1 + 2U) : (fc - 1U);
+                const double y0 = static_cast<double>(data[i0]);
+                const double y1 = static_cast<double>(data[i1]);
+                const double y2 = static_cast<double>(data[i2]);
+                const double y3 = static_cast<double>(data[i3]);
+                const double c0 = y1;
+                const double c1 = 0.5 * (y2 - y0);
+                const double c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+                const double c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+                return (((c3 * t + c2) * t + c1) * t + c0) * sqrt_half;
+            };
+            // First valid sample (pos=0.0), fractional near final sample, final valid sample (pos=fc-1).
+            for (std::size_t f = 0U; f < fc * 2U; ++f) {
+                const double pos = 0.5 * static_cast<double>(f);
+                require_near(out_l[f], ref_hermite(pos), 1e-5, "nonloop short-frame exact sample");
+            }
+            // Silence strictly after effective_end (pos >= fc).
+            for (std::size_t f = fc * 2U; f < 16U; ++f) {
+                require(out_l[f] == 0.0F && out_r[f] == 0.0F,
+                        "nonloop short-frame past effective_end must be silent");
+            }
         }
     }
 
