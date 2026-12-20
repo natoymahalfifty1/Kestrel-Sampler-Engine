@@ -24,7 +24,7 @@
 | G04 | `original/G04_pitch_oct.wav` | 4096 | -3.010 | -3.010 | -6.021 | 3.010 | 1500.000 | 0 | 0.000 |
 | G05 | `original/G05_velocity_layers.wav` | 6144 | -3.925 | -3.925 | -7.368 | 3.442 | 22.617 | 0 | 0.000 |
 | G06 | `original/G06_note_off_release.wav` | 960 | -3.010 | -3.010 | -4.775 | 1.764 | 27.416 | 0 | 0.000 |
-| G07 | `original/G07_sustain_cc64.wav` | 960 | -3.010 | -3.010 | -4.775 | 1.764 | 27.416 | 0 | 0.000 |
+| G07 | `original/G07_sustain_cc64.wav` | 960 | -3.010 | -3.010 | -6.210 | 3.200 | 31.792 | 0 | 0.000 |
 | G08 | `original/G08_single_ref.wav` | 4096 | -10.969 | -10.969 | -13.979 | 3.010 | 1171.875 | 0 | 0.000 |
 | G08 | `original/G08_polyphony_chord.wav` | 4096 | -1.726 | -1.726 | -9.208 | 7.483 | 1226.563 | 0 | 0.000 |
 | G09 | `original/G09_eot_held.wav` | 528 | -7.630 | -7.630 | -11.078 | 3.448 | 634.829 | 0 | 0.000 |
@@ -57,7 +57,7 @@ Intentional test-fixture over-scale (+1.072 dBFS pre-steal float32 sum): Verifie
 | 5 | `original/G04_pitch_oct.wav` | 4096 | 0.000000 | `32f615dc3199f1eba2d4a10df9f7315488c66229b6ea45aced80bcc5f5f29207` |
 | 6 | `original/G05_velocity_layers.wav` | 6144 | 0.000000 | `22de72cdcafa9fbb95642631fb46edf07b03635187b10eebef1c465bed2674cc` |
 | 7 | `original/G06_note_off_release.wav` | 960 | 0.000000 | `36c9b60fe353658a7bc183f2d676afbe89f551bb6eb3851bd6ae146874ac8281` |
-| 8 | `original/G07_sustain_cc64.wav` | 960 | 0.000000 | `36c9b60fe353658a7bc183f2d676afbe89f551bb6eb3851bd6ae146874ac8281` |
+| 8 | `original/G07_sustain_cc64.wav` | 960 | 0.000000 | `822c432c5560092562f14a8cb886652197d81dd0f1d56de35fdad7d0c4907a12` |
 | 9 | `original/G08_single_ref.wav` | 4096 | 0.000000 | `d95b9d2ccb4c993c94abe928f5a2ec85d26fb2a54ebd00c3384448978c2d59fd` |
 | 10 | `original/G08_polyphony_chord.wav` | 4096 | 0.000000 | `896eae1a08793eb73c71f19846e4d934af598c9669ecd59ed8d92fecbdb9c68b` |
 | 11 | `original/G09_eot_held.wav` | 528 | 0.000000 | `6aad04fdd4c3359f973f7a2f6beb6650b9fe9939c1206d8cae064abf1ba86f1a` |
@@ -74,6 +74,18 @@ Intentional test-fixture over-scale (+1.072 dBFS pre-steal float32 sum): Verifie
 | 22 | `listening_normalized/G08_polyphony_chord_norm.wav` | 4096 | -8.791813 | `5f4875010a208a7238b2aa57a90ffba5e75a7799765eff5d653d9a3fc88bf744` |
 | 23 | `listening_normalized/G09_eot_held_norm.wav` | 528 | -6.921644 | `133916ac4b4646042e4bf738bb35f07403d7120c1b1d1c6de2744ede7b25926b` |
 | 24 | `listening_normalized/G09_eot_deferred_norm.wav` | 528 | -6.921644 | `133916ac4b4646042e4bf738bb35f07403d7120c1b1d1c6de2744ede7b25926b` |
+
+## PR #21 Review Remediation (R1 & R2)
+
+- **R1 — Corrected `G07` CC64 event timing:** Updated `G07_sustain_cc64` to use `ppqn = 480`, `tempo_us = 10,000` (`1` frame/tick exact): `CC64=127` & `note_on` at frame `0`, `note_off` at frame `100` (deferred), `CC64=0` at frame `300`, 480-frame linear release `[300, 780)` reaching `0.0F` at frame `779`, and silence `[780, 960)`. Added explicit assertions for all four segments and updated `LISTENING_INSTRUCTIONS.md` Pair 4. Verified `G06` (`-4.775 dBFS` RMS, SHA-256 `36c9b60fe353658a7bc183f2d676afbe89f551bb6eb3851bd6ae146874ac8281`) and `G07` (`-6.210 dBFS` RMS, SHA-256 `822c432c5560092562f14a8cb886652197d81dd0f1d56de35fdad7d0c4907a12`) are now distinct in both samples and hashes.
+- **R2 — Real Format 1 SMF parser test for `G13`:** Replaced direct `MidiSequence` construction in `G13_cross_track_same_tick` with a synthetic 2-track Format 1 SMF byte sequence (Track 0: tempo `320,000 µs`, `NoteOn(0)`, `NoteOn(1)`, EOT `8`; Track 1: `CC64=127` at tick `1`, `NoteOff` at tick `1`, EOT `8`), parsed directly through production `parse_midi_bytes()` with no manual pre-sorting. Directly asserted parsed order (`Sustain(trk1) -> NoteOff(trk1) -> NoteOn(trk0)`), then rendered and verified `peak_active_voices == 2` and sample overlap.
+
+### Remediation Local Validation Evidence (Windows Release)
+
+- **Compiler:** `MSVC 19.51.36256.0` (`Visual Studio 18 2026`, Windows SDK `10.0.26100.0`), `/W4 /WX /permissive-`
+- **Build directory:** `%LOCALAPPDATA%\Temp\kse-build-imp-011-r1`
+- **Warnings:** 0 project warnings (only MSBuild `MSB8029` due to building under `Temp`).
+- **CTest result:** `100% tests passed out of 14` (`1.08 sec`), `kestrel_golden_reference_tests` passed in `0.12 sec`.
 
 ## Local Windows Release Evidence
 
