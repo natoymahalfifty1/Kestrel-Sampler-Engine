@@ -135,7 +135,7 @@ Let `start = static_cast<std::size_t>(binding->sample_start)`, `end = static_cas
 
 ### 2.5 Determinism, Error Handling & Real-Time Safety
 
-- Check invalid `interpolation_mode` once at the top of `render_active_voices_block()` (returning `PlaybackErrorCode::InvalidCursorState` or a new explicit enum value? â€” **note:** prefer adding `PlaybackErrorCode::InvalidInterpolationMode` or reusing `InvalidCursorState`; see Section 2.6).
+- Check invalid `interpolation_mode` once at the top of `render_active_voices_block()` and return `PlaybackErrorCode::InvalidInterpolationMode` (see Section 2.6).
 - **Zero heap allocations**, **zero mutexes**, **zero file I/O**, **no global mutable state**, strictly `noexcept`.
 - For `InterpolationMode::Linear`, execute the **exact existing `lerp_channel_sample()` code path untouched**, guaranteeing bit-exact KSE-005 outputs across MSVC, GCC, and Clang.
 - Loop wrap uses `std::fmod` identically to KSE-005.
