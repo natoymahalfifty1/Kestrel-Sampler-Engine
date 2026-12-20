@@ -131,32 +131,36 @@ Using `eff_i1` (after nearest-phase rollover carry) and signed `rel = static_cas
 
 **Separate metrics:** Reconstruction error (`phase_increment <= 1.0`) and anti-alias rejection (`phase_increment > 1.0`) MUST be measured and reported independently.
 
-### 5.1 FFT Methodology & Consistent Estimator
+### 5.1 FFT Methodology & Derived One-Sided Parseval Estimator
 - **Source sine generation:** Mono `48,000 Hz` float32 WAV, `N_src = 8,192` frames, amplitude `A_src = 0.80`, initial phase `φ_0 = 0.0`:
   `x[n] = static_cast<float>(0.80 * std::sin(2.0 * std::numbers::pi * f_src * static_cast<double>(n) / 48000.0))`
   Looped over `[0, 8,192)` with `gain_db = 0.0`, `pan = 0.0` (mono center gain `√0.5`).
-- **Output count & frequency resolution:** `N_out = 4,096` frames @ `48,000 Hz` (`Δf = 48,000 / 4,096 = 11.71875 Hz/bin`).
-- **Coherent vs non-coherent cases:**
-  - Coherent (exact integer cycles in `4,096` frames): `18,000 Hz` (`1,536.0` cycles), `12,000 Hz` (`1,024.0` cycles).
-  - Non-coherent (fractional cycles in `4,096` frames): `16,000 Hz` (`1,365.33` cycles), `8,000 Hz` (`682.67` cycles), and `1,000 Hz` reference (`85.33` cycles).
-- **Analysis window & coherent-gain correction (test harness only):** Apply a 4-term Blackman-Harris analysis window `w_a[n]` (`CG = (1 / N_out) * Σ w_a[n] ≈ 0.35875`; energy norm `E_w = Σ w_a[n]^2`) prior to the radix-2 FFT.
-- **Consistent tone-amplitude estimator (identical for alias & reference tones, scalloping-free):**
-  For target frequency bin `k_t = round(f_target / Δf)`, sum power across `±3` bins (full BH mainlobe):
-  `P_tone = Σ_{k = k_t - 3}^{k_t + 3} |X[k]|^2`
-  `A_tone = sqrt(P_tone / E_w)`
-  `alias_dBc = 20 * log10(A_alias / A_ref) = 10 * log10(P_alias / P_ref)`.
+- **DFT convention & resolution:** Standard **unnormalized** forward radix-2 DFT `X[k] = Σ_{n=0}^{N-1} w_a[n] y[n] e^{-j 2πkn/N}` with `N = N_out = 4,096` @ `48,000 Hz` (`Δf = 48,000 / 4,096 = 11.71875 Hz/bin`).
+- **Analysis window (test harness only):** 4-term Blackman-Harris window `w_a[n]` with energy norm `E_w = Σ_{n=0}^{N-1} w_a[n]^2`.
+- **One-sided positive-frequency Parseval derivation (real sinusoid, `0 < f < f_s / 2`):**
+  - By Parseval's theorem, `Σ |w_a[n] y[n]|^2 = (1 / N) Σ_{k=0}^{N-1} |X[k]|^2 ≈ (A^2 / 2) * E_w`.
+  - For a real tone strictly inside `(0, N/2)`, half the total energy resides in positive-frequency bins `1 <= k <= N/2 - 1`.
+  - Summing one-sided power across `±4` bins around target bin `k_t = round(f_target / Δf)` (clamped to `[1, N/2 - 1]` to exclude DC/Nyquist and cover the 4-term BH mainlobe):
+    `P_1sided = Σ_{k = k_t - 4}^{k_t + 4} |X[k]|^2`
+  - Solving `(2 / N) * P_1sided ≈ (A^2 / 2) * E_w` yields the exact amplitude estimator:
+    **`A_tone = 2.0 * sqrt(P_1sided / (N * E_w))`**
+  - Sanity check (rectangular window `E_w = N`, coherent sine): `|X[k_t]| = A*N/2`, `P_1sided = A^2*N^2/4`, so `A_tone = 2 * sqrt((A^2*N^2/4) / N^2) = A`.
+  - **Alias ratio (consistent across all rows):**
+    `alias_dBc = 20 * log10(A_alias / A_ref) = 10 * log10(P_alias / P_ref)`
+- **Mandatory estimator self-validation (do NOT assume scalloping-free without proof):**
+  Before scoring DSP-001b, validate `A_tone` directly on synthetic sines of known amplitude `A_true = 0.80 * sqrt(0.5)` at coherent bins (`k = 1024.0`, `1536.0`) and fractional/non-coherent bins (`k = 85.33`, `85.5`, `682.67`, `1365.33`), asserting **`|20 * log10(A_tone / A_true)| <= 0.05 dB`** for every case.
 
 ### 5.2 Exact Alias-Rejection Matrix (`f_out_nyq = 24,000 Hz`)
 
-| `phase_increment` | Active Band | `f_src` (Hz) | Apparent `f` (Hz) | Expected Folded Alias (Hz) | Reference In-Band Tone |
-|---:|---|---:|---:|---:|---|
-| `1.5×` | Band 1 (`f_c=0.3000`) | `20,000` | `30,000` | `18,000` | `1,000 Hz` out (`f_src=666.67`) |
-| `2.0×` | Band 2 (`f_c=0.2250`) | `16,000` | `32,000` | `16,000` | `1,000 Hz` out (`f_src=500.0`) |
-| `3.0×` | Band 3 (`f_c=0.1500`) | `12,000` | `36,000` | `12,000` | `1,000 Hz` out (`f_src=333.33`) |
-| `4.0×` | Band 4 (`f_c=0.1125`) | `10,000` | `40,000` | `8,000` | `1,000 Hz` out (`f_src=250.0`) |
-| `5.0×` *(clamped)* | Band 4 (`4.0×` clamp) | `6,000` | `30,000` | `18,000` *(documented residual)* | `1,000 Hz` out (`f_src=200.0`) |
+| `phase_increment` | Active Band | `f_src` (Hz) | Apparent `f` (Hz) | Expected Alias (Hz / Bin) | Coherent? | Reference Tone (`1,000 Hz` out / Bin `85.33`) |
+|---:|---|---:|---:|---|---|---|
+| `1.5×` | Band 1 (`f_c=0.3000`) | `20,000` | `30,000` | `18,000` (`1536.00`) | Yes | `f_src=666.67` (non-coh, BH ±4-bin) |
+| `2.0×` | Band 2 (`f_c=0.2250`) | `16,000` | `32,000` | `16,000` (`1365.33`) | No | `f_src=500.00` (non-coh, BH ±4-bin) |
+| `3.0×` | Band 3 (`f_c=0.1500`) | `12,000` | `36,000` | `12,000` (`1024.00`) | Yes | `f_src=333.33` (non-coh, BH ±4-bin) |
+| `4.0×` | Band 4 (`f_c=0.1125`) | `10,000` | `40,000` | `8,000` (`682.67`) | No | `f_src=250.00` (non-coh, BH ±4-bin) |
+| `5.0×` *(clamped)* | Band 4 (`4.0×` clamp) | `6,000` | `30,000` | `18,000` (`1536.00`, residual) | Yes | `f_src=200.00` (non-coh, BH ±4-bin) |
 
-- **Metric:** `alias_dBc = 20 * log10(alias_peak / ref_in_band_peak)`.
+- **Comparability rule:** Every alias and reference measurement uses the **identical** Section 5.1 one-sided `±4`-bin BH Parseval estimator (self-validated to `<= 0.05 dB` error across coherent and fractional-bin offsets), keeping `alias_dBc` comparisons consistent across all 5 rows.
 - **Initial threshold:** Require `WindowedSinc16` to achieve **at least `12 dB` greater alias rejection** than both `Linear` and `CubicHermite4` across `{1.5×, 2.0×, 3.0×, 4.0×}`. Publish actual measured `dBc` values for all 3 modes (do not assume theoretical `-92 dB`).
 
 ### 5.3 Passband Coverage & Quantitative Band-Transition Protocol
@@ -165,12 +169,16 @@ Using `eff_i1` (after nearest-phase rollover carry) and signed `rel = static_cas
   - `gain_dB(inc, f_out) = 20 * log10(A(inc, f_out) / A(inc, 100))`
   - **Passband ripple:** `max(gain_dB) - min(gain_dB)` across `f_out ∈ [100 Hz, 0.7 * f_c(b) * 48000 / inc]` (initial gate: `<= 1.0 dB`).
   - **Transition attenuation:** Report `gain_dB` at `0.5, 0.8, 1.0, 1.2 × (f_c(b) * 48000 / inc)`.
-- **Quantitative band-transition comparison (below vs above every threshold):**
+- **Quantitative band-transition comparison (absolute amplitude delta — NO per-increment `100 Hz` renormalization):**
   Pairs tested: `{(0.999, 1.001), (1.499, 1.501), (1.999, 2.001), (2.999, 3.001), (3.999, 4.001)}` using **identical** source assets (`f_src ∈ {1000, 4000, 6000, 10000} Hz`, `A_src = 0.80`, `φ_0 = 0.0`, `gain_db = 0.0`, `N_out = 4,096`).
-  - Measure and publish `Δgain_dB = gain_dB(inc_above) - gain_dB(inc_below)` for every `(pair, f_src)`.
-  - **Acceptance limits:**
-    - In-band tones well below the higher band's corner (`f_src <= 0.5 * f_c(b+1) * 48000`): **`|Δgain_dB| <= 0.5 dB`**.
-    - Upper-band tones between the two bands' corners (`f_src ∈ [0.8 * f_c(b+1), 1.0 * f_c(b)] * 48000`): negative attenuation step (`Δgain_dB < 0`) is expected from immutable band quantization and **must be measured, published, and reviewed** (never hidden).
+  Let `b_below = select_band(inc_below)` and `b_above = select_band(inc_above)`. Measure the **absolute** output amplitude ratio directly (so any amplitude jump is never hidden by re-normalizing to `100 Hz`):
+  **`ΔA_dB = 20 * log10(A(inc_above, f_src) / A(inc_below, f_src))`**
+  - **Acceptance limits by transition type:**
+    - **Four actual band-switch pairs (`b_above = b_below + 1`: `0.999→1.001`, `1.499→1.501`, `1.999→2.001`, `2.999→3.001`):**
+      - In-band tones well below the higher band's corner (`f_src <= 0.5 * f_c(b_above) * 48000`): **`|ΔA_dB| <= 0.5 dB`**.
+      - Upper-band tones between the two bands' corners (`f_src ∈ [0.8 * f_c(b_above), 1.0 * f_c(b_below)] * 48000`): expected negative attenuation step (`ΔA_dB < 0`) is measured, published, and reviewed (never hidden).
+    - **Final `3.999 → 4.001` clamp transition (`b_below = 4`, `b_above = 4` — NO band switch, clamped to Band `4`):**
+      - Both increments use the identical Band `4` (`4.0×`) table (`f_c = 0.1125`). Assert **`|ΔA_dB| <= 0.1 dB`** across all tested `f_src ∈ {1000, 4000, 6000, 10000} Hz` (confirming continuity across the clamp threshold).
 
 ### 5.4 Other Required Tests
 - Phase lookup boundary & rollover carry cases (Section 2.3).
