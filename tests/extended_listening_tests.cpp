@@ -770,7 +770,7 @@ int main() {
             const auto c = render_and_verify_extended(
                 out_dir, "G10_voice_steal_hard_cut_extended.wav", "Pair 7", "G10", "native",
                 m, *b.bank, midi, cfg, 192000U,
-                "Intentional +1.072 dBFS float32 over-scale (no limiting/clamping). Use conservative fixed volume with ~6 dB output headroom.");
+                "Intentional +1.072 dBFS float32 over-scale (no limiting/clamping). Apply at least 8 dB playback attenuation (approximately 6 dB digital headroom below 0 dBFS).");
 
             require(c.render_report.peak_active_voices == 2U, "G10 ext peak_active_voices");
             require(c.render_report.stolen_voice_count == 1U, "G10 ext stolen_voice_count");
