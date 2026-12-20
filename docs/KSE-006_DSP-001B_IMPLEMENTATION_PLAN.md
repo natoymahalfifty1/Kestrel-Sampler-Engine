@@ -199,13 +199,21 @@ Using `eff_i1` (after nearest-phase rollover carry) and signed `rel = static_cas
 - **Absolute transition delta (no per-increment `100 Hz` renormalization):**
   `ΔA_dB(f_src) = 20.0 * log10(A_src(inc_above, f_src) / A_src(inc_below, f_src))`.
 
-| Transition Pair | In-Band Acceptance (`\|ΔA_dB\| <= 0.5 dB`, or `<= 0.1 dB` clamp) | Upper-Band Attenuation (`ΔA_dB < 0`, measured & published) | Supplementary (Valid) | Excluded (DC/Nyquist Guard Violation) |
+- **Classification method (applied independently to all 40 `(pair, f_src)` cells):**
+  - `f_fold_below = f_fold(f_src * inc_below)`, `f_fold_above = f_fold(f_src * inc_above)`
+  - `cutoff_below = 0.7 * f_out_cutoff(b_below, inc_below)`, `cutoff_above = 0.7 * f_out_cutoff(b_above, inc_above)`
+  - **Excluded:** if either `f_fold_below` or `f_fold_above` is outside **`[58.59 Hz, 23,941.41 Hz]`** (`>= 5` bins from DC/Nyquist).
+  - **In-Band Acceptance:** valid under the DC/Nyquist guard **AND** `f_fold_below <= cutoff_below` **AND** `f_fold_above <= cutoff_above`.
+  - **Upper-Band Attenuation:** valid, not in-band, actual band switch (`b_below != b_above`), and `f_src ∈ [0.8 * f_src_cutoff(b_above), 1.0 * f_src_cutoff(b_below)]`.
+  - **Supplementary:** all remaining valid cells (reported for completeness).
+
+| Transition Pair (`cutoff_below / cutoff_above`) | In-Band Acceptance (`\|ΔA_dB\| <= 0.5 dB`, or `<= 0.1 dB` clamp) | Upper-Band Attenuation (`ΔA_dB < 0`, measured & published) | Supplementary (Valid) | Excluded (DC/Nyquist Guard Violation) |
 |---|---|---|---|---|
-| `0.999 → 1.001` (`B0 → B1`) | `1, 4, 6 kHz` | `12, 16, 18 kHz` (`[11.52, 21.60] kHz`) | `8, 10 kHz` | None |
-| `1.499 → 1.501` (`B1 → B2`) | `1, 4 kHz` | `10, 12 kHz` (`[8.64, 14.40] kHz`) | `6, 8, 18 kHz` | `16 kHz` (`23,984.0 Hz`, Nyquist) |
-| `1.999 → 2.001` (`B2 → B3`) | `1 kHz` | `6, 8, 10 kHz` (`[5.76, 10.80] kHz`) | `4, 16, 18 kHz` | `12 kHz` (`23,988.0 Hz`, Nyquist) |
-| `2.999 → 3.001` (`B3 → B4`) | `1 kHz` | `6 kHz` (`[4.32, 7.20] kHz`) | `4, 10, 12, 18 kHz` | `8 kHz` (`23,992.0 Hz`, Nyquist), `16 kHz` (`16.0 Hz`, DC) |
-| `3.999 → 4.001` (`B4 → B4` clamp) | **`1, 4 kHz`** (`\|ΔA_dB\| <= 0.1 dB`) | N/A (same Band `4`) | `8, 10, 16 kHz` (`\|ΔA_dB\| <= 0.1 dB`) | `6 kHz` (`23,994.0 Hz`), `12 kHz` (`12.0 Hz`), `18 kHz` (`23,982.0 Hz`) |
+| `0.999 → 1.001` (`B0 → B1`, `15,104.9 / 10,090.1 Hz`) | **`1, 4, 6, 8, 10 kHz`** | `12, 16, 18 kHz` (`[11.52, 21.60] kHz`) | None | None |
+| `1.499 → 1.501` (`B1 → B2`, `15,109.9 / 11,347.6 Hz`) | **`1, 4, 6 kHz`** | `10, 12 kHz` (`[8.64, 14.40] kHz`) | `8, 18 kHz` | `16 kHz` (`23,984.0 Hz`, Nyquist) |
+| `1.999 → 2.001` (`B2 → B3`, `15,112.4 / 10,085.0 Hz`) | **`1, 4 kHz`** | `6, 8, 10 kHz` (`[5.76, 10.80] kHz`) | `16, 18 kHz` | `12 kHz` (`23,988.0 Hz`, Nyquist) |
+| `2.999 → 3.001` (`B3 → B4`, `15,115.0 / 11,343.8 Hz`) | **`1, 18 kHz`** *(`18 kHz` folds to `5,982/6,018 Hz`)* | `6 kHz` (`[4.32, 7.20] kHz`) | `4, 10, 12 kHz` | `8 kHz` (`23,992.0 Hz`), `16 kHz` (`16.0 Hz`) |
+| `3.999 → 4.001` (`B4 → B4` clamp, `15,116.2 / 15,123.8 Hz`) | **`1, 10 kHz`** (`\|ΔA_dB\| <= 0.1 dB`; `f_fold = 3,999/4,001, 8,010/7,990 Hz`) | N/A (same Band `4`) | `4, 8, 16 kHz` (`\|ΔA_dB\| <= 0.1 dB`) | `6 kHz` (`23,994.0 Hz`), `12 kHz` (`12.0 Hz`), `18 kHz` (`23,982.0 Hz`) |
 
 ### 5.4 Boundaries, Compatibility & Real-Time Safety Tests
 - Table coefficient finiteness, DC normalization, phase-0 interior symmetry, half-phase full symmetry, cross-phase mirror symmetry (`k' = 31 - k`), and center-tap decreasing trend across bands.
