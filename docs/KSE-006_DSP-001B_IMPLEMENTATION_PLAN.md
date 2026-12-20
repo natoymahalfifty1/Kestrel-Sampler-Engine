@@ -176,21 +176,21 @@ Using `eff_i1` (after nearest-phase rollover carry) and signed `rel = static_cas
   - **Passband ripple:** `max(gain_dB) - min(gain_dB)` across `f_out ∈ [100 Hz, 0.7 * f_c(b) * 48000 / inc]` (initial gate: `<= 1.0 dB`).
   - **Transition attenuation:** Report `gain_dB` at `0.5, 0.8, 1.0, 1.2 × (f_c(b) * 48000 / inc)`.
 - **Quantitative band-transition comparison (absolute amplitude delta — NO per-increment `100 Hz` renormalization):**
-  Test pairs: `{(0.999, 1.001), (1.499, 1.501), (1.999, 2.001), (2.999, 3.001), (3.999, 4.001)}` using **identical** non-looping source assets (`N_src = 24,576`, `pos_0 = 16.0`, `A_src = 0.80`, `φ_0 = 0.0`, `gain_db = 0.0`, `N_out = 4,096`) across:
-  **`f_src ∈ {1000, 4000, 6000, 8000, 10000, 12000, 16000, 18000} Hz`**
-  *(covers every transition's upper-band interval `[0.8 * f_c(b_above), 1.0 * f_c(b_below)] * 48,000`:
-  `0.999→1.001`: `[11.52, 21.60] kHz` covered by `12, 16, 18 kHz`;
-  `1.499→1.501`: `[8.64, 14.40] kHz` covered by `10, 12 kHz`;
-  `1.999→2.001`: `[5.76, 10.80] kHz` covered by `6, 8, 10 kHz`;
-  `2.999→3.001`: `[4.32, 7.20] kHz` covered by `6 kHz`).*
-  Let `b_below = select_band(inc_below)` and `b_above = select_band(inc_above)`. Compute the **absolute** amplitude ratio directly:
-  **`ΔA_dB(f_src) = 20 * log10(A_src(inc_above, f_src) / A_src(inc_below, f_src))`**
-  - **Acceptance limits by transition type:**
-    - **Four actual band-switch pairs (`b_above = b_below + 1`):**
-      - In-band tones well below the higher band's corner (`f_src <= 0.5 * f_c(b_above) * 48000`): **`|ΔA_dB(f_src)| <= 0.5 dB`**.
-      - Upper-band tones inside `[0.8 * f_c(b_above), 1.0 * f_c(b_below)] * 48000`: expected negative attenuation step (`ΔA_dB < 0`) is measured, published, and reviewed for **every** band switch (never hidden).
-    - **Final `3.999 → 4.001` clamp transition (`b_below = b_above = 4` — NO band switch, clamped to Band `4`):**
-      - Assert **`|ΔA_dB(f_src)| <= 0.1 dB`** across all tested `f_src` (confirming continuity across the clamp threshold).
+  Let `b_below = select_band(inc_below)` and `b_above = select_band(inc_above)`, and let `f_fold(f) = min(mod(f, 48000), 48000 - mod(f, 48000))`.
+  - **Deterministic DC/Nyquist estimator-validity guard:** For the one-sided `±4`-bin Parseval estimator (`N_out = 4,096`, `Δf = 11.71875 Hz/bin`) to keep `[k_t - 4, k_t + 4]` strictly inside `[1, 2047]` (excluding DC bin `0` and Nyquist bin `2048`), require **both** `f_fold(f_src * inc_below)` and `f_fold(f_src * inc_above)` to lie within **`[58.59 Hz, 23,941.41 Hz]`** (`>= 5` bins from DC and Nyquist). Any frequency failing this guard for a given pair is **EXCLUDED** from acceptance and never silently averaged.
+  - **Per-pair audited frequency classification** (candidate set `{1, 4, 6, 8, 10, 12, 16, 18} kHz`, non-looping `N_src = 24,576`, `pos_0 = 16.0`, `A_src = 0.80`, `φ_0 = 0.0`, `gain_db = 0.0`, `N_out = 4,096`):
+
+| Transition Pair | Acceptance: In-Band Continuity (`\|ΔA_dB\| <= 0.5 dB`, or `<= 0.1 dB` for clamp) | Acceptance: Upper-Band Attenuation (`ΔA_dB < 0`, measured & published) | Supplementary (Valid, Outside Primary Intervals) | Excluded (DC/Nyquist Guard Violation — `f_fold`) |
+|---|---|---|---|---|
+| `0.999 → 1.001` (`0 → 1`) | `1, 4, 6 kHz` (`f_src <= 7.2 kHz`) | `12, 16, 18 kHz` (`[11.52, 21.60] kHz`) | `8, 10 kHz` | None |
+| `1.499 → 1.501` (`1 → 2`) | `1, 4 kHz` (`f_src <= 5.4 kHz`) | `10, 12 kHz` (`[8.64, 14.40] kHz`) | `6, 8, 18 kHz` | `16 kHz` (`23,984.0 Hz`, Nyquist) |
+| `1.999 → 2.001` (`2 → 3`) | `1 kHz` (`f_src <= 3.6 kHz`) | `6, 8, 10 kHz` (`[5.76, 10.80] kHz`) | `4, 16, 18 kHz` | `12 kHz` (`23,988.0 Hz`, Nyquist) |
+| `2.999 → 3.001` (`3 → 4`) | `1 kHz` (`f_src <= 2.7 kHz`) | `6 kHz` (`[4.32, 7.20] kHz`) | `4, 10, 12, 18 kHz` | `8 kHz` (`23,992.0 Hz`, Nyquist), `16 kHz` (`16.0 Hz`, DC) |
+| `3.999 → 4.001` (`4 → 4` clamp) | **`1, 4 kHz`** (`\|ΔA_dB\| <= 0.1 dB`; `f_fold = 3.999/4.001, 15.996/16.004 kHz`) | N/A (same Band `4`, no switch) | `8, 10, 16 kHz` (`\|ΔA_dB\| <= 0.1 dB`) | `6 kHz` (`23,994.0 Hz`, Nyquist), `12 kHz` (`12.0 Hz`, DC), `18 kHz` (`23,982.0 Hz`, Nyquist) |
+
+  - Compute the **absolute** amplitude ratio directly (no `100 Hz` renormalization):
+    **`ΔA_dB(f_src) = 20 * log10(A_src(inc_above, f_src) / A_src(inc_below, f_src))`**
+  - **Every** actual band-switch upper-band attenuation step (`ΔA_dB < 0`) must be measured, published, and reviewed (never hidden).
 
 ### 5.4 Other Required Tests
 - Phase lookup boundary & rollover carry cases (Section 2.3).
