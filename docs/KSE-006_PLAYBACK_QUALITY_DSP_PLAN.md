@@ -96,14 +96,40 @@ This audit identifies **five concrete playback-quality and DSP gaps** between KS
 | Method | Taps / Frame | Relative CPU Cost | Passband Flatness & Stopband Aliasing | Loop-Boundary Complexity | RT Suitability |
 |---|---:|---|---|---|---|
 | **2-point Linear** (current) | 2 | 1× (baseline) | High-freq rolloff; poor imaging rejection (`-15` to `-30 dB` typical on upper octaves) | Trivial (`idx0`, `idx1`) | Excellent (baseline) |
-| **4-point Cubic Hermite (Catmull-Rom)** | 4 | ~2–3× | Significantly lower passband droop and smoother derivative; modest reduction in high-frequency imaging | Low (4-tap wrap helper across loop/bounds) | **Excellent** — zero tables, branch-predictable, tiny register footprint |
-| **4-point Lagrange** | 4 | ~2–3× | Slightly better LF passband than Hermite, worse aliasing/oscillation near discontinuities | Low | Good, slightly less smooth than Hermite for audio |
-| **Windowed Sinc (Polyphase FIR, e.g., 16-tap, 256 phases)** | 16–32 | ~8–16× | Near-transparent passband; strong aliasing rejection (`-60` to `-90 dB`) | Medium (multi-tap wrap + pre-computed off-RT table) | Good for high-quality/offline mode; higher cache pressure on mobile/Android |
+| **4-point Cubic Hermite (Catmull-Rom)** | 4 | ~2–3× | Lower passband droop and smoother derivative than linear; **NOT sufficient anti-aliasing alone for `phase_increment > 1.0`** | Low (4-tap wrap helper across loop/bounds) | **Excellent** — zero tables, branch-predictable, tiny register footprint |
+| **4-point Lagrange** | 4 | ~2–3× | Slightly better LF passband than Hermite, worse aliasing/oscillation near discontinuities; **NOT sufficient anti-aliasing alone for `phase_increment > 1.0`** | Low | Good, slightly less smooth than Hermite for audio |
+| **Windowed Sinc (Polyphase FIR, 16-tap, 256 phases)** | 16–32 | ~8–16× | Near-transparent passband; strong aliasing rejection when cutoff scales with `phase_increment` (`-60` to `-90 dB` target) | Medium (multi-tap wrap + pre-computed off-RT table) | Good for high-quality/offline mode; higher cache pressure on mobile/Android |
 
 **Engineering assessment:**
 - **Do not** replace `Linear` silently — keep `InterpolationMode::Linear` as the default for backward compatibility and exact KSE-005 golden reference reproduction (`G01`–`G13`).
-- **`CubicHermite4`** is the best first upgrade for real-time efficiency and zero table memory (0 extra heap bytes!).
-- **`WindowedSinc16`** (fixed-phase polyphase table computed once off-RT) is the right candidate for a later `High` / offline quality mode, evaluated quantitatively with FFT SNR/THD+N and controlled matched-loudness A/B listening tests.
+- **`CubicHermite4`** is a worthwhile first real-time upgrade for reconstruction smoothness and zero table memory (0 extra heap bytes), **but it does not eliminate aliasing when `phase_increment > 1.0`** (large upward pitch transposition or downsampling). It must not be described or marketed as an anti-aliasing solution by itself.
+- **`WindowedSinc16`** (fixed-phase polyphase table computed once off-RT with phase-increment-aware cutoff) is the required candidate for genuine alias suppression in high-quality/offline playback, evaluated quantitatively with separate interpolation-error and alias-rejection measurements plus controlled matched-loudness A/B listening tests.
+
+### 4.1 Distinction Between Interpolation, Anti-Aliasing, SRC, and Pitch Transposition
+
+These four concepts are distinct and must remain explicitly separated in APIs, documentation, and test metrics:
+
+1. **Interpolation quality:** How accurately intermediate values are reconstructed between discrete stored source samples at fractional index positions (measured primarily for `phase_increment <= 1.0`, e.g., passband flatness and waveform reconstruction SNR).
+2. **Anti-alias filtering:** Attenuating source-signal energy that would fold above the output Nyquist frequency (`f_out_nyq = output_sample_rate / 2`) when stepping through the source faster than one sample per output frame (`phase_increment > 1.0`). Higher-order polynomial interpolators (such as Cubic Hermite) do **not** provide a sharp stopband cutoff at `f_out_nyq`.
+3. **Sample-rate conversion (SRC):** Mapping the stored asset timebase to the engine output timebase via `src_ratio = asset.sample_rate / output_sample_rate` (currently fixed `output_sample_rate = 48,000 Hz`).
+4. **Pitch transposition:** Shifting perceived pitch via `pitch_ratio = exp2((semitone_offset + tuning_cents / 100.0) / 12.0)`. The combined source-sample step per output frame is `phase_increment = src_ratio * pitch_ratio`.
+
+### 4.2 Proposed Windowed-Sinc / Polyphase Filter Specification (Pre-Implementation)
+
+Before implementing `WindowedSinc16`, the following design parameters are proposed for review:
+
+- **Cutoff rule (phase-increment aware):**
+  - Normalized cutoff frequency in cycles per source sample:
+    `f_c = min(0.45, 0.45 / max(1.0, phase_increment))`
+  - When `phase_increment <= 1.0`, the filter acts as a fractional-delay interpolator with passband up to `0.45` of source Nyquist.
+  - When `phase_increment > 1.0`, `f_c` scales inversely with `phase_increment` so the stopband attenuates energy above the output Nyquist frequency before decimation. For real-time efficiency, either compute kernel taps dynamically when `phase_increment` exceeds the cached band or pre-build a small immutable set of cutoff bands off-RT (e.g., `1.0×`, `1.5×`, `2.0×`, `3.0×`, `4.0×`, selecting the next-higher safe band).
+- **Tap count:** `kSincTaps = 16` symmetric taps per phase (even count, centered on fractional offset `μ ∈ [0, 1)`). A future `32`-tap tier may be evaluated separately if stopband rejection proves insufficient.
+- **Phase count:** `kSincPhases = 256` uniformly spaced fractional phases over `[0, 1)` (nearest-phase selection initially, with linear interpolation between adjacent phases documented as an optional refinement if phase-quantization noise is measurable).
+- **Window function:** 4-term **Blackman-Harris** window (zero tuning parameters, ~`-92 dB` peak sidelobe in the continuous ideal case; actual in-band attenuation depends on tap count and transition width).
+- **Coefficient normalization:** Each phase `p ∈ [0, kSincPhases)` is computed in `double` as `h_p[k] = w(x_k) * 2 * f_c * sinc(2 * f_c * x_k)` and **explicitly normalized so `Σ h_p[k] == 1.0`** before narrowing to `float`, guaranteeing unity DC gain and preventing amplitude modulation across fractional phases.
+- **Boundary behavior:**
+  - **Looped playback (`loop_enabled == true`):** Every tap index wraps modulo `loop_len` inside `[loop_start_frame, loop_end_frame)` for any `loop_len >= 1`.
+  - **Non-looping playback (`loop_enabled == false`):** Out-of-range tap indices clamp to `[sample_start, effective_end - 1]`, matching KSE-005's non-loop end-hold convention while preserving unity DC gain across boundaries.
 
 ---
 
@@ -128,10 +154,19 @@ Technical justification:
   - `include/kestrel/sample_cursor.hpp`, `src/sample_cursor.cpp` (keep `SampleCursor` 48 bytes; add overload or optional `InterpolationMode` parameter).
   - `include/kestrel/offline_renderer.hpp`, `src/offline_renderer.cpp` (`OfflineRenderConfig::interpolation_mode{InterpolationMode::Linear}`).
   - New: `include/kestrel/resampler_table.hpp`, `src/resampler_table.cpp` (only if `WindowedSinc16` is approved for DSP-001b).
-- **Data flow:** Off-RT creates optional immutable polyphase table → RT reads 2/4/16 wrapped taps per frame in `double` → finite-checked float output.
-- **Risks & performance:** 4-tap wrap edge cases (`loop_len < 4`, `frame_count < 4`, `sample_start > 0`). Benchmark ns/frame separately from correctness tests.
-- **Required tests:** Bit-exact `Linear` regression on all 24 KSE-005 WAVs; impulse/DC/sine continuity tests for `CubicHermite4`; short-loop (`len = 1, 2, 3`) wrap tests; FFT aliasing/SNR comparison on `+7 st`, `+12 st`, `+24 st`, `+37 st`; matched-loudness A/B listening pair (user-reviewed).
-- **Acceptance criteria:** Zero allocations in RT render; `0` regression diffs in `Linear` mode; measurable stopband/aliasing improvement documented for `CubicHermite4`/`WindowedSinc16` with preserved reference renders; clean Windows Release + Linux CI.
+- **Data flow:** Off-RT creates optional immutable polyphase table (per Section 4.2) → RT reads `2` (`Linear`), `4` (`CubicHermite4`), or `16` (`WindowedSinc16`) wrapped taps per frame in `double` → finite-checked float output.
+- **Risks & performance:** Multi-tap wrap edge cases (`loop_len < 4`, `loop_len < 16`, `frame_count < 16`, `sample_start > 0`). Fixed-band `WindowedSinc16` tables trade off memory (`bands × 256 × 16 × 4 B` = `16 KiB` per cutoff band) against stopband tightness. Benchmark `ns/frame/voice` separately from correctness tests.
+- **Required tests:**
+  - Bit-exact `Linear` regression on all 24 KSE-005 golden WAVs.
+  - Impulse, DC unity, and sine continuity tests for `CubicHermite4` and `WindowedSinc16`.
+  - **Frequency sweeps** (log chirp across `20 Hz–20 kHz`) comparing passband droop and folded aliasing across modes.
+  - **High-frequency sine tests** at multiple pitch ratios (`phase_increment = 0.5×, 1.0×, 1.5×, 2.0×, 4.0×`, plus `+37 st` short loop).
+  - **Passband and stopband measurements** reported separately from total error.
+  - **Alias rejection measurements** (in `dBc` relative to fundamental, isolated from **interpolation-error / reconstruction SNR** results).
+  - **Loop-boundary continuity** tests for short loops (`len = 1, 2, 3`) and standard periodic loops (`len = 128`).
+  - **CPU benchmarks per active voice** (`ns/frame/voice` and `RTF`) executed separately from unit tests.
+  - Matched-loudness A/B listening pair (user-reviewed).
+- **Acceptance criteria:** Zero allocations in RT render; `0` regression diffs in `Linear` mode; separately reported interpolation-error and alias-rejection metrics with preserved reference renders; confirmed loop-boundary stability; clean Windows Release + Linux CI.
 
 ### DSP-002 — Velocity-to-Amplitude Response & Curves
 - **Objective & scope:** Add explicit, opt-in velocity amplitude scaling (e.g., `VelocityCurve`: `Bypass` default for KSE-005 parity, `Linear`, `Power`/`Gamma`) applied at voice initialization in `sample_cursor`.
@@ -142,14 +177,20 @@ Technical justification:
 - **Required tests:** Boundary velocities (`1`, `64`, `127`), monotonicity, `Bypass` bit-exactness, combined with `G05` velocity layers, plus listening check.
 - **Acceptance criteria:** Monotonic response, exact analytic gain values within `1e-5`, zero RT allocation, Windows + Linux CI green.
 
-### DSP-003 — Per-Voice / Per-Group State-Variable Filter (SVF) & Modulation
-- **Objective & scope:** Implement a portable, zero-allocation **Topology-Preserving Transform (TPT) / Zero-Delay Feedback (ZDF) SVF** (Lowpass/Highpass/Bandpass) with bounded per-voice state array parallel to `SampleCursor` (keeping `SampleCursor` at 48 bytes), plus velocity-to-cutoff and envelope-to-cutoff modulation and per-sample coefficient smoothing.
-- **Dependencies:** `DSP-002`.
+### DSP-003 — Per-Voice State-Variable Filter (SVF) & Modulation *(Per-Group Deferred to DSP-004)*
+- **Objective & scope:** Implement a portable, zero-allocation **Topology-Preserving Transform (TPT) / Zero-Delay Feedback (ZDF) SVF** (Lowpass/Highpass/Bandpass) with explicit separation between per-voice and per-group filtering:
+  - **Included in `DSP-003` (first filter milestone): Per-voice filter only.**
+    - State: bounded `std::span<VoiceFilterState>` array sized `max_voices`, parallel to `SampleCursor` (keeping `SampleCursor` strictly at `48` bytes). Reset immediately on `VoiceId` change.
+    - Signal-chain position: `Sample Interpolation → Velocity/Zone/Group Gain → Envelope → Per-Voice SVF (smoothed cutoff from base + velocity + env + key tracking) → Pan → Accumulate`.
+  - **Deferred to `DSP-004`: Per-group / per-bus filter.**
+    - State: fixed-capacity array of `GroupFilterState` / `BusFilterState` (one stereo SVF state pair per group/bus, pre-allocated off-RT).
+    - Signal-chain position: `Voices Summed per Group/Bus → Per-Group/Bus SVF → Aux Sends → Master Sum → Master Inserts`.
+    - Deferred because per-group filtering requires the separate group/bus accumulation buffers introduced in `DSP-004` rather than flat stereo summing.
+- **Dependencies:** `DSP-002` (per-voice); `DSP-004` (per-group).
 - **Likely affected files/APIs:**
   - New: `include/kestrel/filter_svf.hpp`, `src/filter_svf.cpp`.
   - Additive optional filter params in `include/kestrel/instrument_manifest.hpp` (schema-compatible defaults: `enabled = false`).
-  - Parallel `std::span<VoiceFilterState>` passed into render path.
-- **Data flow:** Voice sample → SVF (smoothed cutoff from base + velocity + env + key tracking) → pan → accumulate. State reset on `VoiceId` change.
+  - Parallel `std::span<VoiceFilterState>` passed into the block render path.
 - **Risks & performance:** Denormal safety (explicit flush-to-zero threshold `|x| < 1e-30F`), frequency clamping (`[20 Hz, 0.45 × sample_rate]`), resonance stability (`Q` clamped). CPU cost scales with active voices when enabled; `0` cost when bypassed.
 - **Required tests:** Impulse/frequency response against analytic 2-pole Butterworth/SVF curves, stability at extreme cutoff/resonance, velocity-cutoff modulation check, denormal/non-finite check, zero-alloc RT verification, listening A/B test.
 - **Acceptance criteria:** Exact cutoff/slope verification within documented dB tolerance, zero denormals/NaNs, bypassed bit-exactness, Windows + Linux CI green.
@@ -194,7 +235,13 @@ Technical justification:
 
 - **Correctness tests (CTest):** Separate from benchmarks per `AGENTS.md`. Every milestone preserves all existing KSE-001–KSE-005 suites (`15/15` baseline) and adds targeted unit/integration tests with synthetic fixtures only.
 - **Golden regression preservation:** All `24` KSE-005 golden WAVs (`golden_manifest.json` SHA-256 `972BB8234068145467753852DA158278AEFCBF9BE286DAACEFB275AFF0E0A721`) remain unmodified when KSE-006 features are at their default/bypass settings.
-- **Performance measurements:** Recorded separately using a dedicated benchmark harness reporting `ns/frame`, `voices × kHz`, and `RTF` (`render_time / audio_duration`) on Release builds without contaminating pass/fail unit tests.
+- **Performance measurements:** Strictly **separate** from correctness unit tests (per `AGENTS.md`). Executed via a dedicated benchmark harness with **no pass/fail timing gates inside CTest**. Every recorded benchmark result **must** report:
+  - Sample rate (e.g., `48,000 Hz`)
+  - Block size (e.g., `128` frames)
+  - Active voice count (e.g., `1`, `16`, `64`)
+  - Compiler & exact version (e.g., `MSVC 19.51.36256.0`, `GCC 15.x`, `Clang 17.x`)
+  - Build configuration & flags (e.g., `Release`, `/W4 /WX /permissive-` or `-O3 -Wall -Wextra -Wpedantic -Werror`)
+  - Metrics: `ns/frame/voice` and `RTF` (`render_time / audio_duration`).
 - **Controlled A/B listening:** Every audible DSP milestone emits matched-loudness listening pairs (`-18 dBFS` RMS target, `-1 dBFS` peak ceiling) plus native-level pairs where dynamics are under test, reviewed by the user before acceptance.
 - **Zero-allocation RT verification:** Reuse scoped `operator new`/`delete` instrumentation across all RT render paths.
 - **Build & CI:** Strict warnings (`/W4 /WX /permissive-` on MSVC Release, `-Wall -Wextra -Wpedantic -Werror` on Ubuntu GCC/Clang CI).
