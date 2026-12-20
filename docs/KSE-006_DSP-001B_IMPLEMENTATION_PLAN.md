@@ -88,14 +88,19 @@ if (phase >= kSincPhases) {
 
 ### 2.4 Cutoff-Band Quantization Analysis (No Dynamic RT Coefficients)
 
-Band selection chooses the smallest `B_b >= phase_increment` (clamping `phase_increment > 4.0×` deterministically to Band `4`). Stepping across a band boundary causes a discrete step drop in cutoff frequency:
+Band selection chooses the smallest `B_b >= phase_increment` (clamping `phase_increment > 4.0×` deterministically to Band `4`). Because the cursor advances by `position_frames += phase_increment`, output frequency scales as **`f_out = f_src * phase_increment`**:
+- **Source-frequency cutoff:** `f_src_cutoff(b) = f_c(b) * 48,000 Hz`
+- **Output-frequency cutoff:** **`f_out_cutoff(b, inc) = f_c(b) * 48,000 Hz * inc`**
 
-| Transition | Band Step | `f_c` Step (cycles/src) | Cutoff Drop | Worst-Case Output Corner (`f_c * 48k / inc`) |
-|---|---|---:|---:|---:|
-| `1.000 → 1.001` | `1.0× → 1.5×` | `0.4500 → 0.3000` | `-33.3%` | `21.6 kHz → 14.4 kHz` |
-| `1.500 → 1.501` | `1.5× → 2.0×` | `0.3000 → 0.2250` | `-25.0%` | `14.4 kHz → 10.8 kHz` |
-| `2.000 → 2.001` | `2.0× → 3.0×` | `0.2250 → 0.1500` | `-33.3%` | `10.8 kHz → 7.2 kHz` |
-| `3.000 → 3.001` | `3.0× → 4.0×` | `0.1500 → 0.1125` | `-25.0%` | `7.2 kHz → 5.4 kHz` |
+Stepping across a band boundary causes a discrete step drop in both source and output cutoff frequencies:
+
+| Transition | Band Step | `f_c` Step (cyc/src) | `f_src_cutoff` Step | Cutoff Drop | `f_out_cutoff` (`f_c * 48k * inc`) |
+|---|---|---:|---:|---:|---:|
+| `0.999 → 1.001` | `1.0× → 1.5×` | `0.4500 → 0.3000` | `21.60 → 14.40 kHz` | `-33.3%` | `21.578 → 14.414 kHz` |
+| `1.499 → 1.501` | `1.5× → 2.0×` | `0.3000 → 0.2250` | `14.40 → 10.80 kHz` | `-25.0%` | `21.586 → 16.211 kHz` |
+| `1.999 → 2.001` | `2.0× → 3.0×` | `0.2250 → 0.1500` | `10.80 → 7.20 kHz` | `-33.3%` | `21.589 → 14.407 kHz` |
+| `2.999 → 3.001` | `3.0× → 4.0×` | `0.1500 → 0.1125` | `7.20 → 5.40 kHz` | `-25.0%` | `21.593 → 16.205 kHz` |
+| `3.999 → 4.001` *(clamp)* | `4.0× → 4.0×` | `0.1125 → 0.1125` | `5.40 → 5.40 kHz` | `0.0%` | `21.595 → 21.605 kHz` |
 
 - **Accepted tradeoff:** Fixed 5-band immutable tables guarantee **zero** RT coefficient generation, allocation, or mutation. Slight over-filtering immediately above a band threshold is expected and documented. Above `4.0×`, clamping to Band `4` provides partial attenuation only.
 
@@ -172,9 +177,11 @@ Using `eff_i1` (after nearest-phase rollover carry) and signed `rel = static_cas
   - `A_out(inc, f_out)`: output tone amplitude measured when rendering source tone `f_src = f_out / inc` at step `inc` (holds output frequency at `f_out`).
   - `A_src(inc, f_src)`: output tone amplitude measured when rendering fixed source tone `f_src` at step `inc` (output frequency `f_out = f_src * inc`).
 - **Deterministic passband frequency points:** Using the non-looping `N_src = 24,576` (`pos_0 = 16.0`) source from Section 5.1, evaluate each supported band `inc ∈ {1.0, 1.5, 2.0, 3.0, 4.0}` across output frequencies `f_out ∈ {100, 250, 500, 1000, 2000, 4000, 6000, 8000, 10000, 12000, 14000, 16000, 18000, 20000} Hz` (`N_out = 4,096`).
+  - `f_src_cutoff(b) = f_c(b) * 48,000 Hz`
+  - `f_out_cutoff(b, inc) = f_c(b) * 48,000 Hz * inc` *(equals `21,600 Hz` at every exact band ratio `inc = B_b`)*
   - `gain_dB(inc, f_out) = 20 * log10(A_out(inc, f_out) / A_out(inc, 100))`
-  - **Passband ripple:** `max(gain_dB) - min(gain_dB)` across `f_out ∈ [100 Hz, 0.7 * f_c(b) * 48000 / inc]` (initial gate: `<= 1.0 dB`).
-  - **Transition attenuation:** Report `gain_dB` at `0.5, 0.8, 1.0, 1.2 × (f_c(b) * 48000 / inc)`.
+  - **Passband ripple:** `max(gain_dB) - min(gain_dB)` across `f_out ∈ [100 Hz, 0.7 * f_c(b) * 48,000 * inc]` (initial gate: `<= 1.0 dB`).
+  - **Transition attenuation:** Report `gain_dB` at `0.5, 0.8, 1.0, 1.2 × f_out_cutoff(b, inc)` (for points `< 24,000 Hz` output Nyquist).
 - **Quantitative band-transition comparison (absolute amplitude delta — NO per-increment `100 Hz` renormalization):**
   Let `b_below = select_band(inc_below)` and `b_above = select_band(inc_above)`, and let `f_fold(f) = min(mod(f, 48000), 48000 - mod(f, 48000))`.
   - **Deterministic DC/Nyquist estimator-validity guard:** For the one-sided `±4`-bin Parseval estimator (`N_out = 4,096`, `Δf = 11.71875 Hz/bin`) to keep `[k_t - 4, k_t + 4]` strictly inside `[1, 2047]` (excluding DC bin `0` and Nyquist bin `2048`), require **both** `f_fold(f_src * inc_below)` and `f_fold(f_src * inc_above)` to lie within **`[58.59 Hz, 23,941.41 Hz]`** (`>= 5` bins from DC and Nyquist). Any frequency failing this guard for a given pair is **EXCLUDED** from acceptance and never silently averaged.
