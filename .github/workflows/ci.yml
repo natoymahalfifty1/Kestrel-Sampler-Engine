@@ -21,6 +21,10 @@ jobs:
         env:
           KESTREL_GOLDEN_OUT_DIR: ${{ github.workspace }}/golden-artifacts
         run: ./build/kestrel_golden_reference_tests
+      - name: Generate Extended Listening-Only Audio Artifacts
+        env:
+          KESTREL_EXTENDED_LISTENING_DIR: ${{ github.workspace }}/golden-artifacts/listening_extended
+        run: ./build/kestrel_extended_listening_tests
       - name: Upload Golden Reference Audio Artifact
         uses: actions/upload-artifact@v4
         with:

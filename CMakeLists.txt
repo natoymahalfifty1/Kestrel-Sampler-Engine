@@ -211,4 +211,16 @@ if(KESTREL_BUILD_TESTS)
         target_compile_options(kestrel_golden_reference_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
     add_test(NAME kestrel_golden_reference_tests COMMAND kestrel_golden_reference_tests)
+
+    add_executable(kestrel_extended_listening_tests
+        tests/extended_listening_tests.cpp
+    )
+    target_link_libraries(kestrel_extended_listening_tests PRIVATE kestrel_core)
+    target_compile_features(kestrel_extended_listening_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(kestrel_extended_listening_tests PRIVATE /W4 /WX /permissive-)
+    else()
+        target_compile_options(kestrel_extended_listening_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME kestrel_extended_listening_tests COMMAND kestrel_extended_listening_tests)
 endif()
