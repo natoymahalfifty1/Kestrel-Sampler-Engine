@@ -1,6 +1,7 @@
 #include "kestrel/offline_renderer.hpp"
 
 #include "kestrel/midi_scheduler.hpp"
+#include "kestrel/resampler_table.hpp"
 #include "kestrel/sample_cursor.hpp"
 #include "kestrel/wav_writer.hpp"
 
@@ -55,10 +56,11 @@ namespace {
             "max_tail_frames must be <= kMaxTailFrames");
     }
     if (config.interpolation_mode != InterpolationMode::Linear &&
-        config.interpolation_mode != InterpolationMode::CubicHermite4) {
+        config.interpolation_mode != InterpolationMode::CubicHermite4 &&
+        config.interpolation_mode != InterpolationMode::WindowedSinc32) {
         return make_render_error(
             RenderErrorCode::InvalidConfig,
-            "interpolation_mode must be Linear or CubicHermite4");
+            "interpolation_mode must be Linear, CubicHermite4, or WindowedSinc32");
     }
     return RenderError{};
 }
@@ -234,6 +236,14 @@ template <typename EmitFn>
     report = RenderReport{};
     report.eot_frame = schedule.eot_frame;
 
+    std::unique_ptr<const ResamplerTable> resampler_table;
+    if (config.interpolation_mode == InterpolationMode::WindowedSinc32) {
+        resampler_table = ResamplerTable::create();
+        if (!resampler_table) {
+            return make_render_oom_error();
+        }
+    }
+
     const std::uint64_t tail_budget =
         std::min(config.max_tail_frames, config.max_render_frames - schedule.eot_frame);
 
@@ -297,7 +307,8 @@ template <typename EmitFn>
         const std::span<float> env_span(env_scratch.data(), chunk);
 
         const PlaybackErrorCode pb_err = render_active_voices_block(
-            engine, samples, cursors, env_span, left_span, right_span, config.interpolation_mode);
+            engine, samples, cursors, env_span, left_span, right_span,
+            config.interpolation_mode, resampler_table.get());
         if (pb_err != PlaybackErrorCode::None) {
             if (pb_err == PlaybackErrorCode::NonFiniteOutput ||
                 pb_err == PlaybackErrorCode::NonFiniteSample) {

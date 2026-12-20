@@ -1,4 +1,5 @@
 #include "kestrel/sample_cursor.hpp"
+#include "kestrel/resampler_table.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -141,7 +142,86 @@ void compute_loop_hermite_taps(
 }
 
 [[nodiscard]] bool is_valid_interpolation_mode(const InterpolationMode mode) noexcept {
-    return mode == InterpolationMode::Linear || mode == InterpolationMode::CubicHermite4;
+    return mode == InterpolationMode::Linear ||
+           mode == InterpolationMode::CubicHermite4 ||
+           mode == InterpolationMode::WindowedSinc32;
+}
+
+[[nodiscard]] bool sinc32_channel_sample(
+    const float* channel_data,
+    const std::size_t start_u,
+    const std::size_t end_u,
+    const std::size_t lstart_u,
+    const std::size_t lend_u,
+    const bool loop_enabled,
+    const std::size_t base_i1,
+    const double frac,
+    const std::size_t band,
+    const ResamplerTable& table,
+    float& out_sample) noexcept {
+    std::size_t phase = static_cast<std::size_t>(
+        std::llround(frac * static_cast<double>(kSincPhases)));
+    std::size_t eff_i1 = base_i1;
+    const bool in_loop = loop_enabled && base_i1 >= lstart_u && base_i1 < lend_u;
+    if (phase >= kSincPhases) {
+        phase = 0U;
+        if (in_loop) {
+            const std::size_t llen = lend_u - lstart_u;
+            const std::size_t offset = base_i1 - lstart_u;
+            eff_i1 = (offset + 1U < llen) ? (base_i1 + 1U) : lstart_u;
+        } else {
+            const std::size_t rem = (end_u - 1U) - base_i1;
+            eff_i1 = (rem >= 1U) ? (base_i1 + 1U) : (end_u - 1U);
+        }
+    }
+
+    const std::span<const float, kSincTaps> coeffs = table.phase_coeffs(band, phase);
+    const bool eff_in_loop = loop_enabled && eff_i1 >= lstart_u && eff_i1 < lend_u;
+    double acc = 0.0;
+
+    if (eff_in_loop) {
+        const std::size_t llen = lend_u - lstart_u;
+        const std::size_t offset = eff_i1 - lstart_u;
+        for (std::size_t k = 0U; k < kSincTaps; ++k) {
+            const std::ptrdiff_t rel = static_cast<std::ptrdiff_t>(k) - 15;
+            std::size_t off_k = offset;
+            if (rel >= 0) {
+                const std::size_t dist = static_cast<std::size_t>(rel) % llen;
+                const std::size_t rem_to_end = llen - offset;
+                off_k = (dist < rem_to_end) ? (offset + dist) : (dist - rem_to_end);
+            } else {
+                const std::size_t dist = static_cast<std::size_t>(-rel) % llen;
+                off_k = (dist <= offset) ? (offset - dist) : (llen - (dist - offset));
+            }
+            const float raw = channel_data[lstart_u + off_k];
+            if (!std::isfinite(raw)) {
+                return false;
+            }
+            acc += static_cast<double>(raw) * static_cast<double>(coeffs[k]);
+        }
+    } else {
+        for (std::size_t k = 0U; k < kSincTaps; ++k) {
+            const std::ptrdiff_t rel = static_cast<std::ptrdiff_t>(k) - 15;
+            std::size_t tap_idx = eff_i1;
+            if (rel >= 0) {
+                const std::size_t rem = (end_u - 1U) - eff_i1;
+                const std::size_t urel = static_cast<std::size_t>(rel);
+                tap_idx = (urel <= rem) ? (eff_i1 + urel) : (end_u - 1U);
+            } else {
+                const std::size_t back = eff_i1 - start_u;
+                const std::size_t urel = static_cast<std::size_t>(-rel);
+                tap_idx = (urel <= back) ? (eff_i1 - urel) : start_u;
+            }
+            const float raw = channel_data[tap_idx];
+            if (!std::isfinite(raw)) {
+                return false;
+            }
+            acc += static_cast<double>(raw) * static_cast<double>(coeffs[k]);
+        }
+    }
+
+    out_sample = static_cast<float>(acc);
+    return std::isfinite(out_sample);
 }
 
 } // namespace
@@ -202,9 +282,13 @@ PlaybackErrorCode render_active_voices_block(
     const std::span<float> envelope_scratch,
     const std::span<float> out_left,
     const std::span<float> out_right,
-    const InterpolationMode interpolation_mode) noexcept {
+    const InterpolationMode interpolation_mode,
+    const ResamplerTable* const resampler_table) noexcept {
     if (!is_valid_interpolation_mode(interpolation_mode)) {
         return PlaybackErrorCode::InvalidInterpolationMode;
+    }
+    if (interpolation_mode == InterpolationMode::WindowedSinc32 && resampler_table == nullptr) {
+        return PlaybackErrorCode::MissingResamplerTable;
     }
     if (engine.sample_rate() != static_cast<double>(kOfflineOutputSampleRate)) {
         return PlaybackErrorCode::UnsupportedSampleRate;
@@ -288,6 +372,9 @@ PlaybackErrorCode render_active_voices_block(
         const std::size_t lstart_u = static_cast<std::size_t>(binding->loop_start_frame);
         const std::size_t lend_u = static_cast<std::size_t>(binding->loop_end_frame);
         const bool use_hermite = (interpolation_mode == InterpolationMode::CubicHermite4);
+        const bool use_sinc32 = (interpolation_mode == InterpolationMode::WindowedSinc32);
+        const std::size_t sinc_band =
+            use_sinc32 ? ResamplerTable::select_band(cursor.phase_increment) : 0U;
 
         // Precompute constant pan gains (Section 6.3).
         float mono_gain_l = 0.0F;
@@ -326,7 +413,33 @@ PlaybackErrorCode render_active_voices_block(
                 const std::size_t idx0 = static_cast<std::size_t>(pos);
                 const double frac = pos - static_cast<double>(idx0);
 
-                if (!use_hermite) {
+                if (use_sinc32) {
+                    if (asset->channel_count == 1U) {
+                        float sample = 0.0F;
+                        if (!sinc32_channel_sample(
+                                ch0, start_u, end_u, lstart_u, lend_u, true,
+                                idx0, frac, sinc_band, *resampler_table, sample)) {
+                            return PlaybackErrorCode::NonFiniteSample;
+                        }
+                        const float scaled = sample * cursor.linear_gain * env;
+                        left = scaled * mono_gain_l;
+                        right = scaled * mono_gain_r;
+                    } else {
+                        float sample_l = 0.0F;
+                        float sample_r = 0.0F;
+                        if (!sinc32_channel_sample(
+                                ch0, start_u, end_u, lstart_u, lend_u, true,
+                                idx0, frac, sinc_band, *resampler_table, sample_l) ||
+                            !sinc32_channel_sample(
+                                ch1, start_u, end_u, lstart_u, lend_u, true,
+                                idx0, frac, sinc_band, *resampler_table, sample_r)) {
+                            return PlaybackErrorCode::NonFiniteSample;
+                        }
+                        const float scale = cursor.linear_gain * env;
+                        left = sample_l * scale * stereo_gain_l;
+                        right = sample_r * scale * stereo_gain_r;
+                    }
+                } else if (!use_hermite) {
                     const std::size_t idx1 =
                         (idx0 + 1U < lend_u) ? (idx0 + 1U) : lstart_u;
                     if (asset->channel_count == 1U) {
@@ -384,7 +497,33 @@ PlaybackErrorCode render_active_voices_block(
                     const std::size_t idx0 = static_cast<std::size_t>(pos);
                     const double frac = pos - static_cast<double>(idx0);
 
-                    if (!use_hermite) {
+                    if (use_sinc32) {
+                        if (asset->channel_count == 1U) {
+                            float sample = 0.0F;
+                            if (!sinc32_channel_sample(
+                                    ch0, start_u, end_u, lstart_u, lend_u, false,
+                                    idx0, frac, sinc_band, *resampler_table, sample)) {
+                                return PlaybackErrorCode::NonFiniteSample;
+                            }
+                            const float scaled = sample * cursor.linear_gain * env;
+                            left = scaled * mono_gain_l;
+                            right = scaled * mono_gain_r;
+                        } else {
+                            float sample_l = 0.0F;
+                            float sample_r = 0.0F;
+                            if (!sinc32_channel_sample(
+                                    ch0, start_u, end_u, lstart_u, lend_u, false,
+                                    idx0, frac, sinc_band, *resampler_table, sample_l) ||
+                                !sinc32_channel_sample(
+                                    ch1, start_u, end_u, lstart_u, lend_u, false,
+                                    idx0, frac, sinc_band, *resampler_table, sample_r)) {
+                                return PlaybackErrorCode::NonFiniteSample;
+                            }
+                            const float scale = cursor.linear_gain * env;
+                            left = sample_l * scale * stereo_gain_l;
+                            right = sample_r * scale * stereo_gain_r;
+                        }
+                    } else if (!use_hermite) {
                         const std::size_t idx1 =
                             (idx0 + 1U < end_u) ? (idx0 + 1U) : idx0;
                         if (asset->channel_count == 1U) {
