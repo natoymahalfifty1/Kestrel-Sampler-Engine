@@ -10,6 +10,11 @@
 
 namespace kestrel {
 
+enum class InterpolationMode : std::uint8_t {
+    Linear = 0,
+    CubicHermite4 = 1,
+};
+
 enum class PlaybackErrorCode : std::uint8_t {
     None = 0,
     InvalidBufferSize,
@@ -20,6 +25,7 @@ enum class PlaybackErrorCode : std::uint8_t {
     InvalidCursorState,
     NonFiniteSample,
     NonFiniteOutput,
+    InvalidInterpolationMode,
 };
 
 /// Per-voice sample cursor matching KSE-005 v14 Section 6.1 layout.
@@ -57,6 +63,7 @@ static_assert(
     std::span<SampleCursor> cursors,
     std::span<float> envelope_scratch,
     std::span<float> out_left,
-    std::span<float> out_right) noexcept;
+    std::span<float> out_right,
+    InterpolationMode interpolation_mode = InterpolationMode::Linear) noexcept;
 
 } // namespace kestrel

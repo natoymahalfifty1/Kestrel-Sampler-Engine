@@ -54,6 +54,12 @@ namespace {
             RenderErrorCode::InvalidConfig,
             "max_tail_frames must be <= kMaxTailFrames");
     }
+    if (config.interpolation_mode != InterpolationMode::Linear &&
+        config.interpolation_mode != InterpolationMode::CubicHermite4) {
+        return make_render_error(
+            RenderErrorCode::InvalidConfig,
+            "interpolation_mode must be Linear or CubicHermite4");
+    }
     return RenderError{};
 }
 
@@ -291,7 +297,7 @@ template <typename EmitFn>
         const std::span<float> env_span(env_scratch.data(), chunk);
 
         const PlaybackErrorCode pb_err = render_active_voices_block(
-            engine, samples, cursors, env_span, left_span, right_span);
+            engine, samples, cursors, env_span, left_span, right_span, config.interpolation_mode);
         if (pb_err != PlaybackErrorCode::None) {
             if (pb_err == PlaybackErrorCode::NonFiniteOutput ||
                 pb_err == PlaybackErrorCode::NonFiniteSample) {
