@@ -215,6 +215,13 @@ Using `eff_i1` (after nearest-phase rollover carry) and signed `rel = static_cas
 | `2.999 → 3.001` (`B3 → B4`, `15,115.0 / 11,343.8 Hz`) | **`1, 18 kHz`** *(`18 kHz` folds to `5,982/6,018 Hz`)* | `6 kHz` (`[4.32, 7.20] kHz`) | `4, 10, 12 kHz` | `8 kHz` (`23,992.0 Hz`), `16 kHz` (`16.0 Hz`) |
 | `3.999 → 4.001` (`B4 → B4` clamp, `15,116.2 / 15,123.8 Hz`) | **`1, 10 kHz`** (`\|ΔA_dB\| <= 0.1 dB`; `f_fold = 3,999/4,001, 8,010/7,990 Hz`) | N/A (same Band `4`) | `4, 8, 16 kHz` (`\|ΔA_dB\| <= 0.1 dB`) | `6 kHz` (`23,994.0 Hz`), `12 kHz` (`12.0 Hz`), `18 kHz` (`23,982.0 Hz`) |
 
+- **Executable transition acceptance assertions (enforced in `kestrel_windowed_sinc_tests`):**
+  1. **Every In-Band Acceptance cell** on the four actual band-switch transitions (`0.999→1.001`, `1.499→1.501`, `1.999→2.001`, `2.999→3.001`): assert **`std::fabs(ΔA_dB) <= 0.5`**.
+  2. **Every Upper-Band Attenuation cell** on the four actual band-switch transitions: assert **`ΔA_dB < 0.0`**.
+  3. **Same-band clamp transition (`3.999 → 4.001`, `B4 → B4`):** assert **`std::fabs(ΔA_dB) <= 0.1`** as a mandatory pass/fail test assertion (not merely a reporting annotation) for **every** valid cell carrying that limit (`1, 10 kHz` in-band and `4, 8, 16 kHz` supplementary).
+  4. **Published measurements:** Actual measured numerical `ΔA_dB` values MUST be printed/published for **every valid transition cell**, including all supplementary cells (no pre-filled or invented results).
+  5. **Excluded cells:** Excluded cells are explicitly **omitted from amplitude acceptance assertions** because they violate the documented DC/Nyquist estimator-validity guard (`[58.59 Hz, 23,941.41 Hz]`).
+
 ### 5.4 Boundaries, Compatibility & Real-Time Safety Tests
 - Table coefficient finiteness, DC normalization, phase-0 interior symmetry, half-phase full symmetry, cross-phase mirror symmetry (`k' = 31 - k`), and center-tap decreasing trend across bands.
 - `128`-frame loop wrap (`127.5 → 0.0`), short loops `1, 2, 3`, non-loop `1, 2, 3`, Case A (`sample_start < loop_start_frame`), non-finite 32nd tap (`k = 31` → `NonFiniteSample`), `nullptr` table (`MissingResamplerTable`), `ScopedNoAllocations` zero-alloc check, and all `24` KSE-005 golden WAV hashes unchanged (`972BB8234068145467753852DA158278AEFCBF9BE286DAACEFB275AFF0E0A721`).
@@ -224,7 +231,7 @@ Using `eff_i1` (after nearest-phase rollover carry) and signed `rel = static_cas
 ## 6. Full-Renderer Benchmark & Acceptance Criteria
 
 - **Standalone Release benchmark (separate from CTest):** Must benchmark the **full `render_active_voices_block()` path** (not only an isolated MAC kernel) comparing `Linear`, `CubicHermite4`, and `WindowedSinc32` across voices `{1, 16, 64}` and block sizes `{64, 128, 512}` at `48,000 Hz`, recording OS, CPU, architecture, exact compiler version, Release flags, median `ns/frame/voice`, `RTF`, and table memory (`163,840` bytes).
-- **Acceptance criteria:** `16/16` CTest suites green on Windows Release (`/W4 /WX /permissive-`, `0` project warnings) and Linux CI (`-Wall -Wextra -Wpedantic -Werror`), `<= 1.0 dB` passband ripple on all 5 bands, alias-rejection gate passed with published `dBc` values, `0` RT allocations, `sizeof(SampleCursor) == 48` on 64-bit targets, and all `24` golden WAV hashes unchanged.
+- **Acceptance criteria:** `16/16` CTest suites green on Windows Release (`/W4 /WX /permissive-`, `0` project warnings) and Linux CI (`-Wall -Wextra -Wpedantic -Werror`), `<= 1.0 dB` passband ripple on all 5 bands, alias-rejection gate passed with published `dBc` values, **all Section 5.3 transition acceptance assertions passing (`std::fabs(ΔA_dB) <= 0.5` for all in-band switch cells, `ΔA_dB < 0.0` for all upper-band switch cells, `std::fabs(ΔA_dB) <= 0.1` for all valid `3.999→4.001` clamp cells, with actual numerical `ΔA_dB` published for every valid cell including supplementary cells, and excluded cells omitted from acceptance assertions)**, `0` RT allocations, `sizeof(SampleCursor) == 48` on 64-bit targets, and all `24` golden WAV hashes unchanged.
 
 ---
 
