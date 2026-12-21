@@ -79,6 +79,16 @@ namespace {
 
 namespace detail {
 
+bool is_valid_active_voice_snapshot(
+    const std::optional<VoiceSnapshot>& snapshot,
+    const std::size_t slot_index,
+    const VoiceId current_id) noexcept {
+    return snapshot.has_value() &&
+           snapshot->active &&
+           snapshot->slot_index == slot_index &&
+           snapshot->voice_id == current_id;
+}
+
 bool checked_mul(const std::size_t a, const std::size_t b, std::size_t& out) noexcept {
     if (a == 0U || b == 0U) {
         out = 0U;

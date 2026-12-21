@@ -905,10 +905,7 @@ PlaybackErrorCode render_active_voices_routed(
         }
 
         const std::optional<VoiceSnapshot> snapshot = engine.voice_snapshot_at_slot(slot_index);
-        if (!snapshot.has_value() ||
-            !snapshot->active ||
-            snapshot->slot_index != slot_index ||
-            snapshot->voice_id != current_id) {
+        if (!detail::is_valid_active_voice_snapshot(snapshot, slot_index, current_id)) {
             return PlaybackErrorCode::InvalidCursorState;
         }
 

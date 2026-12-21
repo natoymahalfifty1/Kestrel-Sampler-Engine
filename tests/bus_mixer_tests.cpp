@@ -1206,21 +1206,58 @@ void test_bus34_routed_preflight_validation() {
     }
     assert_zero_mutation();
 
-    // (j) & (k) Invalid active voice group_index / bus mapping (later slot 1 while slot 0 is valid)
+    // (j) Invalid active voice group_index (later slot 1 while slot 0 is valid) -- snapshot exact st1 passed to call!
     {
         auto bad_plan = valid_plan;
         bad_plan.group_count = 1U;
         bad_plan.group_to_bus.resize(1U);
         bad_plan.group_filters.resize(1U);
-        // Resize st.group_left/right/states to match plan.group_count=1 so plan/state preflight passes and slot 1 snapshot.group_index=1 fails!
         kestrel::BusMixerState st1;
         require(kestrel::allocate_bus_mixer_state(bad_plan, 2U, 16U, st1).code == kestrel::BusMixerErrorCode::None, "BUS-34(j) alloc");
         st1.voice_routing[0] = st.voice_routing[0];
         st1.voice_routing[1] = st.voice_routing[1];
+        st1.bus_left[0] = 0.75F;
+        st1.bus_right[0] = -0.25F;
+        st1.group_left[0] = 0.35F;
+        st1.group_right[0] = -0.15F;
+
+        const auto s1_c = snapshot_bytes(std::span<const kestrel::SampleCursor>(cursors));
+        const auto s1_r = snapshot_bytes(std::span<const kestrel::VoiceRoutingState>(st1.voice_routing));
+        const auto s1_f = snapshot_bytes(std::span<const kestrel::VoiceFilterState>(vfs));
+        const auto s1_bl = snapshot_bytes(std::span<const float>(st1.bus_left));
+        const auto s1_br = snapshot_bytes(std::span<const float>(st1.bus_right));
+        const auto s1_gl = snapshot_bytes(std::span<const float>(st1.group_left));
+        const auto s1_gr = snapshot_bytes(std::span<const float>(st1.group_right));
+        const auto s1_gs = snapshot_bytes(std::span<const kestrel::StereoFilterState>(st1.group_states));
+        const auto s1_bs = snapshot_bytes(std::span<const kestrel::StereoFilterState>(st1.bus_states));
+        const auto s1_e = snapshot_bytes(std::span<const float>(env));
+
         require(kestrel::render_active_voices_routed(
                     engine, bank, cursors, env, bad_plan, st1, 16U,
                     kestrel::InterpolationMode::Linear, nullptr, {}, vfs, vfc) == kestrel::PlaybackErrorCode::InvalidCursorState,
                 "BUS-34(j)/(m) later-slot active group_index >= group_count must fail");
+
+        require(bytes_equal(std::span<const kestrel::SampleCursor>(cursors), s1_c), "BUS-34(j) cursor mutated");
+        require(bytes_equal(std::span<const kestrel::VoiceRoutingState>(st1.voice_routing), s1_r), "BUS-34(j) st1 routing mutated");
+        require(bytes_equal(std::span<const kestrel::VoiceFilterState>(vfs), s1_f), "BUS-34(j) filter mutated");
+        require(bytes_equal(std::span<const float>(st1.bus_left), s1_bl), "BUS-34(j) st1 bus_left mutated");
+        require(bytes_equal(std::span<const float>(st1.bus_right), s1_br), "BUS-34(j) st1 bus_right mutated");
+        require(bytes_equal(std::span<const float>(st1.group_left), s1_gl), "BUS-34(j) st1 group_left mutated");
+        require(bytes_equal(std::span<const float>(st1.group_right), s1_gr), "BUS-34(j) st1 group_right mutated");
+        require(bytes_equal(std::span<const kestrel::StereoFilterState>(st1.group_states), s1_gs), "BUS-34(j) st1 group_states mutated");
+        require(bytes_equal(std::span<const kestrel::StereoFilterState>(st1.bus_states), s1_bs), "BUS-34(j) st1 bus_states mutated");
+        require(bytes_equal(std::span<const float>(env), s1_e), "BUS-34(j) env mutated");
+    }
+    assert_zero_mutation();
+
+    // (k) Explicit invalid bus mapping for an ACTIVE voice (slot 1 group 1 -> bus 2 >= bus_count 2)
+    {
+        auto bad_plan = valid_plan;
+        bad_plan.group_to_bus[1] = 2U;
+        require(kestrel::render_active_voices_routed(
+                    engine, bank, cursors, env, bad_plan, st, 16U,
+                    kestrel::InterpolationMode::Linear, nullptr, {}, vfs, vfc) == kestrel::PlaybackErrorCode::InvalidBufferSize,
+                "BUS-34(k) active voice invalid bus mapping must fail");
     }
     assert_zero_mutation();
 
@@ -1328,6 +1365,28 @@ void test_bus35_identity_pairing_and_bus_bounds() {
     st.voice_routing[0].voice_id = n1.voice_id;
     assert_unmodified();
 
+    // (G) Invalid active voice snapshot conditions via detail::is_valid_active_voice_snapshot
+    {
+        const auto valid_snap = engine.voice_snapshot_at_slot(0U);
+        require(valid_snap.has_value() &&
+                kestrel::detail::is_valid_active_voice_snapshot(valid_snap, 0U, n1.voice_id),
+                "BUS-35(G) valid snapshot failed");
+        require(!kestrel::detail::is_valid_active_voice_snapshot(std::nullopt, 0U, n1.voice_id),
+                "BUS-35(G) nullopt must fail");
+        auto bad_snap = *valid_snap;
+        bad_snap.active = false;
+        require(!kestrel::detail::is_valid_active_voice_snapshot(bad_snap, 0U, n1.voice_id),
+                "BUS-35(G) active==false must fail");
+        bad_snap = *valid_snap;
+        bad_snap.slot_index = 1U;
+        require(!kestrel::detail::is_valid_active_voice_snapshot(bad_snap, 0U, n1.voice_id),
+                "BUS-35(G) slot_index mismatch must fail");
+        bad_snap = *valid_snap;
+        bad_snap.voice_id = n1.voice_id + 1U;
+        require(!kestrel::detail::is_valid_active_voice_snapshot(bad_snap, 0U, n1.voice_id),
+                "BUS-35(G) voice_id mismatch must fail");
+    }
+
     // (H) Invalid resolved linear_gain
     for (const float bad_g : {kestrel::kMinBusLinearGain * 0.5F, kestrel::kMaxBusLinearGain * 1.1F, -1.0F, 0.0F,
                               std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
@@ -1338,12 +1397,19 @@ void test_bus35_identity_pairing_and_bus_bounds() {
         assert_unmodified();
     }
 
-    // (I) Invalid pan_gain_l / pan_gain_r
-    for (const float bad_p : {-0.1F, 1.01F, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
-        auto bp = valid_plan;
-        bp.buses[0].pan_gain_l = bad_p;
-        require(kestrel::render_active_voices_routed(engine, bank, cursors, env, bp, st, 16U) == kestrel::PlaybackErrorCode::InvalidBufferSize,
-                "BUS-35(I) pan_l failed");
+    // (I) Invalid pan_gain_l and pan_gain_r tested independently across negative, >1, +Inf, -Inf, NaN
+    for (const float bad_p : {-0.1F, 1.01F, std::numeric_limits<float>::infinity(),
+                              -std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
+        auto bp_l = valid_plan;
+        bp_l.buses[0].pan_gain_l = bad_p;
+        require(kestrel::render_active_voices_routed(engine, bank, cursors, env, bp_l, st, 16U) == kestrel::PlaybackErrorCode::InvalidBufferSize,
+                "BUS-35(I) pan_gain_l failed");
+        assert_unmodified();
+
+        auto bp_r = valid_plan;
+        bp_r.buses[0].pan_gain_r = bad_p;
+        require(kestrel::render_active_voices_routed(engine, bank, cursors, env, bp_r, st, 16U) == kestrel::PlaybackErrorCode::InvalidBufferSize,
+                "BUS-35(I) pan_gain_r failed");
         assert_unmodified();
     }
 
@@ -1450,15 +1516,52 @@ void test_bus36_endpoints_candidate_preflight_and_nan() {
             require(bytes_equal(std::span<const float>(st.bus_left), snap_bl), "BUS-36 bus_left mutated");
         };
 
-        // (G) Existing voice with negative position_frames / NaN phase_increment
-        const double orig_pos = cursors[0].position_frames;
-        cursors[0].position_frames = -1.0;
-        require(kestrel::render_active_voices_routed(
-                    engine, bank, cursors, env, valid_plan, st, 16U,
-                    kestrel::InterpolationMode::Linear, nullptr, {}, vfs, vfc) == kestrel::PlaybackErrorCode::InvalidCursorState,
-                "BUS-36(G) negative pos");
-        cursors[0].position_frames = orig_pos;
-        assert_slot0_intact();
+        // (G) Existing voice full numeric domain: position_frames, phase_increment, linear_gain, pan
+        {
+            const double orig_pos = cursors[0].position_frames;
+            for (const double bad_pos : {-1.0, std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()}) {
+                cursors[0].position_frames = bad_pos;
+                require(kestrel::render_active_voices_routed(
+                            engine, bank, cursors, env, valid_plan, st, 16U,
+                            kestrel::InterpolationMode::Linear, nullptr, {}, vfs, vfc) == kestrel::PlaybackErrorCode::InvalidCursorState,
+                        "BUS-36(G) bad position_frames");
+                cursors[0].position_frames = orig_pos;
+                assert_slot0_intact();
+            }
+
+            const double orig_inc = cursors[0].phase_increment;
+            for (const double bad_inc : {-0.5, std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()}) {
+                cursors[0].phase_increment = bad_inc;
+                require(kestrel::render_active_voices_routed(
+                            engine, bank, cursors, env, valid_plan, st, 16U,
+                            kestrel::InterpolationMode::Linear, nullptr, {}, vfs, vfc) == kestrel::PlaybackErrorCode::InvalidCursorState,
+                        "BUS-36(G) bad phase_increment");
+                cursors[0].phase_increment = orig_inc;
+                assert_slot0_intact();
+            }
+
+            const float orig_gain = cursors[0].linear_gain;
+            for (const float bad_gain : {-0.01F, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+                cursors[0].linear_gain = bad_gain;
+                require(kestrel::render_active_voices_routed(
+                            engine, bank, cursors, env, valid_plan, st, 16U,
+                            kestrel::InterpolationMode::Linear, nullptr, {}, vfs, vfc) == kestrel::PlaybackErrorCode::InvalidCursorState,
+                        "BUS-36(G) bad linear_gain");
+                cursors[0].linear_gain = orig_gain;
+                assert_slot0_intact();
+            }
+
+            const float orig_pan = cursors[0].pan;
+            for (const float bad_pan : {-1.01F, 1.01F, std::numeric_limits<float>::quiet_NaN(), -std::numeric_limits<float>::infinity()}) {
+                cursors[0].pan = bad_pan;
+                require(kestrel::render_active_voices_routed(
+                            engine, bank, cursors, env, valid_plan, st, 16U,
+                            kestrel::InterpolationMode::Linear, nullptr, {}, vfs, vfc) == kestrel::PlaybackErrorCode::InvalidCursorState,
+                        "BUS-36(G) bad pan");
+                cursors[0].pan = orig_pan;
+                assert_slot0_intact();
+            }
+        }
 
         // (H) Existing voice with inconsistent zone_index / asset_index
         const std::size_t orig_zi = cursors[0].zone_index;
@@ -1489,13 +1592,21 @@ void test_bus36_endpoints_candidate_preflight_and_nan() {
         vfs[0].ch[0].ic1eq = orig_ic1;
         assert_slot0_intact();
 
-        // (J) Non-finite enabled group/bus StereoFilterState rejected in Pass 1
+        // (J) Non-finite enabled group AND enabled bus StereoFilterState tested independently
         st.group_states[0].ch[0].ic2eq = std::numeric_limits<double>::infinity();
         require(kestrel::render_active_voices_routed(
                     engine, bank, cursors, env, valid_plan, st, 16U,
                     kestrel::InterpolationMode::Linear, nullptr, {}, vfs, vfc) == kestrel::PlaybackErrorCode::NonFiniteOutput,
                 "BUS-36(J) group state Inf");
         st.group_states[0].ch[0].ic2eq = 0.0;
+        assert_slot0_intact();
+
+        st.bus_states[0].ch[1].ic1eq = std::numeric_limits<double>::quiet_NaN();
+        require(kestrel::render_active_voices_routed(
+                    engine, bank, cursors, env, valid_plan, st, 16U,
+                    kestrel::InterpolationMode::Linear, nullptr, {}, vfs, vfc) == kestrel::PlaybackErrorCode::NonFiniteOutput,
+                "BUS-36(J) bus state NaN");
+        st.bus_states[0].ch[1].ic1eq = 0.0;
         assert_slot0_intact();
 
         // (E) & (K) Trigger slot 1 replacement whose zone_index is missing from a smaller SampleBank -> fails in Pass 1 with slot 0 intact!
@@ -1508,6 +1619,16 @@ void test_bus36_endpoints_candidate_preflight_and_nan() {
                     engine, bank_missing, cursors, env, valid_plan, st, 16U,
                     kestrel::InterpolationMode::Linear, nullptr, {}, vfs, vfc) == kestrel::PlaybackErrorCode::InvalidSampleBounds,
                 "BUS-36(E/K) later-slot missing binding must fail in Pass 1");
+        assert_slot0_intact();
+
+        // (F) Separate replacement-candidate preflight test for invalid asset metadata/bounds (zone_binding(1) exists, asset 1 corrupted)
+        kestrel::SampleBank bank_bad_asset = load_bank(m_ep, dir.path);
+        const_cast<kestrel::BoundedSampleAsset*>(bank_bad_asset.asset(1U))->frame_count = 0U;
+        require(bank_bad_asset.zone_binding(1U) != nullptr, "BUS-36(F) binding must exist");
+        require(kestrel::render_active_voices_routed(
+                    engine, bank_bad_asset, cursors, env, valid_plan, st, 16U,
+                    kestrel::InterpolationMode::Linear, nullptr, {}, vfs, vfc) == kestrel::PlaybackErrorCode::InvalidAsset,
+                "BUS-36(F) replacement candidate invalid asset metadata must fail in Pass 1");
         assert_slot0_intact();
     }
 
@@ -1719,33 +1840,54 @@ void test_bus38_direct_mixer_preflight() {
     require(kestrel::mix_and_process_buses(plan, st, ol, or_) == kestrel::BusMixerErrorCode::None,
             "BUS-38(E) muted bus state must be ignored");
 
-    // (A)-(D) Non-finite early group (0), later group (1), and bus (0) states with zero mutation
+    // (A)-(D) Non-finite early group (0), later group (1), and bus (0) states with complete zero-mutation verification
     st.group_left[0] = 0.25F;
+    st.group_right[0] = -0.15F;
+    st.bus_left[0] = 0.5F;
+    st.bus_right[0] = -0.5F;
     ol[0] = 0.33F;
     or_[0] = 0.44F;
     const auto snap_gs = snapshot_bytes(std::span<const kestrel::StereoFilterState>(st.group_states));
     const auto snap_bs = snapshot_bytes(std::span<const kestrel::StereoFilterState>(st.bus_states));
     const auto snap_gl = snapshot_bytes(std::span<const float>(st.group_left));
+    const auto snap_gr = snapshot_bytes(std::span<const float>(st.group_right));
+    const auto snap_bl = snapshot_bytes(std::span<const float>(st.bus_left));
+    const auto snap_br = snapshot_bytes(std::span<const float>(st.bus_right));
     const auto snap_ol = snapshot_bytes(std::span<const float>(ol));
+    const auto snap_or = snapshot_bytes(std::span<const float>(or_));
 
-    auto check_reject = [&](const char* label) {
+    auto check_reject = [&](const char* label,
+                            const std::vector<std::uint8_t>& cur_gs,
+                            const std::vector<std::uint8_t>& cur_bs) {
         require(kestrel::mix_and_process_buses(plan, st, ol, or_) == kestrel::BusMixerErrorCode::NonFiniteOutput, label);
         require(!kestrel::has_pending_mixer_tail(plan, st), "BUS-38(F) tail must be false on non-finite");
-        require(bytes_equal(std::span<const float>(st.group_left), snap_gl) &&
-                bytes_equal(std::span<const float>(ol), snap_ol),
-                "BUS-38(D) scratch/output mutated");
+        require(bytes_equal(std::span<const kestrel::StereoFilterState>(st.group_states), cur_gs) &&
+                bytes_equal(std::span<const kestrel::StereoFilterState>(st.bus_states), cur_bs) &&
+                bytes_equal(std::span<const float>(st.group_left), snap_gl) &&
+                bytes_equal(std::span<const float>(st.group_right), snap_gr) &&
+                bytes_equal(std::span<const float>(st.bus_left), snap_bl) &&
+                bytes_equal(std::span<const float>(st.bus_right), snap_br) &&
+                bytes_equal(std::span<const float>(ol), snap_ol) &&
+                bytes_equal(std::span<const float>(or_), snap_or),
+                "BUS-38(D) state/scratch/output mutated");
     };
 
     st.group_states[0].ch[0].ic1eq = std::numeric_limits<double>::quiet_NaN();
-    check_reject("BUS-38(A) early group NaN");
+    check_reject("BUS-38(A) early group NaN",
+                 snapshot_bytes(std::span<const kestrel::StereoFilterState>(st.group_states)),
+                 snapshot_bytes(std::span<const kestrel::StereoFilterState>(st.bus_states)));
     std::memcpy(st.group_states.data(), snap_gs.data(), snap_gs.size());
 
     st.group_states[1].ch[1].ic2eq = std::numeric_limits<double>::infinity();
-    check_reject("BUS-38(B) later group Inf");
+    check_reject("BUS-38(B) later group Inf",
+                 snapshot_bytes(std::span<const kestrel::StereoFilterState>(st.group_states)),
+                 snapshot_bytes(std::span<const kestrel::StereoFilterState>(st.bus_states)));
     std::memcpy(st.group_states.data(), snap_gs.data(), snap_gs.size());
 
     st.bus_states[0].ch[0].ic1eq = std::numeric_limits<double>::quiet_NaN();
-    check_reject("BUS-38(C) bus NaN");
+    check_reject("BUS-38(C) bus NaN",
+                 snapshot_bytes(std::span<const kestrel::StereoFilterState>(st.group_states)),
+                 snapshot_bytes(std::span<const kestrel::StereoFilterState>(st.bus_states)));
     std::memcpy(st.bus_states.data(), snap_bs.data(), snap_bs.size());
 
     // (G) Successful direct calls preserve group/bus tails across blocks
@@ -1793,21 +1935,31 @@ void test_bus39_cursor_numeric_domain() {
                 kestrel::PlaybackErrorCode::None,
             "BUS-39 pan=+1 must pass");
 
-    const auto snap_bl = snapshot_bytes(std::span<const float>(st.bus_left));
-    for (const float bad_g : {-0.01F, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
-        cursors[0].linear_gain = bad_g;
+    auto assert_bus39_reject = [&](const char* label) {
+        const auto snap_c = snapshot_bytes(std::span<const kestrel::SampleCursor>(cursors));
+        const auto snap_r = snapshot_bytes(std::span<const kestrel::VoiceRoutingState>(st.voice_routing));
+        const auto snap_bl = snapshot_bytes(std::span<const float>(st.bus_left));
+        const auto snap_br = snapshot_bytes(std::span<const float>(st.bus_right));
+        const auto snap_e = snapshot_bytes(std::span<const float>(env));
         require(kestrel::render_active_voices_routed(*eng_res.engine, bank, cursors, env, *plan_res.plan, st, 16U) ==
                     kestrel::PlaybackErrorCode::InvalidCursorState,
-                "BUS-39 bad linear_gain");
-        require(bytes_equal(std::span<const float>(st.bus_left), snap_bl), "BUS-39 mutated on bad gain");
+                label);
+        require(bytes_equal(std::span<const kestrel::SampleCursor>(cursors), snap_c) &&
+                bytes_equal(std::span<const kestrel::VoiceRoutingState>(st.voice_routing), snap_r) &&
+                bytes_equal(std::span<const float>(st.bus_left), snap_bl) &&
+                bytes_equal(std::span<const float>(st.bus_right), snap_br) &&
+                bytes_equal(std::span<const float>(env), snap_e),
+                "BUS-39 mutated state or buffers on rejection");
+    };
+
+    for (const float bad_g : {-0.01F, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+        cursors[0].linear_gain = bad_g;
+        assert_bus39_reject("BUS-39 bad linear_gain");
     }
     cursors[0].linear_gain = 1.0F;
     for (const float bad_p : {-1.01F, 1.01F, std::numeric_limits<float>::quiet_NaN(), -std::numeric_limits<float>::infinity()}) {
         cursors[0].pan = bad_p;
-        require(kestrel::render_active_voices_routed(*eng_res.engine, bank, cursors, env, *plan_res.plan, st, 16U) ==
-                    kestrel::PlaybackErrorCode::InvalidCursorState,
-                "BUS-39 bad pan");
-        require(bytes_equal(std::span<const float>(st.bus_left), snap_bl), "BUS-39 mutated on bad pan");
+        assert_bus39_reject("BUS-39 bad pan");
     }
 }
 
@@ -1839,36 +1991,52 @@ void test_bus40_public_validator_standalone() {
     {
         auto bad_st = st;
         bad_st.group_states.pop_back();
-        const auto snap = snapshot_bytes(std::span<const kestrel::StereoFilterState>(bad_st.group_states));
+        const auto snap_g = snapshot_bytes(std::span<const kestrel::StereoFilterState>(bad_st.group_states));
+        const auto snap_b = snapshot_bytes(std::span<const kestrel::StereoFilterState>(bad_st.bus_states));
         require(kestrel::validate_enabled_mixer_filter_states(valid_plan, bad_st) == kestrel::BusMixerErrorCode::InvalidBufferSize,
                 "BUS-40(B) failed");
-        require(bytes_equal(std::span<const kestrel::StereoFilterState>(bad_st.group_states), snap), "BUS-40(H) B");
+        require(bytes_equal(std::span<const kestrel::StereoFilterState>(bad_st.group_states), snap_g) &&
+                bytes_equal(std::span<const kestrel::StereoFilterState>(bad_st.bus_states), snap_b),
+                "BUS-40(H) B");
     }
 
     // (C) Undersized bus_states
     {
         auto bad_st = st;
         bad_st.bus_states.pop_back();
-        const auto snap = snapshot_bytes(std::span<const kestrel::StereoFilterState>(bad_st.bus_states));
+        const auto snap_g = snapshot_bytes(std::span<const kestrel::StereoFilterState>(bad_st.group_states));
+        const auto snap_b = snapshot_bytes(std::span<const kestrel::StereoFilterState>(bad_st.bus_states));
         require(kestrel::validate_enabled_mixer_filter_states(valid_plan, bad_st) == kestrel::BusMixerErrorCode::InvalidBufferSize,
                 "BUS-40(C) failed");
-        require(bytes_equal(std::span<const kestrel::StereoFilterState>(bad_st.bus_states), snap), "BUS-40(H) C");
+        require(bytes_equal(std::span<const kestrel::StereoFilterState>(bad_st.group_states), snap_g) &&
+                bytes_equal(std::span<const kestrel::StereoFilterState>(bad_st.bus_states), snap_b),
+                "BUS-40(H) C");
     }
 
     // (D) Mismatched group_filters / buses vectors
     {
+        const auto snap_g = snapshot_bytes(std::span<const kestrel::StereoFilterState>(st.group_states));
+        const auto snap_b = snapshot_bytes(std::span<const kestrel::StereoFilterState>(st.bus_states));
         auto bp = valid_plan;
         bp.group_filters.pop_back();
         require(kestrel::validate_enabled_mixer_filter_states(bp, st) == kestrel::BusMixerErrorCode::InvalidBufferSize,
                 "BUS-40(D) group_filters failed");
+        require(bytes_equal(std::span<const kestrel::StereoFilterState>(st.group_states), snap_g) &&
+                bytes_equal(std::span<const kestrel::StereoFilterState>(st.bus_states), snap_b),
+                "BUS-40(H) D1");
         bp = valid_plan;
         bp.buses.pop_back();
         require(kestrel::validate_enabled_mixer_filter_states(bp, st) == kestrel::BusMixerErrorCode::InvalidBufferSize,
                 "BUS-40(D) buses failed");
+        require(bytes_equal(std::span<const kestrel::StereoFilterState>(st.group_states), snap_g) &&
+                bytes_equal(std::span<const kestrel::StereoFilterState>(st.bus_states), snap_b),
+                "BUS-40(H) D2");
     }
 
     // (E) Invalid group_count / bus_count / inconsistent flags
     {
+        const auto snap_g = snapshot_bytes(std::span<const kestrel::StereoFilterState>(st.group_states));
+        const auto snap_b = snapshot_bytes(std::span<const kestrel::StereoFilterState>(st.bus_states));
         auto bp = valid_plan;
         bp.group_count = kestrel::kMaxMixerGroups + 1U;
         require(kestrel::validate_enabled_mixer_filter_states(bp, st) == kestrel::BusMixerErrorCode::InvalidBufferSize,
@@ -1885,30 +2053,42 @@ void test_bus40_public_validator_standalone() {
         bp.any_bus_filter_enabled = false;
         require(kestrel::validate_enabled_mixer_filter_states(bp, st) == kestrel::BusMixerErrorCode::InvalidBufferSize,
                 "BUS-40(E) bus flag failed");
+        require(bytes_equal(std::span<const kestrel::StereoFilterState>(st.group_states), snap_g) &&
+                bytes_equal(std::span<const kestrel::StereoFilterState>(st.bus_states), snap_b),
+                "BUS-40(H) E");
     }
 
     // (F) & (H) Early and later enabled group/bus non-finite integrators preserve all state bit-for-bit
     {
         auto bad_st = st;
         bad_st.group_states[0].ch[0].ic1eq = std::numeric_limits<double>::quiet_NaN();
-        auto snap = snapshot_bytes(std::span<const kestrel::StereoFilterState>(bad_st.group_states));
+        auto snap_g = snapshot_bytes(std::span<const kestrel::StereoFilterState>(bad_st.group_states));
+        auto snap_b = snapshot_bytes(std::span<const kestrel::StereoFilterState>(bad_st.bus_states));
         require(kestrel::validate_enabled_mixer_filter_states(valid_plan, bad_st) == kestrel::BusMixerErrorCode::NonFiniteOutput,
                 "BUS-40(F) early group failed");
-        require(bytes_equal(std::span<const kestrel::StereoFilterState>(bad_st.group_states), snap), "BUS-40(H) F1");
+        require(bytes_equal(std::span<const kestrel::StereoFilterState>(bad_st.group_states), snap_g) &&
+                bytes_equal(std::span<const kestrel::StereoFilterState>(bad_st.bus_states), snap_b),
+                "BUS-40(H) F1");
 
         bad_st = st;
         bad_st.group_states[1].ch[1].ic2eq = std::numeric_limits<double>::infinity();
-        snap = snapshot_bytes(std::span<const kestrel::StereoFilterState>(bad_st.group_states));
+        snap_g = snapshot_bytes(std::span<const kestrel::StereoFilterState>(bad_st.group_states));
+        snap_b = snapshot_bytes(std::span<const kestrel::StereoFilterState>(bad_st.bus_states));
         require(kestrel::validate_enabled_mixer_filter_states(valid_plan, bad_st) == kestrel::BusMixerErrorCode::NonFiniteOutput,
                 "BUS-40(F) later group failed");
-        require(bytes_equal(std::span<const kestrel::StereoFilterState>(bad_st.group_states), snap), "BUS-40(H) F2");
+        require(bytes_equal(std::span<const kestrel::StereoFilterState>(bad_st.group_states), snap_g) &&
+                bytes_equal(std::span<const kestrel::StereoFilterState>(bad_st.bus_states), snap_b),
+                "BUS-40(H) F2");
 
         bad_st = st;
         bad_st.bus_states[0].ch[1].ic1eq = -std::numeric_limits<double>::infinity();
-        snap = snapshot_bytes(std::span<const kestrel::StereoFilterState>(bad_st.bus_states));
+        snap_g = snapshot_bytes(std::span<const kestrel::StereoFilterState>(bad_st.group_states));
+        snap_b = snapshot_bytes(std::span<const kestrel::StereoFilterState>(bad_st.bus_states));
         require(kestrel::validate_enabled_mixer_filter_states(valid_plan, bad_st) == kestrel::BusMixerErrorCode::NonFiniteOutput,
                 "BUS-40(F) bus 0 failed");
-        require(bytes_equal(std::span<const kestrel::StereoFilterState>(bad_st.bus_states), snap), "BUS-40(H) F3");
+        require(bytes_equal(std::span<const kestrel::StereoFilterState>(bad_st.group_states), snap_g) &&
+                bytes_equal(std::span<const kestrel::StereoFilterState>(bad_st.bus_states), snap_b),
+                "BUS-40(H) F3");
     }
 }
 

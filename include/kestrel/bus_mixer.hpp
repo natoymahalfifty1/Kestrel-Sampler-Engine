@@ -156,6 +156,11 @@ namespace detail {
 
 [[nodiscard]] bool checked_mul(std::size_t a, std::size_t b, std::size_t& out) noexcept;
 
+[[nodiscard]] bool is_valid_active_voice_snapshot(
+    const std::optional<VoiceSnapshot>& snapshot,
+    std::size_t slot_index,
+    VoiceId current_id) noexcept;
+
 [[nodiscard]] BusMixerErrorCode validate_bus_routing_plan_and_state(
     const BusRoutingPlan& plan,
     const BusMixerState& state,
