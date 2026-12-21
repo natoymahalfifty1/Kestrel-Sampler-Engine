@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kestrel/audio_buffer.hpp"
+#include "kestrel/bus_mixer.hpp"
 #include "kestrel/filter_svf.hpp"
 #include "kestrel/instrument_manifest.hpp"
 #include "kestrel/midi_file.hpp"
@@ -53,6 +54,7 @@ struct OfflineRenderConfig final {
     InterpolationMode interpolation_mode{InterpolationMode::Linear};
     VelocityCurveConfig velocity_config{};
     VoiceFilterConfig filter_config{};
+    BusMixerConfig bus_config{};
 };
 
 struct RenderReport final {

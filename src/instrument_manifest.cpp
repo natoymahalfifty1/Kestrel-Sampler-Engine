@@ -165,6 +165,92 @@ using detail::JsonValue;
     return false;
 }
 
+[[nodiscard]] bool parse_filter_mode(
+    const std::string_view text,
+    FilterMode& out) noexcept {
+    if (text == "low_pass" || text == "LowPass") {
+        out = FilterMode::LowPass;
+        return true;
+    }
+    if (text == "high_pass" || text == "HighPass") {
+        out = FilterMode::HighPass;
+        return true;
+    }
+    if (text == "band_pass" || text == "BandPass") {
+        out = FilterMode::BandPass;
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] bool get_optional_bool(
+    const JsonValue& obj,
+    const std::string_view key,
+    bool& out,
+    ManifestError& error) {
+    const JsonValue* val = obj.find(key);
+    if (val == nullptr) {
+        return true;
+    }
+    const auto* b = std::get_if<bool>(&val->data);
+    if (b == nullptr) {
+        error = ManifestError{ManifestErrorCode::InvalidFieldType, "field must be a boolean: " + std::string(key)};
+        return false;
+    }
+    out = *b;
+    return true;
+}
+
+[[nodiscard]] bool parse_bus(
+    const JsonValue& obj,
+    BusDefinition& out,
+    ManifestError& error) {
+    if (!obj.is_object()) {
+        error = ManifestError{ManifestErrorCode::InvalidFieldType, "bus entry must be an object"};
+        return false;
+    }
+    if (!get_required_string(obj, "id", out.id, error)) {
+        return false;
+    }
+    if (!get_optional_float(obj, "gain_db", out.gain_db, error) ||
+        !get_optional_float(obj, "pan", out.pan, error) ||
+        !get_optional_bool(obj, "muted", out.muted, error)) {
+        return false;
+    }
+    if (!std::isfinite(out.gain_db) || out.gain_db < kMinBusGainDb || out.gain_db > kMaxBusGainDb) {
+        error = ManifestError{ManifestErrorCode::InvalidFieldValue, "bus gain_db must be in [-96.0, 24.0]"};
+        return false;
+    }
+    if (!std::isfinite(out.pan) || out.pan < -1.0F || out.pan > 1.0F) {
+        error = ManifestError{ManifestErrorCode::InvalidFieldValue, "bus pan must be in [-1.0, 1.0]"};
+        return false;
+    }
+    if (const JsonValue* filter_val = obj.find("filter")) {
+        if (!filter_val->is_object()) {
+            error = ManifestError{ManifestErrorCode::InvalidFieldType, "bus filter must be an object"};
+            return false;
+        }
+        if (!get_optional_bool(*filter_val, "enabled", out.filter.enabled, error) ||
+            !get_optional_float(*filter_val, "cutoff_hz", out.filter.cutoff_hz, error) ||
+            !get_optional_float(*filter_val, "resonance_q", out.filter.resonance_q, error)) {
+            return false;
+        }
+        std::string mode_str;
+        if (!get_optional_string(*filter_val, "mode", mode_str, error)) {
+            return false;
+        }
+        if (!mode_str.empty() && !parse_filter_mode(mode_str, out.filter.mode)) {
+            error = ManifestError{ManifestErrorCode::InvalidFieldValue, "invalid bus filter mode: " + mode_str};
+            return false;
+        }
+        if (validate_static_filter_config(out.filter) != FilterErrorCode::None) {
+            error = ManifestError{ManifestErrorCode::InvalidFieldValue, "invalid bus filter config"};
+            return false;
+        }
+    }
+    return true;
+}
+
 [[nodiscard]] bool parse_group(
     const JsonValue& obj,
     GroupDefinition& out,
@@ -494,6 +580,25 @@ ManifestLoadResult parse_instrument_manifest_json(const std::string_view json_te
             return make_error(ManifestErrorCode::UnknownGroupReference, "zone references unknown group_id: " + zone.group_id);
         }
         manifest.zones.push_back(std::move(zone));
+    }
+
+    if (const JsonValue* buses_val = root.find("buses")) {
+        const auto* buses_arr = std::get_if<JsonArray>(&buses_val->data);
+        if (buses_arr == nullptr) {
+            return make_error(ManifestErrorCode::InvalidFieldType, "buses must be an array");
+        }
+        std::unordered_set<std::string> bus_ids;
+        manifest.buses.reserve(buses_arr->size());
+        for (const JsonValue& b_val : *buses_arr) {
+            BusDefinition bus;
+            if (!parse_bus(b_val, bus, err)) {
+                return ManifestLoadResult{std::nullopt, err};
+            }
+            if (!bus_ids.insert(bus.id).second) {
+                return make_error(ManifestErrorCode::DuplicateIdentifier, "duplicate bus id: " + bus.id);
+            }
+            manifest.buses.push_back(std::move(bus));
+        }
     }
 
     return ManifestLoadResult{std::move(manifest), ManifestError{ManifestErrorCode::None, ""}};

@@ -75,6 +75,46 @@ namespace {
     return RenderError{};
 }
 
+[[nodiscard]] RenderError map_bus_mixer_error(
+    const BusMixerErrorCode code,
+    const std::string& message) {
+    if (code == BusMixerErrorCode::MemoryBudgetExceeded) {
+        return make_render_error(RenderErrorCode::MemoryBudgetExceeded, message);
+    }
+    if (code == BusMixerErrorCode::NonFiniteOutput) {
+        return make_render_error(RenderErrorCode::NonFiniteOutput, message);
+    }
+    return make_render_error(RenderErrorCode::InvalidConfig, message);
+}
+
+[[nodiscard]] RenderError map_playback_error(const PlaybackErrorCode pb_err) {
+    switch (pb_err) {
+        case PlaybackErrorCode::NonFiniteSample:
+        case PlaybackErrorCode::NonFiniteOutput:
+            return make_render_error(
+                RenderErrorCode::NonFiniteOutput,
+                "Non-finite audio sample or output detected");
+        case PlaybackErrorCode::InvalidBufferSize:
+        case PlaybackErrorCode::UnsupportedSampleRate:
+        case PlaybackErrorCode::InvalidInterpolationMode:
+        case PlaybackErrorCode::MissingResamplerTable:
+        case PlaybackErrorCode::InvalidVelocityCurve:
+        case PlaybackErrorCode::InvalidFilterConfig:
+            return make_render_error(
+                RenderErrorCode::InvalidConfig,
+                "Invalid playback configuration during render");
+        case PlaybackErrorCode::InvalidAsset:
+        case PlaybackErrorCode::InvalidSampleBounds:
+        case PlaybackErrorCode::UnsupportedChannelCount:
+        case PlaybackErrorCode::InvalidCursorState:
+        case PlaybackErrorCode::InvalidVelocity:
+        default:
+            return make_render_error(
+                RenderErrorCode::VoiceEventFailed,
+                "Voice playback error during render");
+    }
+}
+
 [[nodiscard]] RenderError map_wav_error(const WavWriteError& err) {
     if (err.code == WavWriteErrorCode::OutputTooLarge) {
         return make_render_error(RenderErrorCode::OutputTooLarge, err.message);
@@ -228,12 +268,19 @@ template <typename EmitFn>
     }
     const MidiSchedule& schedule = *schedule_res.schedule;
 
+    BusRoutingPlanResult plan_res = build_bus_routing_plan(manifest, config.bus_config);
+    if (!plan_res.ok()) {
+        return map_bus_mixer_error(plan_res.error.code, plan_res.error.message);
+    }
+    const BusRoutingPlan& routing_plan = *plan_res.plan;
+
     std::vector<SampleCursor> cursors;
     std::vector<VoiceFilterState> filter_states;
     std::vector<float> env_scratch;
     std::vector<float> block_left;
     std::vector<float> block_right;
     std::vector<VoiceSnapshot> eot_snapshots;
+    BusMixerState mixer_state;
     try {
         cursors.resize(engine.max_voices());
         if (config.filter_config.enabled) {
@@ -243,6 +290,11 @@ template <typename EmitFn>
         block_left.resize(config.block_size, 0.0F);
         block_right.resize(config.block_size, 0.0F);
         eot_snapshots.resize(engine.max_voices());
+        const BusMixerError alloc_err = allocate_bus_mixer_state(
+            routing_plan, engine.max_voices(), config.block_size, mixer_state);
+        if (alloc_err.code != BusMixerErrorCode::None) {
+            return map_bus_mixer_error(alloc_err.code, alloc_err.message);
+        }
     } catch (const std::bad_alloc&) {
         return make_render_oom_error();
     }
@@ -291,7 +343,9 @@ template <typename EmitFn>
 
         if (eot_handled) {
             const std::uint64_t tail_done = current_frame - schedule.eot_frame;
-            if (engine.active_voice_count() == 0U || tail_done >= tail_budget) {
+            const bool mixer_tail = !routing_plan.use_legacy_fast_path &&
+                has_pending_mixer_tail(routing_plan, mixer_state);
+            if ((engine.active_voice_count() == 0U && !mixer_tail) || tail_done >= tail_budget) {
                 report.tail_frames = tail_done;
                 report.rendered_frames = current_frame;
                 return RenderError{};
@@ -320,25 +374,27 @@ template <typename EmitFn>
         const std::span<float> right_span(block_right.data(), chunk);
         const std::span<float> env_span(env_scratch.data(), chunk);
 
-        const PlaybackErrorCode pb_err = render_active_voices_block(
-            engine, samples, cursors, env_span, left_span, right_span,
-            config.interpolation_mode, resampler_table.get(), config.velocity_config,
-            filter_states, config.filter_config);
-        if (pb_err != PlaybackErrorCode::None) {
-            if (pb_err == PlaybackErrorCode::NonFiniteOutput ||
-                pb_err == PlaybackErrorCode::NonFiniteSample) {
-                return make_render_error(
-                    RenderErrorCode::NonFiniteOutput,
-                    "Non-finite audio sample or output detected");
+        if (routing_plan.use_legacy_fast_path) {
+            const PlaybackErrorCode pb_err = render_active_voices_block(
+                engine, samples, cursors, env_span, left_span, right_span,
+                config.interpolation_mode, resampler_table.get(), config.velocity_config,
+                filter_states, config.filter_config);
+            if (pb_err != PlaybackErrorCode::None) {
+                return map_playback_error(pb_err);
             }
-            if (pb_err == PlaybackErrorCode::InvalidFilterConfig) {
-                return make_render_error(
-                    RenderErrorCode::InvalidConfig,
-                    "filter_config must have valid mode and finite in-range parameters");
+        } else {
+            const PlaybackErrorCode pb_err = render_active_voices_routed(
+                engine, samples, cursors, env_span, routing_plan, mixer_state, chunk,
+                config.interpolation_mode, resampler_table.get(), config.velocity_config,
+                filter_states, config.filter_config);
+            if (pb_err != PlaybackErrorCode::None) {
+                return map_playback_error(pb_err);
             }
-            return make_render_error(
-                RenderErrorCode::VoiceEventFailed,
-                "Voice playback error during render");
+            const BusMixerErrorCode mix_err =
+                mix_and_process_buses(routing_plan, mixer_state, left_span, right_span);
+            if (mix_err != BusMixerErrorCode::None) {
+                return map_bus_mixer_error(mix_err, "Bus mixer processing error during render");
+            }
         }
 
         for (std::size_t f = 0U; f < chunk; ++f) {
