@@ -1,0 +1,1300 @@
+#include "kestrel/bus_mixer.hpp"
+#include "kestrel/filter_svf.hpp"
+#include "kestrel/instrument_manifest.hpp"
+#include "kestrel/midi_file.hpp"
+#include "kestrel/offline_renderer.hpp"
+#include "kestrel/sample_bank.hpp"
+#include "kestrel/sample_cursor.hpp"
+#include "kestrel/voice_engine.hpp"
+#include "kestrel/wav_writer.hpp"
+#include "kestrel/zone_selector.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <new>
+#include <numbers>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+std::atomic<bool> g_track_allocations{false};
+std::atomic<std::size_t> g_allocation_count{0U};
+
+struct ScopedNoAllocations final {
+    ScopedNoAllocations() noexcept {
+        g_allocation_count.store(0U, std::memory_order_relaxed);
+        g_track_allocations.store(true, std::memory_order_relaxed);
+    }
+    ~ScopedNoAllocations() noexcept {
+        g_track_allocations.store(false, std::memory_order_relaxed);
+    }
+};
+
+} // namespace
+
+#if defined(__GNUC__) || defined(__clang__)
+#define KESTREL_NOINLINE __attribute__((noinline))
+#else
+#define KESTREL_NOINLINE
+#endif
+
+KESTREL_NOINLINE void* operator new(const std::size_t size) {
+    if (g_track_allocations.load(std::memory_order_relaxed)) {
+        g_allocation_count.fetch_add(1U, std::memory_order_relaxed);
+    }
+    void* ptr = std::malloc(size == 0U ? 1U : size);
+    if (ptr == nullptr) {
+        throw std::bad_alloc();
+    }
+    return ptr;
+}
+
+KESTREL_NOINLINE void* operator new[](const std::size_t size) {
+    return ::operator new(size);
+}
+
+KESTREL_NOINLINE void operator delete(void* ptr) noexcept {
+    std::free(ptr);
+}
+
+KESTREL_NOINLINE void operator delete(void* ptr, std::size_t) noexcept {
+    std::free(ptr);
+}
+
+KESTREL_NOINLINE void operator delete[](void* ptr) noexcept {
+    std::free(ptr);
+}
+
+KESTREL_NOINLINE void operator delete[](void* ptr, std::size_t) noexcept {
+    std::free(ptr);
+}
+
+namespace {
+
+constexpr double kFs = kestrel::kFilterSampleRateHz;
+constexpr double kButterworthQ = 0.7071067811865475244;
+
+void require(const bool condition, const char* message) {
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+void require_near(
+    const double actual,
+    const double expected,
+    const double tol,
+    const char* message) {
+    if (!(std::fabs(actual - expected) <= tol)) {
+        throw std::runtime_error(
+            std::string(message) + " (actual=" + std::to_string(actual) +
+            ", expected=" + std::to_string(expected) +
+            ", tol=" + std::to_string(tol) + ")");
+    }
+}
+
+template <typename T>
+[[nodiscard]] std::vector<std::uint8_t> snapshot_bytes(const std::span<const T> items) {
+    std::vector<std::uint8_t> bytes(items.size() * sizeof(T), 0U);
+    if (!items.empty()) {
+        std::memcpy(bytes.data(), items.data(), bytes.size());
+    }
+    return bytes;
+}
+
+template <typename T>
+[[nodiscard]] bool bytes_equal(const std::span<const T> items, const std::vector<std::uint8_t>& ref) {
+    if (items.size() * sizeof(T) != ref.size()) {
+        return false;
+    }
+    if (ref.empty()) {
+        return true;
+    }
+    return std::memcmp(items.data(), ref.data(), ref.size()) == 0;
+}
+
+struct TempDir final {
+    std::filesystem::path path;
+
+    explicit TempDir(const char* name) {
+        path = std::filesystem::temp_directory_path() / name;
+        std::filesystem::remove_all(path);
+        std::filesystem::create_directories(path);
+    }
+
+    ~TempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
+void write_test_wav(
+    const std::filesystem::path& file_path,
+    const std::vector<float>& left,
+    const std::vector<float>& right) {
+    const std::size_t ch_count = right.empty() ? 1U : 2U;
+    kestrel::AudioBuffer buf(ch_count, left.size());
+    for (std::size_t f = 0U; f < left.size(); ++f) {
+        buf.set_sample(0U, f, left[f]);
+        if (!right.empty()) {
+            buf.set_sample(1U, f, right[f]);
+        }
+    }
+    const kestrel::WavWriteResult res = kestrel::write_wav_float32_file(file_path, buf, 48000U);
+    require(res.ok(), "write_wav_float32_file failed");
+}
+
+[[nodiscard]] std::vector<float> make_sine(
+    const std::size_t frames,
+    const double freq_hz,
+    const float amp = 0.5F) {
+    std::vector<float> out(frames, 0.0F);
+    for (std::size_t i = 0U; i < frames; ++i) {
+        out[i] = amp * static_cast<float>(
+            std::sin(2.0 * std::numbers::pi * freq_hz * static_cast<double>(i) / kFs));
+    }
+    return out;
+}
+
+[[nodiscard]] std::vector<float> make_constant(const std::size_t frames, const float val) {
+    return std::vector<float>(frames, val);
+}
+
+[[nodiscard]] kestrel::ZoneDefinition make_zone(
+    const std::string& id,
+    const std::string& group_id,
+    const std::string& asset_path,
+    const std::uint8_t key_low,
+    const std::uint8_t key_high,
+    const std::uint8_t root_key,
+    const std::uint32_t frame_count) {
+    kestrel::ZoneDefinition z{};
+    z.id = id;
+    z.group_id = group_id;
+    z.sample_path = asset_path;
+    z.sample_rate = 48000U;
+    z.channel_count = std::uint16_t{1U};
+    z.frame_count = frame_count;
+    z.sample_end = frame_count;
+    z.key_low = key_low;
+    z.key_high = key_high;
+    z.root_key = root_key;
+    z.velocity_low = 1U;
+    z.velocity_high = 127U;
+    return z;
+}
+
+[[nodiscard]] kestrel::InstrumentManifest make_two_group_manifest(
+    const std::string& bus_a = "bus_1",
+    const std::string& bus_b = "bus_1",
+    const std::uint32_t frame_count = 4096U) {
+    kestrel::InstrumentManifest m{};
+    m.instrument.id = "inst_bus_test";
+    m.instrument.name = "Bus Test";
+    m.asset_policy.require_relative_paths = true;
+
+    kestrel::GroupDefinition ga{};
+    ga.id = "grp_a";
+    ga.name = "Group A";
+    ga.output_bus = bus_a;
+    m.groups.push_back(ga);
+
+    kestrel::GroupDefinition gb{};
+    gb.id = "grp_b";
+    gb.name = "Group B";
+    gb.output_bus = bus_b;
+    m.groups.push_back(gb);
+
+    m.zones.push_back(make_zone("z_a", "grp_a", "a.wav", 60U, 60U, 60U, frame_count));
+    m.zones.push_back(make_zone("z_b", "grp_b", "b.wav", 64U, 64U, 64U, frame_count));
+    return m;
+}
+
+[[nodiscard]] kestrel::MidiSequence make_note_seq(
+    const std::uint8_t note,
+    const std::uint64_t on_frame,
+    const std::uint64_t off_frame,
+    const std::uint8_t velocity = 127U) {
+    kestrel::MidiSequence seq{};
+    seq.ppqn = 24000U; // 500000 us/beat => 24000 frames/beat => 1 tick == 1 frame
+    seq.end_tick = off_frame;
+    seq.tempo_events.push_back(kestrel::MidiTempoEvent{0U, 500000U});
+    seq.events.push_back(kestrel::MidiEvent{
+        on_frame, 0U, 0U, kestrel::MidiEventType::NoteOn, 0U, note, velocity});
+    seq.events.push_back(kestrel::MidiEvent{
+        off_frame, 0U, 1U, kestrel::MidiEventType::NoteOff, 0U, note, 0U});
+    return seq;
+}
+
+[[nodiscard]] kestrel::MidiSequence make_two_note_seq(
+    const std::uint8_t note_a,
+    const std::uint8_t note_b,
+    const std::uint64_t off_frame) {
+    kestrel::MidiSequence seq{};
+    seq.ppqn = 24000U;
+    seq.end_tick = off_frame;
+    seq.tempo_events.push_back(kestrel::MidiTempoEvent{0U, 500000U});
+    seq.events.push_back(kestrel::MidiEvent{0U, 0U, 0U, kestrel::MidiEventType::NoteOn, 0U, note_a, 127U});
+    seq.events.push_back(kestrel::MidiEvent{0U, 0U, 1U, kestrel::MidiEventType::NoteOn, 0U, note_b, 127U});
+    seq.events.push_back(kestrel::MidiEvent{off_frame, 0U, 2U, kestrel::MidiEventType::NoteOff, 0U, note_a, 0U});
+    seq.events.push_back(kestrel::MidiEvent{off_frame, 0U, 3U, kestrel::MidiEventType::NoteOff, 0U, note_b, 0U});
+    return seq;
+}
+
+[[nodiscard]] kestrel::SampleBank load_bank(
+    const kestrel::InstrumentManifest& manifest,
+    const std::filesystem::path& dir) {
+    kestrel::SampleBankLoadResult res = kestrel::load_sample_bank(manifest, dir);
+    require(res.ok(), res.error.message.c_str());
+    return std::move(*res.bank);
+}
+
+[[nodiscard]] double compute_rms(const float* data, const std::size_t start, const std::size_t count) {
+    double sum = 0.0;
+    for (std::size_t i = 0U; i < count; ++i) {
+        const double v = static_cast<double>(data[start + i]);
+        sum += v * v;
+    }
+    return std::sqrt(sum / static_cast<double>(count));
+}
+
+[[nodiscard]] kestrel::RenderError render_offline(
+    const kestrel::InstrumentManifest& manifest,
+    const kestrel::SampleBank& bank,
+    const kestrel::MidiSequence& midi,
+    const kestrel::OfflineRenderConfig& config,
+    kestrel::AudioBuffer& out_buf,
+    kestrel::RenderReport& out_rep) {
+    kestrel::OfflineRenderResult res = kestrel::render_midi_to_buffer(manifest, bank, midi, config);
+    if (!res.ok()) {
+        return res.error;
+    }
+    out_buf = std::move(*res.buffer);
+    out_rep = *res.report;
+    return kestrel::RenderError{};
+}
+
+void test_bus01_default_single_bus_zero_ulp() {
+    TempDir dir("kestrel_bus01");
+    write_test_wav(dir.path / "a.wav", make_sine(4096U, 1000.0, 0.4F), {});
+    write_test_wav(dir.path / "b.wav", make_sine(4096U, 1500.0, 0.3F), {});
+
+    const kestrel::InstrumentManifest m = make_two_group_manifest("bus_1", "bus_1");
+    const kestrel::SampleBank bank = load_bank(m, dir.path);
+    const kestrel::MidiSequence seq = make_two_note_seq(60U, 64U, 2048U);
+
+    kestrel::OfflineRenderConfig cfg_a{};
+    cfg_a.bus_config.enabled = false;
+    kestrel::AudioBuffer out_a;
+    kestrel::RenderReport rep_a;
+    const kestrel::RenderError err_a = render_offline(m, bank, seq, cfg_a, out_a, rep_a);
+    require(err_a.code == kestrel::RenderErrorCode::None, err_a.message.c_str());
+
+    kestrel::OfflineRenderConfig cfg_b{};
+    cfg_b.bus_config.enabled = true;
+    kestrel::AudioBuffer out_b;
+    kestrel::RenderReport rep_b;
+    const kestrel::RenderError err_b = render_offline(m, bank, seq, cfg_b, out_b, rep_b);
+    require(err_b.code == kestrel::RenderErrorCode::None, err_b.message.c_str());
+
+    require(out_a.frame_count() == out_b.frame_count(), "BUS-01 frame count mismatch");
+    for (std::size_t f = 0U; f < out_a.frame_count(); ++f) {
+        require(
+            std::bit_cast<std::uint32_t>(out_a.sample(0U, f)) ==
+                std::bit_cast<std::uint32_t>(out_b.sample(0U, f)) &&
+            std::bit_cast<std::uint32_t>(out_a.sample(1U, f)) ==
+                std::bit_cast<std::uint32_t>(out_b.sample(1U, f)),
+            "BUS-01 expected 0-ULP identity between Case A and Case B");
+    }
+}
+
+void test_bus02_bus03_multi_group_and_multi_bus() {
+    TempDir dir("kestrel_bus02_03");
+    write_test_wav(dir.path / "a.wav", make_constant(4096U, 0.25F), {});
+    write_test_wav(dir.path / "b.wav", make_constant(4096U, 0.15F), {});
+
+    {
+        const kestrel::InstrumentManifest m = make_two_group_manifest("bus_1", "bus_1");
+        const kestrel::SampleBank bank = load_bank(m, dir.path);
+        const kestrel::MidiSequence seq = make_two_note_seq(60U, 64U, 1024U);
+
+        kestrel::OfflineRenderConfig cfg{};
+        cfg.voice_config.default_envelope.release_ms = 0.0F;
+        cfg.bus_config.enabled = true;
+        cfg.bus_config.buses.push_back(kestrel::BusDefinition{"bus_1", 0.0F, -1.0F, false, {}});
+        kestrel::AudioBuffer out;
+        kestrel::RenderReport rep;
+        require(render_offline(m, bank, seq, cfg, out, rep).code == kestrel::RenderErrorCode::None,
+                "BUS-02 render failed");
+        const double expected_l = (0.25 + 0.15) * std::cos(std::numbers::pi / 4.0);
+        require_near(out.sample(0U, 100U), expected_l, 1e-6, "BUS-02 sum L mismatch");
+        require_near(out.sample(1U, 100U), 0.0, 1e-7, "BUS-02 R mute mismatch");
+    }
+
+    {
+        const kestrel::InstrumentManifest m = make_two_group_manifest("bus_1", "bus_2");
+        const kestrel::SampleBank bank = load_bank(m, dir.path);
+        const kestrel::MidiSequence seq = make_two_note_seq(60U, 64U, 1024U);
+
+        kestrel::OfflineRenderConfig cfg{};
+        cfg.voice_config.default_envelope.release_ms = 0.0F;
+        cfg.bus_config.enabled = true;
+        cfg.bus_config.buses.push_back(kestrel::BusDefinition{"bus_1", 0.0F, -1.0F, false, {}});
+        cfg.bus_config.buses.push_back(kestrel::BusDefinition{"bus_2", 0.0F, 1.0F, false, {}});
+        kestrel::AudioBuffer out;
+        kestrel::RenderReport rep;
+        require(render_offline(m, bank, seq, cfg, out, rep).code == kestrel::RenderErrorCode::None,
+                "BUS-03 render failed");
+        const double g_a = 0.25 * std::cos(std::numbers::pi / 4.0);
+        const double g_b = 0.15 * std::sin(std::numbers::pi / 4.0);
+        require_near(out.sample(0U, 100U), g_a, 1e-6, "BUS-03 bus_1 L mismatch");
+        require_near(out.sample(1U, 100U), g_b, 1e-6, "BUS-03 bus_2 R mismatch");
+    }
+}
+
+void test_bus04_bus05_bus06_plan_validation_and_limits() {
+    const kestrel::InstrumentManifest m = make_two_group_manifest("bus_missing", "bus_1");
+    kestrel::BusMixerConfig cfg{};
+    cfg.enabled = true;
+    const auto res_unknown = kestrel::build_bus_routing_plan(m, cfg);
+    require(!res_unknown.ok() && res_unknown.error.code == kestrel::BusMixerErrorCode::UnknownBusReference,
+            "BUS-04 failed");
+
+    const kestrel::InstrumentManifest m_ok = make_two_group_manifest("bus_1", "bus_1");
+    cfg.buses = {
+        kestrel::BusDefinition{"bus_1", 0.0F, 0.0F, false, {}},
+        kestrel::BusDefinition{"bus_1", 0.0F, 0.0F, false, {}},
+    };
+    const auto res_dup = kestrel::build_bus_routing_plan(m_ok, cfg);
+    require(!res_dup.ok() && res_dup.error.code == kestrel::BusMixerErrorCode::DuplicateIdentifier,
+            "BUS-05 failed");
+
+    kestrel::InstrumentManifest m256{};
+    m256.instrument.id = "i";
+    m256.instrument.name = "i";
+    for (std::size_t g = 0U; g < 256U; ++g) {
+        kestrel::GroupDefinition gd{};
+        gd.id = "g_" + std::to_string(g);
+        gd.output_bus = "bus_" + std::to_string((g % 8U) + 1U);
+        m256.groups.push_back(gd);
+    }
+    cfg.buses.clear();
+    for (std::size_t b = 1U; b <= 8U; ++b) {
+        cfg.buses.push_back(kestrel::BusDefinition{"bus_" + std::to_string(b), 0.0F, 0.0F, false, {}});
+    }
+    require(kestrel::build_bus_routing_plan(m256, cfg).ok(), "BUS-06 8 buses / 256 groups should pass");
+
+    cfg.buses.push_back(kestrel::BusDefinition{"bus_9", 0.0F, 0.0F, false, {}});
+    require(kestrel::build_bus_routing_plan(m256, cfg).error.code == kestrel::BusMixerErrorCode::BusLimitExceeded,
+            "BUS-06 9 buses should fail");
+    cfg.buses.pop_back();
+
+    kestrel::GroupDefinition g257{};
+    g257.id = "g_256";
+    g257.output_bus = "bus_1";
+    m256.groups.push_back(g257);
+    require(kestrel::build_bus_routing_plan(m256, cfg).error.code == kestrel::BusMixerErrorCode::GroupLimitExceeded,
+            "BUS-06 257 groups should fail");
+}
+
+void test_bus07_bus08_bus33_isolation_and_leakage_proof() {
+    TempDir dir("kestrel_bus07_08_33");
+    write_test_wav(dir.path / "a.wav", make_sine(4096U, 4000.0, 0.4F), {});
+    write_test_wav(dir.path / "b.wav", make_sine(4096U, 500.0, 0.4F), {});
+
+    const kestrel::InstrumentManifest m = make_two_group_manifest("bus_1", "bus_2");
+    const kestrel::SampleBank bank = load_bank(m, dir.path);
+
+    kestrel::OfflineRenderConfig cfg{};
+    cfg.max_tail_frames = 1024U;
+    cfg.bus_config.enabled = true;
+    cfg.bus_config.buses = {
+        kestrel::BusDefinition{"bus_1", -3.0F, -0.5F, false, kestrel::StaticFilterConfig{true, kestrel::FilterMode::HighPass, 1200.0F, 1.0F}},
+        kestrel::BusDefinition{"bus_2", 2.0F, 0.5F, false, kestrel::StaticFilterConfig{true, kestrel::FilterMode::LowPass, 2000.0F, 0.70710677F}},
+    };
+    cfg.bus_config.group_filters = {
+        kestrel::GroupFilterSetting{"grp_a", kestrel::StaticFilterConfig{true, kestrel::FilterMode::LowPass, 800.0F, 1.2F}},
+        kestrel::GroupFilterSetting{"grp_b", kestrel::StaticFilterConfig{false, kestrel::FilterMode::LowPass, 1000.0F, 0.70710677F}},
+    };
+
+    kestrel::AudioBuffer out_ab, out_a, out_b;
+    kestrel::RenderReport rep;
+    require(render_offline(m, bank, make_two_note_seq(60U, 64U, 2048U), cfg, out_ab, rep).code == kestrel::RenderErrorCode::None,
+            "BUS-33 combined failed");
+    require(render_offline(m, bank, make_note_seq(60U, 0U, 2048U), cfg, out_a, rep).code == kestrel::RenderErrorCode::None,
+            "BUS-33 solo A failed");
+    require(render_offline(m, bank, make_note_seq(64U, 0U, 2048U), cfg, out_b, rep).code == kestrel::RenderErrorCode::None,
+            "BUS-33 solo B failed");
+
+    const auto sample_or_zero = [](const kestrel::AudioBuffer& buf, const std::size_t ch, const std::size_t f) {
+        return f < buf.frame_count() ? buf.sample(ch, f) : 0.0F;
+    };
+    const std::size_t max_frames = std::max({out_ab.frame_count(), out_a.frame_count(), out_b.frame_count()});
+    require(max_frames >= 2048U, "BUS-33 expected >= 2048 frames");
+    for (std::size_t f = 0U; f < max_frames; ++f) {
+        require_near(sample_or_zero(out_ab, 0U, f), sample_or_zero(out_a, 0U, f) + sample_or_zero(out_b, 0U, f), 1e-6, "BUS-33 L leakage");
+        require_near(sample_or_zero(out_ab, 1U, f), sample_or_zero(out_a, 1U, f) + sample_or_zero(out_b, 1U, f), 1e-6, "BUS-33 R leakage");
+    }
+
+    const kestrel::InstrumentManifest m_same = make_two_group_manifest("bus_1", "bus_1");
+    kestrel::OfflineRenderConfig cfg_same{};
+    cfg_same.bus_config.enabled = true;
+    cfg_same.bus_config.group_filters = {
+        kestrel::GroupFilterSetting{"grp_a", kestrel::StaticFilterConfig{true, kestrel::FilterMode::LowPass, 400.0F, 2.0F}},
+    };
+    kestrel::OfflineRenderConfig cfg_clean{};
+    cfg_clean.bus_config.enabled = false;
+    kestrel::AudioBuffer out_b_filtered, out_b_clean;
+    require(render_offline(m_same, bank, make_note_seq(64U, 0U, 2048U), cfg_same, out_b_filtered, rep).code == kestrel::RenderErrorCode::None,
+            "BUS-07 filtered failed");
+    require(render_offline(m_same, bank, make_note_seq(64U, 0U, 2048U), cfg_clean, out_b_clean, rep).code == kestrel::RenderErrorCode::None,
+            "BUS-07 clean failed");
+    for (std::size_t f = 0U; f < out_b_clean.frame_count(); ++f) {
+        require(out_b_filtered.sample(0U, f) == out_b_clean.sample(0U, f) &&
+                out_b_filtered.sample(1U, f) == out_b_clean.sample(1U, f),
+                "BUS-07 group isolation failed");
+    }
+
+    kestrel::OfflineRenderConfig cfg_bus{};
+    cfg_bus.bus_config.enabled = true;
+    cfg_bus.bus_config.buses = {
+        kestrel::BusDefinition{"bus_1", 0.0F, 0.0F, false, kestrel::StaticFilterConfig{true, kestrel::FilterMode::HighPass, 5000.0F, 2.0F}},
+        kestrel::BusDefinition{"bus_2", 0.0F, 0.0F, false, kestrel::StaticFilterConfig{}},
+    };
+    kestrel::AudioBuffer out_bus2;
+    require(render_offline(m, bank, make_note_seq(64U, 0U, 2048U), cfg_bus, out_bus2, rep).code == kestrel::RenderErrorCode::None,
+            "BUS-08 failed");
+    for (std::size_t f = 0U; f < out_b_clean.frame_count(); ++f) {
+        require(out_bus2.sample(0U, f) == out_b_clean.sample(0U, f) &&
+                out_bus2.sample(1U, f) == out_b_clean.sample(1U, f),
+                "BUS-08 bus isolation failed");
+    }
+}
+
+void test_bus09_bus10_bus11_svf_response_and_stereo_isolation() {
+    auto verify_svf_response = [](const bool test_bus_stage) {
+        for (const kestrel::FilterMode mode :
+             {kestrel::FilterMode::LowPass, kestrel::FilterMode::HighPass, kestrel::FilterMode::BandPass}) {
+            const double fc = 1000.0;
+            const double q = (mode == kestrel::FilterMode::BandPass) ? 2.5 : kButterworthQ;
+            kestrel::InstrumentManifest m{};
+            m.instrument.id = "svf";
+            m.instrument.name = "svf";
+            kestrel::GroupDefinition g{};
+            g.id = "g1";
+            g.output_bus = "bus_1";
+            m.groups.push_back(g);
+
+            kestrel::BusMixerConfig cfg{};
+            cfg.enabled = true;
+            const kestrel::StaticFilterConfig sf{true, mode, static_cast<float>(fc), static_cast<float>(q)};
+            if (test_bus_stage) {
+                cfg.buses.push_back(kestrel::BusDefinition{"bus_1", 0.0F, 0.0F, false, sf});
+            } else {
+                cfg.buses.push_back(kestrel::BusDefinition{"bus_1", 0.0F, 0.0F, false, {}});
+                cfg.group_filters.push_back(kestrel::GroupFilterSetting{"g1", sf});
+            }
+            cfg.buses.push_back(kestrel::BusDefinition{"bus_2", 0.0F, 0.0F, true, {}});
+
+            const auto plan_res = kestrel::build_bus_routing_plan(m, cfg);
+            require(plan_res.ok() && !plan_res.plan->use_legacy_fast_path, "SVF plan failed");
+            kestrel::BusMixerState state;
+            require(kestrel::allocate_bus_mixer_state(*plan_res.plan, 1U, 4096U, state).code == kestrel::BusMixerErrorCode::None,
+                    "SVF alloc failed");
+
+            const std::vector<float> sine_1k = make_sine(4096U, 1000.0, 0.5F);
+            const std::vector<float> sine_5k = make_sine(4096U, 5000.0, 0.5F);
+            const auto& src = (mode == kestrel::FilterMode::BandPass) ? sine_1k :
+                              (mode == kestrel::FilterMode::LowPass ? sine_1k : sine_5k);
+            if (test_bus_stage) {
+                std::copy(src.begin(), src.end(), state.bus_left.begin());
+                std::copy(src.begin(), src.end(), state.bus_right.begin());
+            } else {
+                std::copy(src.begin(), src.end(), state.group_left.begin());
+                std::copy(src.begin(), src.end(), state.group_right.begin());
+            }
+
+            std::vector<float> out_l(4096U, 0.0F);
+            std::vector<float> out_r(4096U, 0.0F);
+            require(kestrel::mix_and_process_buses(*plan_res.plan, state, out_l, out_r) == kestrel::BusMixerErrorCode::None,
+                    "SVF mix failed");
+
+            const double in_rms = compute_rms(src.data(), 2048U, 2048U);
+            const double out_rms = compute_rms(out_l.data(), 2048U, 2048U);
+            const double gain_db = 20.0 * std::log10(out_rms / in_rms);
+            if (mode == kestrel::FilterMode::BandPass) {
+                require_near(gain_db, 0.0, 0.1, "BUS-09/10 BP peak gain out of 0.0 +/- 0.1 dB");
+            } else if (mode == kestrel::FilterMode::LowPass) {
+                require_near(gain_db, -3.0103, 0.25, "BUS-09/10 LP -3 dB corner mismatch");
+            } else {
+                require_near(gain_db, 0.0, 0.25, "BUS-09/10 HP passband mismatch");
+            }
+
+            kestrel::BusMixerState iso_state;
+            require(kestrel::allocate_bus_mixer_state(*plan_res.plan, 1U, 64U, iso_state).code == kestrel::BusMixerErrorCode::None,
+                    "BUS-11 alloc failed");
+            if (test_bus_stage) {
+                iso_state.bus_left[0] = 1.0F;
+            } else {
+                iso_state.group_left[0] = 1.0F;
+            }
+            std::vector<float> il(64U, 0.0F), ir(64U, 0.0F);
+            require(kestrel::mix_and_process_buses(*plan_res.plan, iso_state, il, ir) == kestrel::BusMixerErrorCode::None,
+                    "BUS-11 mix failed");
+            for (std::size_t f = 0U; f < 64U; ++f) {
+                require(ir[f] == 0.0F, "BUS-11 stereo filter state leaked L into R");
+            }
+        }
+    };
+
+    verify_svf_response(false);
+    verify_svf_response(true);
+}
+
+void test_bus12_bus15_bus32_gain_pan_mute() {
+    const kestrel::InstrumentManifest m = make_two_group_manifest("bus_1", "bus_2");
+
+    struct PanCase { float pan; float gl; float gr; };
+    const std::array<PanCase, 5> cases{{
+        {-1.0F, 1.0F, 0.0F},
+        {-0.5F, 1.0F, 0.5F},
+        {0.0F, 1.0F, 1.0F},
+        {0.5F, 0.5F, 1.0F},
+        {1.0F, 0.0F, 1.0F},
+    }};
+    for (const PanCase& pc : cases) {
+        kestrel::BusMixerConfig cfg{};
+        cfg.enabled = true;
+        cfg.buses = {
+            kestrel::BusDefinition{"bus_1", 6.0F, pc.pan, false, {}},
+            kestrel::BusDefinition{"bus_2", -6.0F, 0.0F, true, {}},
+        };
+        const auto plan_res = kestrel::build_bus_routing_plan(m, cfg);
+        require(plan_res.ok(), "BUS-32 plan failed");
+        kestrel::BusMixerState state;
+        require(kestrel::allocate_bus_mixer_state(*plan_res.plan, 1U, 4U, state).code == kestrel::BusMixerErrorCode::None,
+                "BUS-32 alloc failed");
+        state.bus_left[0] = 0.5F;
+        state.bus_right[0] = 0.0F;
+        state.bus_left[4] = 1.0F;
+        state.bus_right[4] = 1.0F;
+
+        std::vector<float> ol(4U, 0.0F), or_(4U, 0.0F);
+        require(kestrel::mix_and_process_buses(*plan_res.plan, state, ol, or_) == kestrel::BusMixerErrorCode::None,
+                "BUS-32 mix failed");
+        const float expected_g = static_cast<float>(std::pow(10.0, 6.0 / 20.0));
+        require_near(ol[0], 0.5 * expected_g * pc.gl, 1e-5, "BUS-12/32 L gain/pan mismatch");
+        require(or_[0] == 0.0F, "BUS-32 silent R isolation violated");
+    }
+
+    for (const float bad_gain : {-96.1F, 24.1F, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+        kestrel::BusMixerConfig cfg{};
+        cfg.enabled = true;
+        cfg.buses = {kestrel::BusDefinition{"bus_1", bad_gain, 0.0F, true, {}}};
+        require(kestrel::build_bus_routing_plan(m, cfg).error.code == kestrel::BusMixerErrorCode::InvalidConfig,
+                "BUS-32 bad gain_db while muted must fail");
+    }
+    for (const float bad_pan : {-1.1F, 1.1F, std::numeric_limits<float>::quiet_NaN(), -std::numeric_limits<float>::infinity()}) {
+        kestrel::BusMixerConfig cfg{};
+        cfg.enabled = true;
+        cfg.buses = {kestrel::BusDefinition{"bus_1", 0.0F, bad_pan, true, {}}};
+        require(kestrel::build_bus_routing_plan(m, cfg).error.code == kestrel::BusMixerErrorCode::InvalidConfig,
+                "BUS-32 bad pan while muted must fail");
+    }
+}
+
+void test_bus14_no_rt_allocations() {
+    TempDir dir("kestrel_bus14");
+    write_test_wav(dir.path / "a.wav", make_sine(2048U, 440.0, 0.3F), {});
+    write_test_wav(dir.path / "b.wav", make_sine(2048U, 660.0, 0.3F), {});
+    const kestrel::InstrumentManifest m = make_two_group_manifest("bus_1", "bus_2", 2048U);
+    const kestrel::SampleBank bank = load_bank(m, dir.path);
+
+    kestrel::VoiceEngineCreateResult eng_res = kestrel::VoiceEngine::create({48000.0, 16U});
+    require(eng_res.ok(), "BUS-14 engine failed");
+    kestrel::VoiceEngine& engine = *eng_res.engine;
+    const auto sel_res = kestrel::ZoneSelector::create_bounded(m);
+    require(sel_res.ok(), "BUS-14 selector failed");
+
+    kestrel::BusMixerConfig cfg{};
+    cfg.enabled = true;
+    cfg.buses = {
+        kestrel::BusDefinition{"bus_1", 0.0F, -0.5F, false, {true, kestrel::FilterMode::LowPass, 1200.0F, 1.0F}},
+        kestrel::BusDefinition{"bus_2", -2.0F, 0.5F, false, {true, kestrel::FilterMode::HighPass, 400.0F, 1.0F}},
+    };
+    cfg.group_filters = {
+        kestrel::GroupFilterSetting{"grp_a", {true, kestrel::FilterMode::BandPass, 800.0F, 1.5F}},
+    };
+    const auto plan_res = kestrel::build_bus_routing_plan(m, cfg);
+    require(plan_res.ok(), "BUS-14 plan failed");
+    kestrel::BusMixerState mixer_state;
+    require(kestrel::allocate_bus_mixer_state(*plan_res.plan, 16U, 128U, mixer_state).code == kestrel::BusMixerErrorCode::None,
+            "BUS-14 alloc failed");
+
+    std::vector<kestrel::SampleCursor> cursors(16U);
+    std::vector<kestrel::VoiceFilterState> vfs(16U);
+    std::vector<float> env(128U, 0.0F), ol(128U, 0.0F), or_(128U, 0.0F);
+    const kestrel::VoiceFilterConfig vfc{true, kestrel::FilterMode::LowPass, 2000.0F, 0.70710677F, 0.0F, 0.0F, 0.0F};
+    require(engine.note_on(*sel_res.selector, 0U, 60U, 127U).status == kestrel::VoiceEventStatus::Ok, "BUS-14 note_on failed");
+
+    {
+        ScopedNoAllocations guard;
+        const auto pb = kestrel::render_active_voices_routed(
+            engine, bank, cursors, env, *plan_res.plan, mixer_state, 128U,
+            kestrel::InterpolationMode::Linear, nullptr, {}, vfs, vfc);
+        require(pb == kestrel::PlaybackErrorCode::None, "BUS-14 render failed");
+        const auto mix = kestrel::mix_and_process_buses(*plan_res.plan, mixer_state, ol, or_);
+        require(mix == kestrel::BusMixerErrorCode::None, "BUS-14 mix failed");
+        const bool tail = kestrel::has_pending_mixer_tail(*plan_res.plan, mixer_state);
+        (void)tail;
+    }
+    require(g_allocation_count.load(std::memory_order_relaxed) == 0U, "BUS-14 RT allocations detected");
+}
+
+void test_bus16_bus17_non_finite_and_denormal() {
+    const kestrel::InstrumentManifest m = make_two_group_manifest("bus_1", "bus_2");
+    kestrel::BusMixerConfig cfg{};
+    cfg.enabled = true;
+    cfg.buses = {
+        kestrel::BusDefinition{"bus_1", 0.0F, 0.0F, false, {true, kestrel::FilterMode::LowPass, 1000.0F, 0.70710677F}},
+        kestrel::BusDefinition{"bus_2", 0.0F, 0.0F, false, {}},
+    };
+    cfg.group_filters = {
+        kestrel::GroupFilterSetting{"grp_a", {true, kestrel::FilterMode::LowPass, 1000.0F, 0.70710677F}},
+    };
+    const auto plan_res = kestrel::build_bus_routing_plan(m, cfg);
+    require(plan_res.ok(), "BUS-16/17 plan failed");
+
+    {
+        kestrel::BusMixerState st;
+        require(kestrel::allocate_bus_mixer_state(*plan_res.plan, 2U, 16U, st).code == kestrel::BusMixerErrorCode::None,
+                "BUS-16 alloc failed");
+        st.group_left[0] = std::numeric_limits<float>::quiet_NaN();
+        std::vector<float> ol(16U, 0.0F), or_(16U, 0.0F);
+        require(kestrel::mix_and_process_buses(*plan_res.plan, st, ol, or_) == kestrel::BusMixerErrorCode::NonFiniteOutput,
+                "BUS-16 NaN group buffer should fail");
+    }
+
+    {
+        kestrel::BusMixerState st;
+        require(kestrel::allocate_bus_mixer_state(*plan_res.plan, 2U, 16U, st).code == kestrel::BusMixerErrorCode::None,
+                "BUS-17 alloc failed");
+        st.group_states[0].ch[0].ic1eq = 1e-35;
+        st.group_states[0].ch[0].ic2eq = 1e-35;
+        st.bus_states[0].ch[0].ic1eq = 1e-35;
+        st.bus_states[0].ch[0].ic2eq = 1e-35;
+        std::vector<float> ol(16U, 0.0F), or_(16U, 0.0F);
+        require(kestrel::mix_and_process_buses(*plan_res.plan, st, ol, or_) == kestrel::BusMixerErrorCode::None,
+                "BUS-17 mix failed");
+        require(st.group_states[0].ch[0].ic1eq == 0.0 && st.group_states[0].ch[0].ic2eq == 0.0,
+                "BUS-17 group denormal did not flush to 0.0");
+        require(st.bus_states[0].ch[0].ic1eq == 0.0 && st.bus_states[0].ch[0].ic2eq == 0.0,
+                "BUS-17 bus denormal did not flush to 0.0");
+    }
+}
+
+void test_bus18_block_partition_invariance() {
+    TempDir dir("kestrel_bus18");
+    write_test_wav(dir.path / "a.wav", make_sine(4096U, 660.0, 0.4F), {});
+    write_test_wav(dir.path / "b.wav", make_sine(4096U, 880.0, 0.4F), {});
+    const kestrel::InstrumentManifest m = make_two_group_manifest("bus_1", "bus_2");
+    const kestrel::SampleBank bank = load_bank(m, dir.path);
+    const kestrel::MidiSequence seq = make_two_note_seq(60U, 64U, 2048U);
+
+    auto render_bs = [&](const std::size_t bs) {
+        kestrel::OfflineRenderConfig cfg{};
+        cfg.block_size = bs;
+        cfg.max_tail_frames = 512U;
+        cfg.bus_config.enabled = true;
+        cfg.bus_config.buses = {
+            kestrel::BusDefinition{"bus_1", -2.0F, -0.25F, false, {true, kestrel::FilterMode::LowPass, 1400.0F, 1.5F}},
+            kestrel::BusDefinition{"bus_2", 1.5F, 0.5F, false, {true, kestrel::FilterMode::HighPass, 500.0F, 1.0F}},
+        };
+        cfg.bus_config.group_filters = {
+            kestrel::GroupFilterSetting{"grp_a", {true, kestrel::FilterMode::BandPass, 1000.0F, 2.0F}},
+        };
+        kestrel::AudioBuffer out;
+        kestrel::RenderReport rep;
+        require(render_offline(m, bank, seq, cfg, out, rep).code == kestrel::RenderErrorCode::None,
+                "BUS-18 render failed");
+        return out;
+    };
+
+    const auto r64 = render_bs(64U);
+    const auto r128 = render_bs(128U);
+    const auto r512 = render_bs(512U);
+    require(r64.frame_count() == r128.frame_count() && r128.frame_count() == r512.frame_count(),
+            "BUS-18 frame counts differ");
+    for (std::size_t f = 0U; f < r128.frame_count(); ++f) {
+        require(std::bit_cast<std::uint32_t>(r64.sample(0U, f)) == std::bit_cast<std::uint32_t>(r128.sample(0U, f)) &&
+                std::bit_cast<std::uint32_t>(r64.sample(1U, f)) == std::bit_cast<std::uint32_t>(r128.sample(1U, f)) &&
+                std::bit_cast<std::uint32_t>(r512.sample(0U, f)) == std::bit_cast<std::uint32_t>(r128.sample(0U, f)) &&
+                std::bit_cast<std::uint32_t>(r512.sample(1U, f)) == std::bit_cast<std::uint32_t>(r128.sample(1U, f)),
+                "BUS-18 expected 0-ULP invariance across block_size 64/128/512");
+    }
+}
+
+void test_bus19_memory_budget_and_overflow() {
+    kestrel::BusRoutingPlan plan{};
+    plan.use_legacy_fast_path = false;
+    plan.any_group_filter_enabled = false;
+    plan.any_bus_filter_enabled = false;
+    plan.group_count = 1U;
+    plan.bus_count = 8U;
+    plan.group_to_bus.assign(1U, 0U);
+    plan.group_filters.assign(1U, kestrel::StaticFilterConfig{});
+    plan.buses.assign(8U, kestrel::ResolvedBusConfig{});
+
+    kestrel::BusMixerState st;
+    require(kestrel::allocate_bus_mixer_state(plan, 512U, 128U, st).code == kestrel::BusMixerErrorCode::None,
+            "BUS-19 128 alloc failed");
+    require(st.group_left.empty() && st.group_right.empty() && st.group_states.empty() && st.bus_states.empty(),
+            "BUS-19 expected 0 B group scratch and filter states when disabled");
+
+    const auto ov = kestrel::allocate_bus_mixer_state(plan, std::numeric_limits<std::size_t>::max(), 128U, st);
+    require(ov.code == kestrel::BusMixerErrorCode::MemoryBudgetExceeded, "BUS-19 overflow must reject");
+
+    plan.any_group_filter_enabled = true;
+    plan.any_bus_filter_enabled = true;
+    plan.group_count = 256U;
+    plan.group_to_bus.assign(256U, 0U);
+    plan.group_filters.assign(256U, kestrel::StaticFilterConfig{true, kestrel::FilterMode::LowPass, 1000.0F, 0.70710677F});
+    plan.buses.assign(8U, kestrel::ResolvedBusConfig{1.0F, 1.0F, 1.0F, false, {true, kestrel::FilterMode::LowPass, 1000.0F, 0.70710677F}});
+    require(kestrel::allocate_bus_mixer_state(plan, 512U, 4096U, st).code == kestrel::BusMixerErrorCode::None,
+            "BUS-19 worst case 8.67 MB <= 16 MiB should pass");
+}
+
+void test_bus20_legacy_v1_compat() {
+    const char* legacy_json = R"({
+        "schema_version": 1,
+        "instrument": { "id": "legacy", "name": "Legacy" },
+        "groups": [ { "id": "g1", "output_bus": "bus_2" } ],
+        "zones": [ { "id": "z1", "group_id": "g1", "sample_path": "a.wav", "key_low": 0, "key_high": 127, "root_key": 60, "velocity_low": 1, "velocity_high": 127, "sample_rate": 48000, "channel_count": 1, "frame_count": 64 } ]
+    })";
+    const auto parsed = kestrel::parse_instrument_manifest_json(legacy_json);
+    require(parsed.ok() && parsed.manifest->buses.empty(), "BUS-20 legacy manifest parse failed");
+    kestrel::BusMixerConfig cfg{};
+    cfg.enabled = false;
+    const auto plan = kestrel::build_bus_routing_plan(*parsed.manifest, cfg);
+    require(plan.ok() && plan.plan->use_legacy_fast_path, "BUS-20 fast path expected");
+}
+
+void test_bus21_bus23_steal_and_routing_clear() {
+    TempDir dir("kestrel_bus21_23");
+    write_test_wav(dir.path / "a.wav", make_constant(2048U, 0.5F), {});
+    write_test_wav(dir.path / "b.wav", make_constant(2048U, -0.5F), {});
+    const kestrel::InstrumentManifest m = make_two_group_manifest("bus_1", "bus_2", 2048U);
+    const kestrel::SampleBank bank = load_bank(m, dir.path);
+    const auto sel_res = kestrel::ZoneSelector::create_bounded(m);
+    require(sel_res.ok(), "BUS-21 selector failed");
+
+    kestrel::VoiceEngineConfig vec{};
+    vec.max_voices = 1U;
+    vec.sample_rate = 48000.0;
+    vec.default_envelope.release_ms = 0.0F;
+    kestrel::VoiceEngineCreateResult eng_res = kestrel::VoiceEngine::create(vec);
+    require(eng_res.ok(), "BUS-21 engine failed");
+    kestrel::VoiceEngine& engine = *eng_res.engine;
+
+    kestrel::BusMixerConfig cfg{};
+    cfg.enabled = true;
+    cfg.buses = {
+        kestrel::BusDefinition{"bus_1", 0.0F, 0.0F, false, {}},
+        kestrel::BusDefinition{"bus_2", 0.0F, 0.0F, false, {}},
+    };
+    const auto plan_res = kestrel::build_bus_routing_plan(m, cfg);
+    require(plan_res.ok(), "BUS-21 plan failed");
+    kestrel::BusMixerState st;
+    require(kestrel::allocate_bus_mixer_state(*plan_res.plan, 1U, 64U, st).code == kestrel::BusMixerErrorCode::None,
+            "BUS-21 alloc failed");
+
+    std::vector<kestrel::SampleCursor> cursors(1U);
+    std::vector<float> env(64U, 0.0F);
+
+    require(engine.note_on(*sel_res.selector, 0U, 60U, 127U).status == kestrel::VoiceEventStatus::Ok, "BUS-21 note A failed");
+    require(kestrel::render_active_voices_routed(engine, bank, cursors, env, *plan_res.plan, st, 64U) == kestrel::PlaybackErrorCode::None,
+            "BUS-21 render A failed");
+    require(st.voice_routing[0].group_index == 0U && st.bus_left[0] > 0.0F && st.bus_left[64] == 0.0F,
+            "BUS-21 note A should route solely to bus_1");
+
+    require(engine.note_on(*sel_res.selector, 0U, 64U, 127U).status == kestrel::VoiceEventStatus::Ok, "BUS-21 note B steal failed");
+    require(kestrel::render_active_voices_routed(engine, bank, cursors, env, *plan_res.plan, st, 64U) == kestrel::PlaybackErrorCode::None,
+            "BUS-21 render B failed");
+    require(st.voice_routing[0].group_index == 1U && st.bus_left[0] == 0.0F && st.bus_left[64] < 0.0F,
+            "BUS-21 stolen voice must immediately route to bus_2 with zero leak to bus_1");
+
+    (void)engine.note_off(0U, 64U);
+    require(engine.active_voice_count() == 0U, "BUS-23 note_off should immediately idle 0ms release voice");
+    require(kestrel::render_active_voices_routed(engine, bank, cursors, env, *plan_res.plan, st, 64U) == kestrel::PlaybackErrorCode::None,
+            "BUS-23 inactive render failed");
+    require(st.voice_routing[0].voice_id == 0U && st.voice_routing[0].group_index == 0U,
+            "BUS-23 VoiceRoutingState not cleared on inactive slot");
+}
+
+void test_bus22_bus31_filter_validation() {
+    const kestrel::InstrumentManifest m = make_two_group_manifest("bus_1", "bus_1");
+    const std::array<kestrel::StaticFilterConfig, 6> bad_filters{{
+        {false, static_cast<kestrel::FilterMode>(99), 1000.0F, 0.70710677F},
+        {false, kestrel::FilterMode::LowPass, 19.9F, 0.70710677F},
+        {false, kestrel::FilterMode::LowPass, 21600.1F, 0.70710677F},
+        {false, kestrel::FilterMode::LowPass, 1000.0F, 0.49F},
+        {false, kestrel::FilterMode::LowPass, 1000.0F, 10.01F},
+        {false, kestrel::FilterMode::LowPass, std::numeric_limits<float>::quiet_NaN(), 1.0F},
+    }};
+    for (const auto& bf : bad_filters) {
+        require(kestrel::validate_static_filter_config(bf) == kestrel::FilterErrorCode::InvalidConfig,
+                "BUS-31 invalid StaticFilterConfig must fail even when disabled");
+        kestrel::BusMixerConfig cfg{};
+        cfg.enabled = true;
+        cfg.group_filters.push_back(kestrel::GroupFilterSetting{"grp_a", bf});
+        require(kestrel::build_bus_routing_plan(m, cfg).error.code == kestrel::BusMixerErrorCode::InvalidConfig,
+                "BUS-22 invalid group filter must fail");
+    }
+
+    kestrel::BusMixerConfig dup_cfg{};
+    dup_cfg.enabled = true;
+    dup_cfg.group_filters = {{"grp_a", {}}, {"grp_a", {}}};
+    require(kestrel::build_bus_routing_plan(m, dup_cfg).error.code == kestrel::BusMixerErrorCode::DuplicateIdentifier,
+            "BUS-22 duplicate group_id failed");
+
+    kestrel::BusMixerConfig unk_cfg{};
+    unk_cfg.enabled = true;
+    unk_cfg.group_filters = {{"missing_grp", {}}};
+    require(kestrel::build_bus_routing_plan(m, unk_cfg).error.code == kestrel::BusMixerErrorCode::UnknownGroupReference,
+            "BUS-22 unknown group_id failed");
+}
+
+void test_bus24_bus25_bus26_bus27_bus28_tails_and_mute() {
+    TempDir dir("kestrel_bus24_27");
+    std::vector<float> pulse(128U, 0.0F);
+    pulse[0] = 0.8F;
+    write_test_wav(dir.path / "a.wav", pulse, {});
+    write_test_wav(dir.path / "b.wav", pulse, {});
+
+    const kestrel::InstrumentManifest m = make_two_group_manifest("bus_1", "bus_2", 128U);
+    const kestrel::SampleBank bank = load_bank(m, dir.path);
+    const kestrel::MidiSequence seq = make_note_seq(60U, 0U, 64U);
+
+    {
+        kestrel::OfflineRenderConfig cfg{};
+        cfg.voice_config.default_envelope.release_ms = 0.0F;
+        cfg.max_tail_frames = 2000U;
+        cfg.bus_config.enabled = true;
+        cfg.bus_config.buses = {
+            kestrel::BusDefinition{"bus_1", 0.0F, 0.0F, false, {}},
+            kestrel::BusDefinition{"bus_2", 0.0F, 0.0F, false, {}},
+        };
+        cfg.bus_config.group_filters = {
+            kestrel::GroupFilterSetting{"grp_a", {true, kestrel::FilterMode::BandPass, 1000.0F, 10.0F}},
+        };
+        kestrel::AudioBuffer out;
+        kestrel::RenderReport rep;
+        require(render_offline(m, bank, seq, cfg, out, rep).code == kestrel::RenderErrorCode::None,
+                "BUS-24/26 render failed");
+        require(rep.tail_frames == 2000U && out.frame_count() == 2064U,
+                "BUS-24/26 expected tail capped at max_tail_frames=2000");
+        const double rms_early = compute_rms(out.channel_data(0U), 128U, 128U);
+        const double rms_late = compute_rms(out.channel_data(0U), 512U, 128U);
+        require(rms_early > rms_late && rms_late > 1e-5, "BUS-24 expected decaying resonant tail");
+    }
+
+    for (const bool muted : {false, true}) {
+        kestrel::OfflineRenderConfig cfg{};
+        cfg.voice_config.default_envelope.release_ms = 0.0F;
+        cfg.max_tail_frames = 2000U;
+        cfg.bus_config.enabled = true;
+        cfg.bus_config.buses = {
+            kestrel::BusDefinition{"bus_1", 0.0F, 0.0F, muted, {true, kestrel::FilterMode::BandPass, 1000.0F, 10.0F}},
+            kestrel::BusDefinition{"bus_2", 0.0F, 0.0F, false, {}},
+        };
+        kestrel::AudioBuffer out;
+        kestrel::RenderReport rep;
+        require(render_offline(m, bank, seq, cfg, out, rep).code == kestrel::RenderErrorCode::None,
+                "BUS-25/27 render failed");
+        if (muted) {
+            require(rep.tail_frames == 0U, "BUS-27 muted bus must not extend tail");
+            for (std::size_t f = 0U; f < out.frame_count(); ++f) {
+                require(out.sample(0U, f) == 0.0F, "BUS-27 muted bus must output exact 0.0F");
+            }
+        } else {
+            require(rep.tail_frames == 2000U, "BUS-25 bus SVF tail expected");
+        }
+    }
+
+    {
+        kestrel::OfflineRenderConfig cfg_off{};
+        cfg_off.bus_config.enabled = true;
+        cfg_off.bus_config.buses = {
+            kestrel::BusDefinition{"bus_1", 0.0F, 0.0F, false, {false, kestrel::FilterMode::LowPass, 500.0F, 1.0F}},
+            kestrel::BusDefinition{"bus_2", 0.0F, 0.0F, false, {}},
+        };
+        kestrel::OfflineRenderConfig cfg_on = cfg_off;
+        cfg_on.bus_config.buses[0].filter.enabled = true;
+        kestrel::AudioBuffer o_off, o_on;
+        kestrel::RenderReport r;
+        require(render_offline(m, bank, seq, cfg_off, o_off, r).code == kestrel::RenderErrorCode::None &&
+                render_offline(m, bank, seq, cfg_on, o_on, r).code == kestrel::RenderErrorCode::None,
+                "BUS-28 static A/B failed");
+    }
+}
+
+void test_bus29_bus30_manifest_parsing_and_precedence() {
+    const char* valid_json = R"({
+        "schema_version": 1,
+        "instrument": { "id": "i", "name": "I" },
+        "buses": [
+            { "id": "bus_1", "gain_db": -6.0, "pan": -0.5, "muted": false,
+              "filter": { "enabled": true, "mode": "low_pass", "cutoff_hz": 1200.0, "resonance_q": 1.2 } }
+        ],
+        "groups": [ { "id": "g1", "output_bus": "bus_1" } ],
+        "zones": [ { "id": "z1", "group_id": "g1", "sample_path": "a.wav", "key_low": 0, "key_high": 127, "root_key": 60, "velocity_low": 1, "velocity_high": 127, "sample_rate": 48000, "channel_count": 1, "frame_count": 64 } ]
+    })";
+    const auto ok_res = kestrel::parse_instrument_manifest_json(valid_json);
+    require(ok_res.ok() && ok_res.manifest->buses.size() == 1U &&
+            ok_res.manifest->buses[0].filter.enabled &&
+            ok_res.manifest->buses[0].filter.mode == kestrel::FilterMode::LowPass,
+            "BUS-29 valid buses parse failed");
+
+    const char* dup_json = R"({
+        "schema_version": 1,
+        "instrument": { "id": "i", "name": "I" },
+        "buses": [ { "id": "bus_1" }, { "id": "bus_1" } ],
+        "groups": [ { "id": "g1" } ],
+        "zones": [ { "id": "z1", "group_id": "g1", "sample_path": "a.wav", "key_low": 0, "key_high": 127, "root_key": 60, "velocity_low": 1, "velocity_high": 127, "sample_rate": 48000, "channel_count": 1, "frame_count": 64 } ]
+    })";
+    require(kestrel::parse_instrument_manifest_json(dup_json).error.code == kestrel::ManifestErrorCode::DuplicateIdentifier,
+            "BUS-29 duplicate bus id failed");
+
+    const char* bad_gain_json = R"({
+        "schema_version": 1,
+        "instrument": { "id": "i", "name": "I" },
+        "buses": [ { "id": "bus_1", "gain_db": 30.0 } ],
+        "groups": [ { "id": "g1" } ],
+        "zones": [ { "id": "z1", "group_id": "g1", "sample_path": "a.wav", "key_low": 0, "key_high": 127, "root_key": 60, "velocity_low": 1, "velocity_high": 127, "sample_rate": 48000, "channel_count": 1, "frame_count": 64 } ]
+    })";
+    require(kestrel::parse_instrument_manifest_json(bad_gain_json).error.code == kestrel::ManifestErrorCode::InvalidFieldValue,
+            "BUS-29 invalid gain_db failed");
+
+    const kestrel::InstrumentManifest m = *ok_res.manifest;
+    kestrel::BusMixerConfig cfg{};
+    cfg.enabled = true;
+    const auto p_manifest = kestrel::build_bus_routing_plan(m, cfg);
+    require(p_manifest.ok() && !p_manifest.plan->use_legacy_fast_path &&
+            p_manifest.plan->buses[0].filter.enabled,
+            "BUS-30 fallback to manifest.buses failed");
+    cfg.buses.push_back(kestrel::BusDefinition{"bus_1", 3.0F, 0.0F, false, {}});
+    const auto p_api = kestrel::build_bus_routing_plan(m, cfg);
+    require(p_api.ok() && !p_api.plan->buses[0].filter.enabled &&
+            p_api.plan->buses[0].linear_gain > 1.3F,
+            "BUS-30 API override failed");
+}
+
+void test_bus34_bus35_bus38_bus39_bus40_preflight_zero_mutation() {
+    TempDir dir("kestrel_bus34_40");
+    write_test_wav(dir.path / "a.wav", make_sine(512U, 440.0, 0.4F), {});
+    write_test_wav(dir.path / "b.wav", make_sine(512U, 880.0, 0.4F), {});
+    const kestrel::InstrumentManifest m = make_two_group_manifest("bus_1", "bus_2", 512U);
+    const kestrel::SampleBank bank = load_bank(m, dir.path);
+    const auto sel_res = kestrel::ZoneSelector::create_bounded(m);
+    require(sel_res.ok(), "BUS-34 selector failed");
+
+    kestrel::BusMixerConfig cfg{};
+    cfg.enabled = true;
+    cfg.buses = {
+        kestrel::BusDefinition{"bus_1", 0.0F, 0.0F, false, {true, kestrel::FilterMode::LowPass, 1000.0F, 0.70710677F}},
+        kestrel::BusDefinition{"bus_2", 0.0F, 0.0F, true, {true, kestrel::FilterMode::LowPass, 1000.0F, 0.70710677F}},
+    };
+    cfg.group_filters = {
+        kestrel::GroupFilterSetting{"grp_a", {true, kestrel::FilterMode::LowPass, 1000.0F, 0.70710677F}},
+    };
+    const auto valid_plan_res = kestrel::build_bus_routing_plan(m, cfg);
+    require(valid_plan_res.ok(), "BUS-34 plan failed");
+    const kestrel::BusRoutingPlan valid_plan = *valid_plan_res.plan;
+
+    {
+        kestrel::BusMixerState st;
+        require(kestrel::allocate_bus_mixer_state(valid_plan, 2U, 16U, st).code == kestrel::BusMixerErrorCode::None,
+                "BUS-40 alloc failed");
+        st.bus_states[1].ch[0].ic1eq = std::numeric_limits<double>::quiet_NaN();
+        require(kestrel::validate_enabled_mixer_filter_states(valid_plan, st) == kestrel::BusMixerErrorCode::None,
+                "BUS-40 muted bus state must not be inspected");
+
+        kestrel::BusMixerState bad_st = st;
+        bad_st.group_states.pop_back();
+        require(kestrel::validate_enabled_mixer_filter_states(valid_plan, bad_st) == kestrel::BusMixerErrorCode::InvalidBufferSize,
+                "BUS-40 undersized group_states failed");
+
+        bad_st = st;
+        bad_st.bus_states.pop_back();
+        require(kestrel::validate_enabled_mixer_filter_states(valid_plan, bad_st) == kestrel::BusMixerErrorCode::InvalidBufferSize,
+                "BUS-40 undersized bus_states failed");
+
+        bad_st = st;
+        bad_st.group_states[0].ch[1].ic2eq = std::numeric_limits<double>::infinity();
+        const auto snap_gs = snapshot_bytes(std::span<const kestrel::StereoFilterState>(bad_st.group_states));
+        require(kestrel::validate_enabled_mixer_filter_states(valid_plan, bad_st) == kestrel::BusMixerErrorCode::NonFiniteOutput,
+                "BUS-40 non-finite group state failed");
+        require(bytes_equal(std::span<const kestrel::StereoFilterState>(bad_st.group_states), snap_gs),
+                "BUS-40 mutated state on rejection");
+    }
+
+    {
+        kestrel::VoiceEngineCreateResult eng_res = kestrel::VoiceEngine::create({48000.0, 2U});
+        require(eng_res.ok(), "BUS-34 engine failed");
+        kestrel::VoiceEngine& engine = *eng_res.engine;
+        const auto n0 = engine.note_on(*sel_res.selector, 0U, 60U, 127U);
+        const auto n1 = engine.note_on(*sel_res.selector, 0U, 64U, 127U);
+        require(n0.status == kestrel::VoiceEventStatus::Ok && n1.status == kestrel::VoiceEventStatus::Ok, "BUS-34 note_on failed");
+
+        kestrel::BusMixerState st;
+        require(kestrel::allocate_bus_mixer_state(valid_plan, 2U, 16U, st).code == kestrel::BusMixerErrorCode::None,
+                "BUS-34 alloc failed");
+        std::vector<kestrel::SampleCursor> cursors(2U);
+        std::vector<kestrel::VoiceFilterState> vfs(2U);
+        std::vector<float> env(16U, 0.25F);
+        const kestrel::VoiceFilterConfig vfc{true, kestrel::FilterMode::LowPass, 2000.0F, 0.70710677F, 0.0F, 0.0F, 0.0F};
+
+        require(kestrel::render_active_voices_routed(
+                    engine, bank, cursors, env, valid_plan, st, 16U,
+                    kestrel::InterpolationMode::Linear, nullptr, {}, vfs, vfc) == kestrel::PlaybackErrorCode::None,
+                "BUS-34 prime failed");
+
+        st.bus_left[0] = 0.75F;
+        const auto snap_c = snapshot_bytes(std::span<const kestrel::SampleCursor>(cursors));
+        const auto snap_r = snapshot_bytes(std::span<const kestrel::VoiceRoutingState>(st.voice_routing));
+        const auto snap_f = snapshot_bytes(std::span<const kestrel::VoiceFilterState>(vfs));
+        const auto snap_bl = snapshot_bytes(std::span<const float>(st.bus_left));
+        const auto snap_gl = snapshot_bytes(std::span<const float>(st.group_left));
+        const auto snap_e = snapshot_bytes(std::span<const float>(env));
+
+        auto assert_zero_mutation = [&]() {
+            require(bytes_equal(std::span<const kestrel::SampleCursor>(cursors), snap_c), "cursor mutated on reject");
+            require(bytes_equal(std::span<const kestrel::VoiceRoutingState>(st.voice_routing), snap_r), "routing mutated on reject");
+            require(bytes_equal(std::span<const kestrel::VoiceFilterState>(vfs), snap_f), "filter_states mutated on reject");
+            require(bytes_equal(std::span<const float>(st.bus_left), snap_bl), "bus_left mutated on reject");
+            require(bytes_equal(std::span<const float>(st.group_left), snap_gl), "group_left mutated on reject");
+            require(bytes_equal(std::span<const float>(env), snap_e), "env mutated on reject");
+        };
+
+        st.voice_routing[1].voice_id = n1.voice_id + 999U;
+        require(kestrel::render_active_voices_routed(
+                    engine, bank, cursors, env, valid_plan, st, 16U,
+                    kestrel::InterpolationMode::Linear, nullptr, {}, vfs, vfc) == kestrel::PlaybackErrorCode::InvalidCursorState,
+                "BUS-35 State D mismatch must fail");
+        st.voice_routing[1].voice_id = n1.voice_id;
+        assert_zero_mutation();
+
+        kestrel::BusRoutingPlan bad_plan = valid_plan;
+        bad_plan.group_to_bus[1] = 8U;
+        require(kestrel::render_active_voices_routed(
+                    engine, bank, cursors, env, bad_plan, st, 16U,
+                    kestrel::InterpolationMode::Linear, nullptr, {}, vfs, vfc) == kestrel::PlaybackErrorCode::InvalidBufferSize,
+                "BUS-34 bad group_to_bus must fail");
+        require(!kestrel::has_pending_mixer_tail(bad_plan, st), "BUS-34 has_pending_mixer_tail must return false");
+        assert_zero_mutation();
+
+        bad_plan = valid_plan;
+        bad_plan.buses[0].pan_gain_l = 0.5F;
+        bad_plan.buses[0].pan_gain_r = 0.5F;
+        require(kestrel::render_active_voices_routed(
+                    engine, bank, cursors, env, bad_plan, st, 16U,
+                    kestrel::InterpolationMode::Linear, nullptr, {}, vfs, vfc) == kestrel::PlaybackErrorCode::InvalidBufferSize,
+                "BUS-35 non-compliant pan pair must fail");
+        assert_zero_mutation();
+
+        const float orig_gain = cursors[1].linear_gain;
+        cursors[1].linear_gain = -0.01F;
+        require(kestrel::render_active_voices_routed(
+                    engine, bank, cursors, env, valid_plan, st, 16U,
+                    kestrel::InterpolationMode::Linear, nullptr, {}, vfs, vfc) == kestrel::PlaybackErrorCode::InvalidCursorState,
+                "BUS-39 negative linear_gain must fail");
+        cursors[1].linear_gain = orig_gain;
+        assert_zero_mutation();
+
+        const float orig_pan = cursors[1].pan;
+        cursors[1].pan = 1.01F;
+        require(kestrel::render_active_voices_routed(
+                    engine, bank, cursors, env, valid_plan, st, 16U,
+                    kestrel::InterpolationMode::Linear, nullptr, {}, vfs, vfc) == kestrel::PlaybackErrorCode::InvalidCursorState,
+                "BUS-39 pan > 1.0 must fail");
+        cursors[1].pan = orig_pan;
+        assert_zero_mutation();
+
+        st.bus_states[0].ch[0].ic1eq = std::numeric_limits<double>::quiet_NaN();
+        std::vector<float> ol(16U, 0.33F), or_(16U, 0.44F);
+        require(kestrel::mix_and_process_buses(valid_plan, st, ol, or_) == kestrel::BusMixerErrorCode::NonFiniteOutput,
+                "BUS-38 non-finite bus state must fail");
+        require(ol[0] == 0.33F && or_[0] == 0.44F, "BUS-38 output mutated on rejection");
+    }
+}
+
+void test_bus36_endpoint_parity_and_runtime_nan() {
+    const float g_min = static_cast<float>(std::pow(10.0, static_cast<double>(kestrel::kMinBusGainDb) / 20.0));
+    const float g_max = static_cast<float>(std::pow(10.0, static_cast<double>(kestrel::kMaxBusGainDb) / 20.0));
+    require(std::bit_cast<std::uint32_t>(g_min) == 0x3784F352U && g_min >= kestrel::kMinBusLinearGain,
+            "BUS-36 -96 dB endpoint mismatch");
+    require(std::bit_cast<std::uint32_t>(g_max) == 0x417D953AU && g_max <= kestrel::kMaxBusLinearGain,
+            "BUS-36 +24 dB endpoint mismatch");
+
+    TempDir dir("kestrel_bus36_nan");
+    write_test_wav(dir.path / "a.wav", make_sine(256U, 440.0, 0.1F), {});
+    write_test_wav(dir.path / "b.wav", make_sine(256U, 440.0, 0.1F), {});
+    const kestrel::InstrumentManifest m = make_two_group_manifest("bus_1", "bus_2", 256U);
+    const kestrel::SampleBank bank = load_bank(m, dir.path);
+    const_cast<float*>(bank.asset_channel_data(0U, 0U))[10] = std::numeric_limits<float>::quiet_NaN();
+    kestrel::OfflineRenderConfig cfg{};
+    cfg.max_tail_frames = 1024U;
+    cfg.bus_config.enabled = true;
+    cfg.bus_config.buses = {
+        kestrel::BusDefinition{"bus_1", 0.0F, 0.0F, false, {}},
+        kestrel::BusDefinition{"bus_2", 0.0F, 0.0F, false, {}},
+    };
+    kestrel::AudioBuffer out;
+    kestrel::RenderReport rep;
+    const auto err = render_offline(m, bank, make_note_seq(60U, 0U, 128U), cfg, out, rep);
+    require(err.code == kestrel::RenderErrorCode::NonFiniteOutput, "BUS-36(L) runtime NaN must abort render");
+}
+
+void test_bus37_voice_filter_state_continuity() {
+    TempDir dir("kestrel_bus37");
+    write_test_wav(dir.path / "a.wav", make_sine(1024U, 600.0, 0.4F), {});
+    write_test_wav(dir.path / "b.wav", make_sine(1024U, 800.0, 0.4F), {});
+    const kestrel::InstrumentManifest m = make_two_group_manifest("bus_1", "bus_2", 1024U);
+    const kestrel::SampleBank bank = load_bank(m, dir.path);
+    const auto sel_res = kestrel::ZoneSelector::create_bounded(m);
+    require(sel_res.ok(), "BUS-37 selector failed");
+
+    kestrel::BusMixerConfig cfg{};
+    cfg.enabled = true;
+    cfg.buses = {
+        kestrel::BusDefinition{"bus_1", 0.0F, 0.0F, false, {}},
+        kestrel::BusDefinition{"bus_2", 0.0F, 0.0F, false, {}},
+    };
+    const auto plan_res = kestrel::build_bus_routing_plan(m, cfg);
+    require(plan_res.ok(), "BUS-37 plan failed");
+
+    const kestrel::VoiceFilterConfig vfc{true, kestrel::FilterMode::LowPass, 1200.0F, 1.5F, 0.0F, 0.0F, 0.0F};
+
+    auto run_setup = [&](const std::size_t block_frames, const std::size_t num_blocks,
+                         std::vector<float>& out_concat, kestrel::VoiceFilterState& out_final_fs) {
+        auto eng_res = kestrel::VoiceEngine::create({48000.0, 1U});
+        require(eng_res.ok(), "BUS-37 engine failed");
+        kestrel::VoiceEngine& engine = *eng_res.engine;
+        const auto on = engine.note_on(*sel_res.selector, 0U, 60U, 127U);
+        require(on.status == kestrel::VoiceEventStatus::Ok, "BUS-37 note_on failed");
+        const auto snap = engine.voice_snapshot_at_slot(0U);
+        require(snap.has_value(), "BUS-37 snapshot failed");
+
+        kestrel::BusMixerState st;
+        require(kestrel::allocate_bus_mixer_state(*plan_res.plan, 1U, block_frames, st).code == kestrel::BusMixerErrorCode::None,
+                "BUS-37 alloc failed");
+        std::vector<kestrel::SampleCursor> cursors(1U);
+        require(kestrel::initialize_sample_cursor(cursors[0], *snap, bank) == kestrel::PlaybackErrorCode::None,
+                "BUS-37 cursor init failed");
+        st.voice_routing[0] = kestrel::VoiceRoutingState{on.voice_id, snap->zone.group_index};
+
+        std::vector<kestrel::VoiceFilterState> vfs(1U);
+        vfs[0].voice_id = on.voice_id;
+        vfs[0].ch[0].ic1eq = 0.05;
+        vfs[0].ch[0].ic2eq = -0.025;
+
+        std::vector<float> env(block_frames, 0.0F);
+        std::vector<float> ol(block_frames, 0.0F), or_(block_frames, 0.0F);
+        out_concat.clear();
+
+        for (std::size_t b = 0U; b < num_blocks; ++b) {
+            require(kestrel::render_active_voices_routed(
+                        engine, bank, cursors, env, *plan_res.plan, st, block_frames,
+                        kestrel::InterpolationMode::Linear, nullptr, {}, vfs, vfc) == kestrel::PlaybackErrorCode::None,
+                    "BUS-37 render failed");
+            require(vfs[0].voice_id == on.voice_id, "BUS-37 voice_id changed across block boundary");
+            require(kestrel::mix_and_process_buses(*plan_res.plan, st, ol, or_) == kestrel::BusMixerErrorCode::None,
+                    "BUS-37 mix failed");
+            out_concat.insert(out_concat.end(), ol.begin(), ol.end());
+        }
+        out_final_fs = vfs[0];
+    };
+
+    std::vector<float> cont_out, seg_out;
+    kestrel::VoiceFilterState cont_fs, seg_fs;
+    run_setup(256U, 1U, cont_out, cont_fs);
+    run_setup(64U, 4U, seg_out, seg_fs);
+
+    require(cont_out.size() == seg_out.size(), "BUS-37(C) output size mismatch");
+    for (std::size_t f = 0U; f < cont_out.size(); ++f) {
+        require(std::bit_cast<std::uint32_t>(cont_out[f]) == std::bit_cast<std::uint32_t>(seg_out[f]),
+                "BUS-37(C) continuous vs segmented output must be 0-ULP identical");
+    }
+    require(std::bit_cast<std::uint64_t>(cont_fs.ch[0].ic1eq) == std::bit_cast<std::uint64_t>(seg_fs.ch[0].ic1eq) &&
+            std::bit_cast<std::uint64_t>(cont_fs.ch[0].ic2eq) == std::bit_cast<std::uint64_t>(seg_fs.ch[0].ic2eq),
+            "BUS-37(C) final SVF integrators must be bit-identical");
+    require(cont_fs.ch[0].ic1eq != 0.05 || cont_fs.ch[0].ic2eq != -0.025,
+            "BUS-37(C) SVF integrators must actually change during processing");
+
+    auto eng_res = kestrel::VoiceEngine::create({48000.0, 1U});
+    require(eng_res.ok(), "BUS-37(E) engine failed");
+    const auto on = eng_res.engine->note_on(*sel_res.selector, 0U, 60U, 127U);
+    const auto snap = eng_res.engine->voice_snapshot_at_slot(0U);
+    kestrel::BusMixerState st;
+    require(kestrel::allocate_bus_mixer_state(*plan_res.plan, 1U, 64U, st).code == kestrel::BusMixerErrorCode::None,
+            "BUS-37(E) alloc failed");
+    std::vector<kestrel::SampleCursor> cursors(1U);
+    require(kestrel::initialize_sample_cursor(cursors[0], *snap, bank) == kestrel::PlaybackErrorCode::None,
+            "BUS-37(E) cursor init failed");
+    st.voice_routing[0] = kestrel::VoiceRoutingState{on.voice_id, snap->zone.group_index};
+    std::vector<kestrel::VoiceFilterState> vfs(1U);
+    vfs[0].voice_id = on.voice_id + 42U;
+    vfs[0].ch[0].ic1eq = std::numeric_limits<double>::quiet_NaN();
+    std::vector<float> env(64U, 0.0F);
+    require(kestrel::render_active_voices_routed(
+                *eng_res.engine, bank, cursors, env, *plan_res.plan, st, 64U,
+                kestrel::InterpolationMode::Linear, nullptr, {}, vfs, vfc) == kestrel::PlaybackErrorCode::None,
+            "BUS-37(E) stale NaN filter state must reset cleanly");
+    require(vfs[0].voice_id == on.voice_id && std::isfinite(vfs[0].ch[0].ic1eq),
+            "BUS-37(E) stale state not reset");
+}
+
+} // namespace
+
+int main() {
+    try {
+        test_bus01_default_single_bus_zero_ulp();
+        test_bus02_bus03_multi_group_and_multi_bus();
+        test_bus04_bus05_bus06_plan_validation_and_limits();
+        test_bus07_bus08_bus33_isolation_and_leakage_proof();
+        test_bus09_bus10_bus11_svf_response_and_stereo_isolation();
+        test_bus12_bus15_bus32_gain_pan_mute();
+        test_bus14_no_rt_allocations();
+        test_bus16_bus17_non_finite_and_denormal();
+        test_bus18_block_partition_invariance();
+        test_bus19_memory_budget_and_overflow();
+        test_bus20_legacy_v1_compat();
+        test_bus21_bus23_steal_and_routing_clear();
+        test_bus22_bus31_filter_validation();
+        test_bus24_bus25_bus26_bus27_bus28_tails_and_mute();
+        test_bus29_bus30_manifest_parsing_and_precedence();
+        test_bus34_bus35_bus38_bus39_bus40_preflight_zero_mutation();
+        test_bus36_endpoint_parity_and_runtime_nan();
+        test_bus37_voice_filter_state_continuity();
+    } catch (const std::exception& ex) {
+        std::cerr << "kestrel_bus_mixer_tests FAILED: " << ex.what() << '\n';
+        return 1;
+    }
+    std::cout << "kestrel_bus_mixer_tests: all BUS-01..BUS-40 checks passed\n";
+    return 0;
+}

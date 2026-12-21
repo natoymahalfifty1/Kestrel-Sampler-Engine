@@ -48,6 +48,23 @@ FilterErrorCode validate_filter_config(const VoiceFilterConfig& config) noexcept
     return FilterErrorCode::None;
 }
 
+FilterErrorCode validate_static_filter_config(const StaticFilterConfig& config) noexcept {
+    if (!is_valid_filter_mode(config.mode)) {
+        return FilterErrorCode::InvalidConfig;
+    }
+    if (!std::isfinite(config.cutoff_hz) ||
+        config.cutoff_hz < kMinFilterCutoffHz ||
+        config.cutoff_hz > kMaxFilterCutoffHz) {
+        return FilterErrorCode::InvalidConfig;
+    }
+    if (!std::isfinite(config.resonance_q) ||
+        config.resonance_q < kMinFilterQ ||
+        config.resonance_q > kMaxFilterQ) {
+        return FilterErrorCode::InvalidConfig;
+    }
+    return FilterErrorCode::None;
+}
+
 double compute_target_cutoff_hz(
     const VoiceFilterConfig& config,
     const std::uint8_t midi_velocity,

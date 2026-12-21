@@ -7,6 +7,8 @@
 #include <string_view>
 #include <vector>
 
+#include "kestrel/filter_svf.hpp"
+
 namespace kestrel {
 
 inline constexpr std::uint32_t kCurrentManifestSchemaVersion = 1U;
@@ -87,12 +89,26 @@ struct ZoneDefinition final {
 };
 
 /// Immutable instrument manifest published from loader threads to the engine.
+inline constexpr float kMinBusGainDb = -96.0F;
+inline constexpr float kMaxBusGainDb = 24.0F;
+inline constexpr float kMinBusLinearGain = 1.58489311e-5F; // 0x3784F352: static_cast<float>(pow(10.0, -96.0 / 20.0))
+inline constexpr float kMaxBusLinearGain = 15.8489323F;    // 0x417D953A: static_cast<float>(pow(10.0, +24.0 / 20.0))
+
+struct BusDefinition final {
+    std::string id;                // non-empty unique identifier (e.g. "bus_1")
+    float gain_db{0.0F};           // finite, [-96.0F, +24.0F]
+    float pan{0.0F};               // finite, [-1.0F, +1.0F]
+    bool muted{false};             // session-static mute
+    StaticFilterConfig filter{};   // validated unconditionally
+};
+
 struct InstrumentManifest final {
     std::uint32_t schema_version{kCurrentManifestSchemaVersion};
     InstrumentInfo instrument;
     AssetPolicy asset_policy;
     std::vector<GroupDefinition> groups;
     std::vector<ZoneDefinition> zones;
+    std::vector<BusDefinition> buses;
 };
 
 struct ManifestLoadResult final {

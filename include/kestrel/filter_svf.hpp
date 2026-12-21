@@ -68,6 +68,35 @@ static_assert(
 [[nodiscard]] FilterErrorCode validate_filter_config(
     const VoiceFilterConfig& config) noexcept;
 
+struct StaticFilterConfig final {
+    bool enabled{false};
+    FilterMode mode{FilterMode::LowPass};
+    float cutoff_hz{kDefaultFilterCutoffHz};
+    float resonance_q{kDefaultFilterQ};
+};
+
+static_assert(sizeof(StaticFilterConfig) == 12U, "StaticFilterConfig must be 12 bytes");
+
+struct StereoFilterState final {
+    std::array<SvfChannelState, 2U> ch{}; // 32 B -- ch[0] = L, ch[1] = R
+};
+
+static_assert(sizeof(StereoFilterState) == 32U, "StereoFilterState must be 32 bytes");
+static_assert(
+    std::is_trivially_copyable_v<StereoFilterState>,
+    "StereoFilterState must be trivially copyable");
+static_assert(
+    std::is_standard_layout_v<StereoFilterState>,
+    "StereoFilterState must have standard layout");
+static_assert(
+    std::is_trivially_destructible_v<StereoFilterState>,
+    "StereoFilterState must be trivially destructible");
+
+/// Validates StaticFilterConfig unconditionally (even when enabled == false).
+/// Allocation-free, lock-free, and noexcept.
+[[nodiscard]] FilterErrorCode validate_static_filter_config(
+    const StaticFilterConfig& config) noexcept;
+
 /// Computes the clamped per-sample target cutoff frequency in Hz [20.0, 21600.0]
 /// from base cutoff_hz and octave-domain velocity, envelope, and key-tracking modulation.
 /// Assumes config has already been validated.
