@@ -361,9 +361,14 @@ PlaybackErrorCode render_active_voices_block(
     const std::span<float> out_right,
     const InterpolationMode interpolation_mode,
     const ResamplerTable* const resampler_table,
-    const VelocityCurveConfig& velocity_config) noexcept {
-    // Unconditional entry validation before clearing outputs, mutating cursors,
-    // or returning early for zero frames / zero active voices.
+    const VelocityCurveConfig& velocity_config,
+    const std::span<VoiceFilterState> filter_states,
+    const VoiceFilterConfig& filter_config) noexcept {
+    // Unconditional entry validation before clearing outputs, mutating cursors
+    // or filter states, or returning early for zero frames / zero active voices.
+    if (validate_filter_config(filter_config) != FilterErrorCode::None) {
+        return PlaybackErrorCode::InvalidFilterConfig;
+    }
     const PlaybackErrorCode vel_cfg_err = validate_velocity_curve_config(velocity_config);
     if (vel_cfg_err != PlaybackErrorCode::None) {
         return vel_cfg_err;
@@ -378,10 +383,12 @@ PlaybackErrorCode render_active_voices_block(
         return PlaybackErrorCode::UnsupportedSampleRate;
     }
 
+    const bool filter_enabled = filter_config.enabled;
     const std::size_t frame_count = out_left.size();
     if (out_right.size() != frame_count ||
         envelope_scratch.size() < frame_count ||
-        cursors.size() != engine.max_voices()) {
+        cursors.size() != engine.max_voices() ||
+        (filter_enabled && filter_states.size() != engine.max_voices())) {
         return PlaybackErrorCode::InvalidBufferSize;
     }
 
@@ -403,21 +410,52 @@ PlaybackErrorCode render_active_voices_block(
             if (cursor.voice_id != 0U) {
                 cursor = SampleCursor{};
             }
+            if (filter_enabled && filter_states[slot_index].voice_id != 0U) {
+                filter_states[slot_index] = VoiceFilterState{};
+            }
             continue;
         }
 
+        std::optional<VoiceSnapshot> slot_snapshot;
         // Immediate replacement on VoiceId change (hard-cut steal policy, Section 6.4).
         if (cursor.voice_id != current_id) {
-            const std::optional<VoiceSnapshot> snapshot = engine.voice_snapshot_at_slot(slot_index);
-            if (!snapshot.has_value()) {
+            slot_snapshot = engine.voice_snapshot_at_slot(slot_index);
+            if (!slot_snapshot.has_value()) {
                 cursor = SampleCursor{};
+                if (filter_enabled) {
+                    filter_states[slot_index] = VoiceFilterState{};
+                }
                 return PlaybackErrorCode::InvalidCursorState;
             }
             const PlaybackErrorCode init_err =
-                initialize_sample_cursor(cursor, *snapshot, bank, velocity_config);
+                initialize_sample_cursor(cursor, *slot_snapshot, bank, velocity_config);
             if (init_err != PlaybackErrorCode::None) {
                 return init_err;
             }
+            if (filter_enabled) {
+                filter_states[slot_index] = VoiceFilterState{};
+                filter_states[slot_index].voice_id = current_id;
+            }
+        } else if (filter_enabled && filter_states[slot_index].voice_id != current_id) {
+            filter_states[slot_index] = VoiceFilterState{};
+            filter_states[slot_index].voice_id = current_id;
+        }
+
+        std::uint8_t voice_velocity = 127U;
+        std::uint8_t voice_midi_key = 60U;
+        std::uint8_t voice_root_key = 60U;
+        VoiceFilterState* filter_state = nullptr;
+        if (filter_enabled) {
+            if (!slot_snapshot.has_value()) {
+                slot_snapshot = engine.voice_snapshot_at_slot(slot_index);
+                if (!slot_snapshot.has_value()) {
+                    return PlaybackErrorCode::InvalidCursorState;
+                }
+            }
+            voice_velocity = slot_snapshot->note_on_velocity;
+            voice_midi_key = slot_snapshot->midi_key;
+            voice_root_key = slot_snapshot->zone.root_key;
+            filter_state = &filter_states[slot_index];
         }
 
         const ZoneAssetBinding* binding = nullptr;
@@ -475,9 +513,54 @@ PlaybackErrorCode render_active_voices_block(
             stereo_gain_r = std::min(1.0F, 1.0F + cursor.pan);
         }
 
+        const auto map_filter_error = [](const FilterErrorCode err) noexcept {
+            return err == FilterErrorCode::InvalidConfig
+                ? PlaybackErrorCode::InvalidFilterConfig
+                : PlaybackErrorCode::NonFiniteOutput;
+        };
         double pos = cursor.position_frames;
 
-        for (std::size_t f = 0U; f < frame_count; ++f) {
+        const auto run_frame_loop = [&]<bool FilterEnabled>() noexcept -> PlaybackErrorCode {
+            const auto filter_mono = [&](float& sample, const float env) noexcept -> PlaybackErrorCode {
+                if constexpr (!FilterEnabled) {
+                    (void)sample;
+                    (void)env;
+                    return PlaybackErrorCode::None;
+                } else {
+                    const double fc_hz = compute_target_cutoff_hz(
+                        filter_config, voice_velocity, env, voice_midi_key, voice_root_key);
+                    const FilterErrorCode f_err = process_svf_sample(
+                        sample, filter_state->ch[0], filter_config.mode,
+                        fc_hz, static_cast<double>(filter_config.resonance_q), sample);
+                    return f_err == FilterErrorCode::None
+                        ? PlaybackErrorCode::None
+                        : map_filter_error(f_err);
+                }
+            };
+            const auto filter_stereo = [&](float& sample_l, float& sample_r, const float env) noexcept -> PlaybackErrorCode {
+                if constexpr (!FilterEnabled) {
+                    (void)sample_l;
+                    (void)sample_r;
+                    (void)env;
+                    return PlaybackErrorCode::None;
+                } else {
+                    const double fc_hz = compute_target_cutoff_hz(
+                        filter_config, voice_velocity, env, voice_midi_key, voice_root_key);
+                    const double q = static_cast<double>(filter_config.resonance_q);
+                    const FilterErrorCode err_l = process_svf_sample(
+                        sample_l, filter_state->ch[0], filter_config.mode, fc_hz, q, sample_l);
+                    if (err_l != FilterErrorCode::None) {
+                        return map_filter_error(err_l);
+                    }
+                    const FilterErrorCode err_r = process_svf_sample(
+                        sample_r, filter_state->ch[1], filter_config.mode, fc_hz, q, sample_r);
+                    return err_r == FilterErrorCode::None
+                        ? PlaybackErrorCode::None
+                        : map_filter_error(err_r);
+                }
+            };
+
+            for (std::size_t f = 0U; f < frame_count; ++f) {
             const float env = env_span[f];
             if (!std::isfinite(env)) {
                 return PlaybackErrorCode::NonFiniteOutput;
@@ -505,6 +588,10 @@ PlaybackErrorCode render_active_voices_block(
                                 idx0, frac, sinc_band, *resampler_table, sample)) {
                             return PlaybackErrorCode::NonFiniteSample;
                         }
+                        const PlaybackErrorCode f_err = filter_mono(sample, env);
+                        if (f_err != PlaybackErrorCode::None) {
+                            return f_err;
+                        }
                         const float scaled = sample * cursor.linear_gain * env;
                         left = scaled * mono_gain_l;
                         right = scaled * mono_gain_r;
@@ -519,6 +606,10 @@ PlaybackErrorCode render_active_voices_block(
                                 idx0, frac, sinc_band, *resampler_table, sample_r)) {
                             return PlaybackErrorCode::NonFiniteSample;
                         }
+                        const PlaybackErrorCode f_err = filter_stereo(sample_l, sample_r, env);
+                        if (f_err != PlaybackErrorCode::None) {
+                            return f_err;
+                        }
                         const float scale = cursor.linear_gain * env;
                         left = sample_l * scale * stereo_gain_l;
                         right = sample_r * scale * stereo_gain_r;
@@ -531,6 +622,10 @@ PlaybackErrorCode render_active_voices_block(
                         if (!lerp_channel_sample(ch0, idx0, idx1, frac, sample)) {
                             return PlaybackErrorCode::NonFiniteSample;
                         }
+                        const PlaybackErrorCode f_err = filter_mono(sample, env);
+                        if (f_err != PlaybackErrorCode::None) {
+                            return f_err;
+                        }
                         const float scaled = sample * cursor.linear_gain * env;
                         left = scaled * mono_gain_l;
                         right = scaled * mono_gain_r;
@@ -540,6 +635,10 @@ PlaybackErrorCode render_active_voices_block(
                         if (!lerp_channel_sample(ch0, idx0, idx1, frac, sample_l) ||
                             !lerp_channel_sample(ch1, idx0, idx1, frac, sample_r)) {
                             return PlaybackErrorCode::NonFiniteSample;
+                        }
+                        const PlaybackErrorCode f_err = filter_stereo(sample_l, sample_r, env);
+                        if (f_err != PlaybackErrorCode::None) {
+                            return f_err;
                         }
                         const float scale = cursor.linear_gain * env;
                         left = sample_l * scale * stereo_gain_l;
@@ -559,6 +658,10 @@ PlaybackErrorCode render_active_voices_block(
                         if (!hermite4_channel_sample(ch0, h0, idx0, h2, h3, frac, sample)) {
                             return PlaybackErrorCode::NonFiniteSample;
                         }
+                        const PlaybackErrorCode f_err = filter_mono(sample, env);
+                        if (f_err != PlaybackErrorCode::None) {
+                            return f_err;
+                        }
                         const float scaled = sample * cursor.linear_gain * env;
                         left = scaled * mono_gain_l;
                         right = scaled * mono_gain_r;
@@ -568,6 +671,10 @@ PlaybackErrorCode render_active_voices_block(
                         if (!hermite4_channel_sample(ch0, h0, idx0, h2, h3, frac, sample_l) ||
                             !hermite4_channel_sample(ch1, h0, idx0, h2, h3, frac, sample_r)) {
                             return PlaybackErrorCode::NonFiniteSample;
+                        }
+                        const PlaybackErrorCode f_err = filter_stereo(sample_l, sample_r, env);
+                        if (f_err != PlaybackErrorCode::None) {
+                            return f_err;
                         }
                         const float scale = cursor.linear_gain * env;
                         left = sample_l * scale * stereo_gain_l;
@@ -589,6 +696,10 @@ PlaybackErrorCode render_active_voices_block(
                                     idx0, frac, sinc_band, *resampler_table, sample)) {
                                 return PlaybackErrorCode::NonFiniteSample;
                             }
+                            const PlaybackErrorCode f_err = filter_mono(sample, env);
+                            if (f_err != PlaybackErrorCode::None) {
+                                return f_err;
+                            }
                             const float scaled = sample * cursor.linear_gain * env;
                             left = scaled * mono_gain_l;
                             right = scaled * mono_gain_r;
@@ -603,6 +714,10 @@ PlaybackErrorCode render_active_voices_block(
                                     idx0, frac, sinc_band, *resampler_table, sample_r)) {
                                 return PlaybackErrorCode::NonFiniteSample;
                             }
+                            const PlaybackErrorCode f_err = filter_stereo(sample_l, sample_r, env);
+                            if (f_err != PlaybackErrorCode::None) {
+                                return f_err;
+                            }
                             const float scale = cursor.linear_gain * env;
                             left = sample_l * scale * stereo_gain_l;
                             right = sample_r * scale * stereo_gain_r;
@@ -615,6 +730,10 @@ PlaybackErrorCode render_active_voices_block(
                             if (!lerp_channel_sample(ch0, idx0, idx1, frac, sample)) {
                                 return PlaybackErrorCode::NonFiniteSample;
                             }
+                            const PlaybackErrorCode f_err = filter_mono(sample, env);
+                            if (f_err != PlaybackErrorCode::None) {
+                                return f_err;
+                            }
                             const float scaled = sample * cursor.linear_gain * env;
                             left = scaled * mono_gain_l;
                             right = scaled * mono_gain_r;
@@ -624,6 +743,10 @@ PlaybackErrorCode render_active_voices_block(
                             if (!lerp_channel_sample(ch0, idx0, idx1, frac, sample_l) ||
                                 !lerp_channel_sample(ch1, idx0, idx1, frac, sample_r)) {
                                 return PlaybackErrorCode::NonFiniteSample;
+                            }
+                            const PlaybackErrorCode f_err = filter_stereo(sample_l, sample_r, env);
+                            if (f_err != PlaybackErrorCode::None) {
+                                return f_err;
                             }
                             const float scale = cursor.linear_gain * env;
                             left = sample_l * scale * stereo_gain_l;
@@ -639,6 +762,10 @@ PlaybackErrorCode render_active_voices_block(
                             if (!hermite4_channel_sample(ch0, h0, idx0, h2, h3, frac, sample)) {
                                 return PlaybackErrorCode::NonFiniteSample;
                             }
+                            const PlaybackErrorCode f_err = filter_mono(sample, env);
+                            if (f_err != PlaybackErrorCode::None) {
+                                return f_err;
+                            }
                             const float scaled = sample * cursor.linear_gain * env;
                             left = scaled * mono_gain_l;
                             right = scaled * mono_gain_r;
@@ -649,6 +776,10 @@ PlaybackErrorCode render_active_voices_block(
                                 !hermite4_channel_sample(ch1, h0, idx0, h2, h3, frac, sample_r)) {
                                 return PlaybackErrorCode::NonFiniteSample;
                             }
+                            const PlaybackErrorCode f_err = filter_stereo(sample_l, sample_r, env);
+                            if (f_err != PlaybackErrorCode::None) {
+                                return f_err;
+                            }
                             const float scale = cursor.linear_gain * env;
                             left = sample_l * scale * stereo_gain_l;
                             right = sample_r * scale * stereo_gain_r;
@@ -658,6 +789,29 @@ PlaybackErrorCode render_active_voices_block(
                     pos += cursor.phase_increment;
                     if (pos > effective_end) {
                         pos = effective_end;
+                    }
+                } else if constexpr (FilterEnabled) {
+                    // B-01: Preserve SVF resonant tail after non-looping sample exhaustion
+                    // by continuing to clock the filter with zero input while the slot is active.
+                    if (asset->channel_count == 1U) {
+                        float sample = 0.0F;
+                        const PlaybackErrorCode f_err = filter_mono(sample, env);
+                        if (f_err != PlaybackErrorCode::None) {
+                            return f_err;
+                        }
+                        const float scaled = sample * cursor.linear_gain * env;
+                        left = scaled * mono_gain_l;
+                        right = scaled * mono_gain_r;
+                    } else {
+                        float sample_l = 0.0F;
+                        float sample_r = 0.0F;
+                        const PlaybackErrorCode f_err = filter_stereo(sample_l, sample_r, env);
+                        if (f_err != PlaybackErrorCode::None) {
+                            return f_err;
+                        }
+                        const float scale = cursor.linear_gain * env;
+                        left = sample_l * scale * stereo_gain_l;
+                        right = sample_r * scale * stereo_gain_r;
                     }
                 }
             }
@@ -673,6 +827,15 @@ PlaybackErrorCode render_active_voices_block(
 
             out_left[f] = sum_l;
             out_right[f] = sum_r;
+            }
+            return PlaybackErrorCode::None;
+        };
+
+        const PlaybackErrorCode loop_err = filter_enabled
+            ? run_frame_loop.template operator()<true>()
+            : run_frame_loop.template operator()<false>();
+        if (loop_err != PlaybackErrorCode::None) {
+            return loop_err;
         }
 
         cursor.position_frames = pos;

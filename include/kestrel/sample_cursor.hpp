@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kestrel/filter_svf.hpp"
 #include "kestrel/midi_scheduler.hpp"
 #include "kestrel/sample_bank.hpp"
 #include "kestrel/voice_engine.hpp"
@@ -7,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <type_traits>
 
 namespace kestrel {
 
@@ -32,6 +34,7 @@ enum class PlaybackErrorCode : std::uint8_t {
     MissingResamplerTable,
     InvalidVelocityCurve,
     InvalidVelocity,
+    InvalidFilterConfig,
 };
 
 inline constexpr float kMinVelocityGamma = 0.1F;
@@ -79,6 +82,10 @@ static_assert(
     sizeof(std::size_t) != 8U || sizeof(SampleCursor) == 48U,
     "SampleCursor must be exactly 48 bytes on 64-bit targets");
 
+static_assert(
+    std::is_same_v<decltype(VoiceFilterState::voice_id), VoiceId>,
+    "VoiceFilterState::voice_id must match authoritative kestrel::VoiceId");
+
 /// Initializes cursor from an active VoiceSnapshot and immutable SampleBank
 /// for the fixed 48 kHz offline output contract.
 /// Allocation-free, lock-free, and noexcept.
@@ -102,6 +109,8 @@ static_assert(
     std::span<float> out_right,
     InterpolationMode interpolation_mode = InterpolationMode::Linear,
     const ResamplerTable* resampler_table = nullptr,
-    const VelocityCurveConfig& velocity_config = {}) noexcept;
+    const VelocityCurveConfig& velocity_config = {},
+    std::span<VoiceFilterState> filter_states = {},
+    const VoiceFilterConfig& filter_config = {}) noexcept;
 
 } // namespace kestrel
