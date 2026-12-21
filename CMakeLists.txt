@@ -251,18 +251,6 @@ if(KESTREL_BUILD_TESTS)
     endif()
     add_test(NAME kestrel_velocity_curve_tests COMMAND kestrel_velocity_curve_tests)
 
-    add_executable(kestrel_bus_mixer_tests
-        tests/bus_mixer_tests.cpp
-    )
-    target_link_libraries(kestrel_bus_mixer_tests PRIVATE kestrel_core)
-    target_compile_features(kestrel_bus_mixer_tests PRIVATE cxx_std_20)
-    if(MSVC)
-        target_compile_options(kestrel_bus_mixer_tests PRIVATE /W4 /WX /permissive-)
-    else()
-        target_compile_options(kestrel_bus_mixer_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
-    endif()
-    add_test(NAME kestrel_bus_mixer_tests COMMAND kestrel_bus_mixer_tests)
-
     add_executable(kestrel_filter_svf_tests
         tests/filter_svf_tests.cpp
     )
@@ -274,4 +262,16 @@ if(KESTREL_BUILD_TESTS)
         target_compile_options(kestrel_filter_svf_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
     add_test(NAME kestrel_filter_svf_tests COMMAND kestrel_filter_svf_tests)
+
+    add_executable(kestrel_bus_mixer_tests
+        tests/bus_mixer_tests.cpp
+    )
+    target_link_libraries(kestrel_bus_mixer_tests PRIVATE kestrel_core)
+    target_compile_features(kestrel_bus_mixer_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(kestrel_bus_mixer_tests PRIVATE /W4 /WX /permissive-)
+    else()
+        target_compile_options(kestrel_bus_mixer_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME kestrel_bus_mixer_tests COMMAND kestrel_bus_mixer_tests)
 endif()

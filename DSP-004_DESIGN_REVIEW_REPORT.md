@@ -1,10 +1,10 @@
 # KSE-006 DSP-004 — Group/Bus Routing & Per-Group/Per-Bus SVF Design Review Report
 
-**Status:** `DESIGN ONLY — Revision R10 (Awaiting Independent Review and Formal Acceptance)`
+**Status:** `FORMALLY ACCEPTED — Revision R10 (R10 Independent Review PASS; User Accepted All Five Architecture Decisions on 2026-12-21; DSP-004 Implementation Authorized)`
 **Repository:** `natoymahalfifty1/Kestrel-Sampler-Engine`
 **Verified remote `origin/main` SHA:** `5fe81ced6c09d11d82db05d6703ed6b4a1a56a92` (merged PR #25, `DSP-003`)
 **Local checkout:** `feature/kse-006-dsp-003-svf` @ `3cfc48efbf76270b31694a133cc0837081cc72ab` (merged into `origin/main` at `5fe81ce`; only untracked `build-win-release/` present before this report).
-**Scope restriction:** Strictly **DESIGN ONLY**. Zero C++ source, header, test, CMake, CI, `ROADMAP.md`, or existing official DSP plan edits. No build, staging, commit, push, PR, approval, or merge.
+**Design-only workflow gate (historical):** Revisions R0–R10 were strictly design-only prior to formal acceptance. On 2026-12-21, R10 passed independent design review, the user formally accepted all five architecture decisions, and DSP-004 implementation was explicitly authorized on branch `feature/kse-006-dsp-004-group-bus-routing` (PR #26).
 
 ---
 
@@ -22,7 +22,7 @@
 | **R7** | 2026-12-21 | **`R7-28`** (canonical off-RT `double → float` bus gain conversion `static_cast<float>(std::pow(10.0, static_cast<double>(gain_db) / 20.0))` with exact verified IEEE-754 bounds `1.58489311e-5F` / `0x3784F352` and `15.8489323F` / `0x417D953A`); **`R7-29`** (expanded Pass 1 preflight to cover candidate `initialize_sample_cursor()`, existing-voice cursor/binding validation, active/enabled filter-state finiteness, `VoiceEngine`+`SampleBank`+plan immutability contract, and explicit non-transactional runtime sample-data fault policy); added **`BUS-36`**; updated all refs to `BUS-01`–`BUS-36`. | Rev History, §5.F, §5.G, §5.H, §6, §7, §9, §11 | Superseded by R8 |
 | **R8** | 2026-12-21 | **`R8-30`** (explicit `VoiceFilterState` identity & lifecycle matching DSP-003 `src/sample_cursor.cpp`, stale filter state reset without rejecting stale NaN/Inf); **`R8-31`** (shared non-mutating `validate_enabled_mixer_filter_states()` preflight across `render_active_voices_routed()`, `mix_and_process_buses()`, and `has_pending_mixer_tail()`); **`R8-32`** (strengthened State B `SampleCursor` numeric domains: `linear_gain >= 0.0F`, `pan ∈ [-1.0F, +1.0F]`); fixed Pass 1 "reads only, zero mutations" wording; added **`BUS-37`–`BUS-39`**; updated all refs to `BUS-01`–`BUS-39`. | Rev History, §4.2, §5.G, §5.H, §6, §7, §9, §11 | Superseded by R9 |
 | **R9** | 2026-12-21 | **`R9-33`** (replaced ambiguous `BUS-37(C)` integrator persistence claim with deterministic continuous-vs-segmented rendering equivalence, bit-for-bit output & final integrator parity, and retained `voice_id` across block boundaries); **`R9-34`** (selected **Option A**: self-contained bounds-safe public `validate_enabled_mixer_filter_states()` checking counts, vector sizes, and flags before dereferencing any integrator, returning exact `BusMixerErrorCode` with zero mutation and muted-bus exclusion); clarified Pass 1 zero persistent/shared mutation vs. stack-local `SampleCursor candidate{}` writes; added **`BUS-40`**; updated all refs to `BUS-01`–`BUS-40`. | Rev History, §5.G, §5.H, §6, §7, §9, §11 | Superseded by R10 |
-| **R10** | 2026-12-21 | **`R9-35`** (strengthened `BUS-37(C)` to explicitly require `filter_config.enabled == true`, `filter_states.size() == engine.max_voices()`, non-zero sample-bank input, unchanged `voice_id` at every block boundary, `0`-ULP continuous-vs-segmented parity, and proof that at least one relevant integrator changed from its initial seeded value). | Rev History, §7 (`BUS-37`) | **Pending independent review & formal acceptance** |
+| **R10** | 2026-12-21 | **`R9-35`** (strengthened `BUS-37(C)` to explicitly require `filter_config.enabled == true`, `filter_states.size() == engine.max_voices()`, non-zero sample-bank input, unchanged `voice_id` at every block boundary, `0`-ULP continuous-vs-segmented parity, and proof that at least one relevant integrator changed from its initial seeded value). | Rev History, §7 (`BUS-37`) | **R10 Independent Review PASS; Formally Accepted (2026-12-21); Implementation Authorized** |
 
 ### R10 Finding-Resolution Table (`R9-35`)
 
@@ -735,7 +735,7 @@ DSP-002 (Velocity Gain) ─┴─► DSP-003 (Per-Voice SVF) ──► DSP-004 (
 3. **Long high-`Q` tail drain:** Bounded by `max_tail_frames`.
 4. **Source-only compatibility:** Appending `BusMixerConfig` requires caller recompilation (no binary ABI guarantee).
 
-### Decisions Pending Formal Acceptance
+### Formally Accepted Architecture Decisions (2026-12-21)
 1. Confirm `schema_version = 1` + optional `"buses"` + API-level `OfflineRenderConfig::bus_config` precedence.
 2. Confirm `kMaxBuses = 8`, `kMaxMixerGroups = 256`, `kMaxMixerScratchBytes = 16 MiB` (logical payload).
 3. Confirm deferring aux sends to `DSP-006`.
@@ -755,4 +755,4 @@ DSP-002 (Velocity Gain) ─┴─► DSP-003 (Per-Voice SVF) ──► DSP-004 (
 
 ---
 
-**Workflow gate:** Strictly **DESIGN ONLY — Revision R10 (Awaiting Independent Review and Formal Acceptance)**. No C++ source, header, test, CMake, CI, `ROADMAP.md`, official DSP plan, build, commit, push, PR, approval, or merge action has been performed.
+**Current Status:** **R10 Independent Design Review PASS; Formally Accepted (2026-12-21); DSP-004 Implementation Authorized.** *(Historical note: prior to formal acceptance on 2026-12-21, Revisions R0–R10 operated under a strict design-only workflow gate.)*
