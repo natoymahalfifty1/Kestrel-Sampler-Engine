@@ -39,21 +39,30 @@ The initial benchmark run that reported `0.0565 ns/frame/voice` (`RTF = 0.000174
 
 ## 3. Summary of Audited Results (`864/864` Rows Passed)
 
-- **Lowest `ns/frame/voice` & `RTF`:** `1` mono voice, `1` group, `1` bus, `64` block, `all_disabled` → **`16.2917 ns/frame/voice`**, **`RTF = 0.000782`**.
-- **64-voice `all_disabled` reference:** `64` mono voices, `8` groups, `8` buses, `512` block → **`20.5784 ns/frame/voice`**, **`RTF = 0.063217`**.
-- **Worst-case `RTF`:** `64` stereo voices, `256` filtered groups, `4` filtered buses, `512` block, `combined` → **`362.6413 ns/frame/voice`**, **`RTF = 1.114034`**.
-  - **Implication (`RTF > 1.0`):** When all `256` per-group stereo SVFs and `4`–`8` per-bus stereo SVFs are simultaneously active, the mixer processes up to `264` stereo SVF stages (`528` `process_svf_sample()` calls with per-sample `tan()` / `sin()` / `cos()`) per output frame, exceeding `1.0x` real-time on this CPU (`RTF` `1.0989`–`1.1140` at `64` voices). Off-RT precomputed static SVF coefficients remain a future optimization candidate if 256-group simultaneous filtering is required in real time.
+- **Lowest `ns/frame/voice`:** `64` mono voices, `1` group, `8` buses, `512` block, `group_only` → **`15.0434 ns/frame/voice`**, **`RTF = 0.046213`**.
+- **Lowest `RTF` (`1`-voice `all_disabled`):** `1` mono voice, `64` groups, `1` bus, `512` block, `all_disabled` → **`15.1438 ns/frame/voice`**, **`RTF = 0.000727`**.
+- **Worst-case `RTF`:** `64` stereo voices, `256` filtered groups, `8` filtered buses, `64` block, `combined` → **`362.3512 ns/frame/voice`**, **`RTF = 1.113143`**.
+  - **Implication (`RTF > 1.0`):** When all `256` per-group stereo SVFs and `4`–`8` per-bus stereo SVFs are simultaneously active, the mixer processes up to `264` stereo SVF stages (`528` `process_svf_sample()` calls with per-sample `tan()` / `sin()` / `cos()`) per output frame, exceeding `1.0x` real-time on this CPU (`RTF` `1.1015`–`1.1131` at `64` stereo voices). Off-RT precomputed static SVF coefficients remain a future optimization candidate if 256-group simultaneous filtering is required in real time.
 
 ---
 
 ## 4. Reproducibility
 
-Build and run `dsp004_bus_bench.cpp` in Release mode against `kestrel_core` (with `KESTREL_ROOT` pointing to the repository root):
+Configure, build, and run `dsp004_bus_bench` from a clean out-of-tree Release build directory using the standalone `docs/benchmarks/dsp004/CMakeLists.txt`:
 
 ```powershell
-# Example standalone CMake invocation (out-of-tree Release)
-cmake --build <bench_build_dir> --config Release --target dsp004_bus_bench
-<bench_build_dir>\Release\dsp004_bus_bench.exe
+# Windows MSVC Release (from repository root)
+cmake -S docs/benchmarks/dsp004 -B build-dsp004-bench -DCMAKE_BUILD_TYPE=Release
+cmake --build build-dsp004-bench --config Release --target dsp004_bus_bench --parallel
+.\build-dsp004-bench\Release\dsp004_bus_bench.exe
 ```
 
-It writes `dsp004_bench_results.csv` in the current working directory.
+On Linux (GCC/Clang + Ninja):
+
+```bash
+cmake -S docs/benchmarks/dsp004 -B build-dsp004-bench -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build-dsp004-bench --target dsp004_bus_bench --parallel
+./build-dsp004-bench/dsp004_bus_bench
+```
+
+It writes `dsp004_bench_results.csv` (`864` data rows) in the current working directory.
