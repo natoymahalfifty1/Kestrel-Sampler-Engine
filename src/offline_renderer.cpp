@@ -67,6 +67,11 @@ namespace {
             RenderErrorCode::InvalidConfig,
             "velocity_config must have valid curve and finite gamma in [0.1, 4.0]");
     }
+    if (validate_filter_config(config.filter_config) != FilterErrorCode::None) {
+        return make_render_error(
+            RenderErrorCode::InvalidConfig,
+            "filter_config must have valid mode and finite in-range parameters");
+    }
     return RenderError{};
 }
 
@@ -224,12 +229,16 @@ template <typename EmitFn>
     const MidiSchedule& schedule = *schedule_res.schedule;
 
     std::vector<SampleCursor> cursors;
+    std::vector<VoiceFilterState> filter_states;
     std::vector<float> env_scratch;
     std::vector<float> block_left;
     std::vector<float> block_right;
     std::vector<VoiceSnapshot> eot_snapshots;
     try {
         cursors.resize(engine.max_voices());
+        if (config.filter_config.enabled) {
+            filter_states.resize(engine.max_voices());
+        }
         env_scratch.resize(config.block_size, 0.0F);
         block_left.resize(config.block_size, 0.0F);
         block_right.resize(config.block_size, 0.0F);
@@ -313,13 +322,19 @@ template <typename EmitFn>
 
         const PlaybackErrorCode pb_err = render_active_voices_block(
             engine, samples, cursors, env_span, left_span, right_span,
-            config.interpolation_mode, resampler_table.get(), config.velocity_config);
+            config.interpolation_mode, resampler_table.get(), config.velocity_config,
+            filter_states, config.filter_config);
         if (pb_err != PlaybackErrorCode::None) {
             if (pb_err == PlaybackErrorCode::NonFiniteOutput ||
                 pb_err == PlaybackErrorCode::NonFiniteSample) {
                 return make_render_error(
                     RenderErrorCode::NonFiniteOutput,
                     "Non-finite audio sample or output detected");
+            }
+            if (pb_err == PlaybackErrorCode::InvalidFilterConfig) {
+                return make_render_error(
+                    RenderErrorCode::InvalidConfig,
+                    "filter_config must have valid mode and finite in-range parameters");
             }
             return make_render_error(
                 RenderErrorCode::VoiceEventFailed,

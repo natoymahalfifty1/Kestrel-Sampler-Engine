@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kestrel/audio_buffer.hpp"
+#include "kestrel/filter_svf.hpp"
 #include "kestrel/instrument_manifest.hpp"
 #include "kestrel/midi_file.hpp"
 #include "kestrel/midi_scheduler.hpp"
@@ -51,6 +52,7 @@ struct OfflineRenderConfig final {
     VoiceEngineConfig voice_config{};
     InterpolationMode interpolation_mode{InterpolationMode::Linear};
     VelocityCurveConfig velocity_config{};
+    VoiceFilterConfig filter_config{};
 };
 
 struct RenderReport final {
