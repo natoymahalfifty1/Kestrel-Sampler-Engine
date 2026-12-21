@@ -236,4 +236,16 @@ if(KESTREL_BUILD_TESTS)
         target_compile_options(kestrel_windowed_sinc_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
     add_test(NAME kestrel_windowed_sinc_tests COMMAND kestrel_windowed_sinc_tests)
+
+    add_executable(kestrel_velocity_curve_tests
+        tests/velocity_curve_tests.cpp
+    )
+    target_link_libraries(kestrel_velocity_curve_tests PRIVATE kestrel_core)
+    target_compile_features(kestrel_velocity_curve_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(kestrel_velocity_curve_tests PRIVATE /W4 /WX /permissive-)
+    else()
+        target_compile_options(kestrel_velocity_curve_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME kestrel_velocity_curve_tests COMMAND kestrel_velocity_curve_tests)
 endif()

@@ -1192,6 +1192,14 @@ void test_windowed_sinc_missing_table_error(const std::filesystem::path& dir) {
         kestrel::InterpolationMode::WindowedSinc32, nullptr);
     require(err == kestrel::PlaybackErrorCode::MissingResamplerTable,
             "WindowedSinc32 with nullptr table must return MissingResamplerTable");
+
+    // DSP-002 invalid velocity config check on default render path
+    const auto bad_vel = kestrel::render_active_voices_block(
+        *eng_res.engine, *bank_res.bank, cursors, env, out_l, out_r,
+        kestrel::InterpolationMode::Linear, nullptr,
+        {kestrel::VelocityCurve::Bypass, 0.0F});
+    require(bad_vel == kestrel::PlaybackErrorCode::InvalidVelocityCurve,
+            "invalid velocity gamma under Bypass must return InvalidVelocityCurve");
 }
 
 } // namespace

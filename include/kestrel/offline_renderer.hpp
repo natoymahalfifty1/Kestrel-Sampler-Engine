@@ -50,6 +50,7 @@ struct OfflineRenderConfig final {
     ZoneSelectorLimits selector_limits{};
     VoiceEngineConfig voice_config{};
     InterpolationMode interpolation_mode{InterpolationMode::Linear};
+    VelocityCurveConfig velocity_config{};
 };
 
 struct RenderReport final {
