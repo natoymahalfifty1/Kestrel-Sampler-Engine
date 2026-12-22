@@ -53,7 +53,8 @@
 - [x] DSP-003 — Per-voice State-Variable Filter & modulation (merged).
 - [x] DSP-004 — Group/bus routing and per-group/per-bus SVF (merged).
 - [x] DSP-005a — Per-bus and master 4-band Parametric EQ (merged via PR #28).
-- [ ] DSP-005b — Per-bus and master peak-only Dynamics Compressor (implemented; pending independent review & user listening).
+- [x] DSP-005b — Per-bus and master peak-only Dynamics Compressor (merged and accepted via PR #29).
+- [ ] DSP-006 IMP-001 — Auxiliary routing API, resolved plan representation, and off-RT validation (implemented; pending independent review; aux audio execution deferred to subsequent IMP tasks).
 - Convolution implementation with isolated tests (pending).
 
 ## KSE-007 — Live Windows Host and MIDI

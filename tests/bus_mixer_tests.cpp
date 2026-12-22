@@ -412,6 +412,153 @@ void test_bus04_bus05_bus06_plan_validation_and_limits() {
             "BUS-06 257 groups should fail");
 }
 
+void test_dsp006_imp001_auxiliary_plan_validation() {
+    kestrel::InstrumentManifest manifest = make_two_group_manifest("bus_1", "bus_1");
+    kestrel::BusMixerConfig cfg{};
+    cfg.enabled = true;
+    cfg.aux_buses.push_back(kestrel::AuxBusDefinition{kestrel::BusDefinition{"aux_a"}});
+
+    const auto neutral = kestrel::build_bus_routing_plan(manifest, cfg);
+    require(neutral.ok(), "IMP-001 neutral aux plan failed");
+    require(neutral.plan->source_bus_count == 1U && neutral.plan->aux_bus_count == 1U &&
+            neutral.plan->source_buses.size() == 1U && neutral.plan->aux_buses.size() == 1U,
+            "IMP-001 source/aux domains mismatch");
+    require(neutral.plan->use_legacy_fast_path && !neutral.plan->requires_aux_processing,
+            "IMP-001 neutral aux definition must preserve legacy path");
+    require(kestrel::AuxSendDefinition{}.gain_db == 0.0F &&
+            kestrel::AuxSendDefinition{}.tap_point == kestrel::SendTapPoint::PreFader &&
+            kestrel::AuxSendDefinition{}.enabled,
+            "IMP-001 send API defaults mismatch");
+    auto inactive = cfg;
+    inactive.aux_sends = {{"off", "bus_1", "aux_a", 0.0F, kestrel::SendTapPoint::PreFader, false}};
+    const auto inactive_plan = kestrel::build_bus_routing_plan(manifest, inactive);
+    require(inactive_plan.ok() && inactive_plan.plan->use_legacy_fast_path &&
+            !inactive_plan.plan->requires_aux_processing,
+            "IMP-001 disabled send must not invalidate neutral legacy path");
+
+    cfg.aux_sends = {
+        kestrel::AuxSendDefinition{"pre", "bus_1", "aux_a", 0.0F, kestrel::SendTapPoint::PreFader, true},
+        kestrel::AuxSendDefinition{"post", "bus_1", "aux_a", -6.0F, kestrel::SendTapPoint::PostFader, false},
+    };
+    const auto paired = kestrel::build_bus_routing_plan(manifest, cfg);
+    require(paired.ok(), "IMP-001 paired pre/post routes should pass");
+    require(paired.plan->source_bus_count == 1U && paired.plan->aux_bus_count == 1U &&
+            paired.plan->sends.size() == 2U && paired.plan->sends[0].source_bus_index == 0U &&
+            paired.plan->sends[0].aux_bus_index == 0U && paired.plan->requires_aux_processing &&
+            !paired.plan->use_legacy_fast_path,
+            "IMP-001 resolved send domains/eligibility mismatch");
+    kestrel::BusMixerState untouched{};
+    untouched.block_size = 77U;
+    require(kestrel::allocate_bus_mixer_state(*paired.plan, 2U, 64U, untouched).code ==
+                kestrel::BusMixerErrorCode::AuxProcessingUnavailable && untouched.block_size == 77U,
+            "IMP-001 active aux plan must fail closed without state mutation");
+
+    auto bad = cfg;
+    bad.aux_sends.push_back({"extra", "bus_1", "aux_a", 0.0F, kestrel::SendTapPoint::PreFader, false});
+    require(kestrel::build_bus_routing_plan(manifest, bad).error.code == kestrel::BusMixerErrorCode::InvalidConfig,
+            "IMP-001 per-table send capacity must reject third tuple");
+    bad = cfg;
+    bad.aux_sends[1].tap_point = kestrel::SendTapPoint::PreFader;
+    require(kestrel::build_bus_routing_plan(manifest, bad).error.code == kestrel::BusMixerErrorCode::DuplicateIdentifier,
+            "IMP-001 duplicate source/destination/tap must reject");
+    bad = cfg;
+    bad.aux_sends[1].source_bus_id = "aux_a";
+    require(kestrel::build_bus_routing_plan(manifest, bad).error.code == kestrel::BusMixerErrorCode::UnknownBusReference,
+            "IMP-001 aux send source role misuse must reject");
+    bad = cfg;
+    bad.aux_sends[1].destination_aux_id = "bus_1";
+    require(kestrel::build_bus_routing_plan(manifest, bad).error.code == kestrel::BusMixerErrorCode::UnknownBusReference,
+            "IMP-001 source send destination role misuse must reject");
+    bad = cfg;
+    bad.aux_sends[1].gain_db = std::numeric_limits<float>::infinity();
+    require(kestrel::build_bus_routing_plan(manifest, bad).error.code == kestrel::BusMixerErrorCode::InvalidConfig,
+            "IMP-001 disabled sends must validate gain");
+    bad = cfg;
+    bad.aux_sends[1].tap_point = static_cast<kestrel::SendTapPoint>(99U);
+    require(kestrel::build_bus_routing_plan(manifest, bad).error.code == kestrel::BusMixerErrorCode::InvalidConfig,
+            "IMP-001 disabled sends must validate tap enum");
+    bad = cfg;
+    bad.aux_sends[0].id = bad.aux_sends[1].id;
+    require(kestrel::build_bus_routing_plan(manifest, bad).error.code == kestrel::BusMixerErrorCode::DuplicateIdentifier,
+            "IMP-001 duplicate send ID must reject");
+    bad = cfg;
+    bad.aux_buses[0].processing.eq.bands[0].frequency_hz = std::numeric_limits<float>::quiet_NaN();
+    require(kestrel::build_bus_routing_plan(manifest, bad).error.code == kestrel::BusMixerErrorCode::InvalidConfig,
+            "IMP-001 disabled aux EQ must validate unconditionally");
+    bad = cfg;
+    bad.enabled = false;
+    bad.aux_sends[0].enabled = false;
+    bad.aux_sends[1].enabled = false;
+    require(kestrel::build_bus_routing_plan(manifest, bad).error.code == kestrel::BusMixerErrorCode::InvalidConfig,
+            "IMP-001 disabled mixer must reject aux configuration");
+
+    bad = {};
+    bad.enabled = true;
+    bad.aux_buses.push_back(kestrel::AuxBusDefinition{kestrel::BusDefinition{"bus_1"}});
+    require(kestrel::build_bus_routing_plan(manifest, bad).error.code == kestrel::BusMixerErrorCode::DuplicateIdentifier,
+            "IMP-001 cross-role bus ID collision must reject");
+    bad.aux_buses[0].processing.id = "aux_a";
+    manifest = make_two_group_manifest("aux_a", "aux_a");
+    require(kestrel::build_bus_routing_plan(manifest, bad).error.code == kestrel::BusMixerErrorCode::UnknownBusReference,
+            "IMP-001 group-to-aux routing must reject");
+
+    kestrel::InstrumentManifest override_manifest = make_two_group_manifest("old_bus", "old_bus");
+    bad = {};
+    bad.enabled = true;
+    bad.buses.push_back(kestrel::BusDefinition{"new_bus"});
+    bad.aux_buses.push_back(kestrel::AuxBusDefinition{kestrel::BusDefinition{"aux_a"}});
+    bad.aux_sends.push_back({"stale", "old_bus", "aux_a", 0.0F, kestrel::SendTapPoint::PreFader, false});
+    override_manifest.groups[0].output_bus = "new_bus";
+    override_manifest.groups[1].output_bus = "new_bus";
+    require(kestrel::build_bus_routing_plan(override_manifest, bad).error.code ==
+                kestrel::BusMixerErrorCode::UnknownBusReference,
+            "IMP-001 stale manifest source ID must reject under API override");
+
+    bad = {};
+    bad.enabled = true;
+    bad.aux_buses.push_back(kestrel::AuxBusDefinition{kestrel::BusDefinition{"aux_non_neutral", 3.0F}});
+    const auto non_neutral = kestrel::build_bus_routing_plan(make_two_group_manifest("bus_1", "bus_1"), bad);
+    require(non_neutral.ok() && !non_neutral.plan->use_legacy_fast_path && non_neutral.plan->requires_aux_processing,
+            "IMP-001 non-neutral aux must require routed processing");
+    kestrel::BusMixerState non_neutral_state{};
+    require(kestrel::allocate_bus_mixer_state(*non_neutral.plan, 2U, 64U, non_neutral_state).code ==
+                kestrel::BusMixerErrorCode::AuxProcessingUnavailable,
+            "IMP-001 non-neutral aux must fail closed before audio processing");
+
+    bad = {};
+    bad.enabled = true;
+    bad.buses = {kestrel::BusDefinition{"s0"}, kestrel::BusDefinition{"s1"}, kestrel::BusDefinition{"s2"},
+                 kestrel::BusDefinition{"s3"}, kestrel::BusDefinition{"s4"}, kestrel::BusDefinition{"s5"},
+                 kestrel::BusDefinition{"s6"}};
+    manifest = make_two_group_manifest("s0", "s0");
+    bad.aux_buses.push_back(kestrel::AuxBusDefinition{kestrel::BusDefinition{"a0"}});
+    require(kestrel::build_bus_routing_plan(manifest, bad).ok(), "IMP-001 8 total buses must pass");
+    bad.aux_buses.push_back(kestrel::AuxBusDefinition{kestrel::BusDefinition{"a1"}});
+    require(kestrel::build_bus_routing_plan(manifest, bad).error.code == kestrel::BusMixerErrorCode::BusLimitExceeded,
+            "IMP-001 9 total buses must reject");
+
+    bad = {};
+    bad.enabled = true;
+    manifest = make_two_group_manifest("s0", "s0");
+    for (int i = 0; i < 4; ++i) {
+        bad.buses.push_back(kestrel::BusDefinition{"s" + std::to_string(i)});
+        bad.aux_buses.push_back(kestrel::AuxBusDefinition{kestrel::BusDefinition{"a" + std::to_string(i)}});
+    }
+    for (int i = 0; i < 16; ++i) {
+        const auto si = static_cast<std::size_t>(i / 4);
+        const auto ai = static_cast<std::size_t>((i / 2) % 2);
+        const auto tap = (i % 2 == 0) ? kestrel::SendTapPoint::PreFader : kestrel::SendTapPoint::PostFader;
+        bad.aux_sends.push_back({"send" + std::to_string(i), "s" + std::to_string(si),
+                                 "a" + std::to_string(ai), 0.0F, tap, false});
+    }
+    // Use four source buses and two aux returns: the per-table maximum is 16.
+    bad.aux_buses.resize(2U);
+    require(kestrel::build_bus_routing_plan(manifest, bad).ok(), "IMP-001 16 configured sends at capacity must pass");
+    bad.aux_sends.push_back({"send16", "s0", "a0", 0.0F, kestrel::SendTapPoint::PreFader, false});
+    require(kestrel::build_bus_routing_plan(manifest, bad).error.code == kestrel::BusMixerErrorCode::InvalidConfig,
+            "IMP-001 17 configured sends must reject");
+}
+
 void test_bus07_bus08_bus33_isolation_and_leakage_proof() {
     TempDir dir("kestrel_bus07_08_33");
     write_test_wav(dir.path / "a.wav", make_sine(4096U, 4000.0, 0.4F), {});
@@ -755,10 +902,10 @@ void test_bus19_memory_budget_and_overflow() {
     plan.any_group_filter_enabled = false;
     plan.any_bus_filter_enabled = false;
     plan.group_count = 1U;
-    plan.bus_count = 8U;
+    plan.source_bus_count = 8U;
     plan.group_to_bus.assign(1U, 0U);
     plan.group_filters.assign(1U, kestrel::StaticFilterConfig{});
-    plan.buses.assign(8U, kestrel::ResolvedBusConfig{});
+    plan.source_buses.assign(8U, kestrel::ResolvedBusConfig{});
 
     kestrel::BusMixerState st;
     require(kestrel::allocate_bus_mixer_state(plan, 512U, 128U, st).code == kestrel::BusMixerErrorCode::None,
@@ -774,7 +921,7 @@ void test_bus19_memory_budget_and_overflow() {
     plan.group_count = 256U;
     plan.group_to_bus.assign(256U, 0U);
     plan.group_filters.assign(256U, kestrel::StaticFilterConfig{true, kestrel::FilterMode::LowPass, 1000.0F, 0.70710677F});
-    plan.buses.assign(8U, kestrel::ResolvedBusConfig{1.0F, 1.0F, 1.0F, false, {true, kestrel::FilterMode::LowPass, 1000.0F, 0.70710677F}});
+    plan.source_buses.assign(8U, kestrel::ResolvedBusConfig{1.0F, 1.0F, 1.0F, false, {true, kestrel::FilterMode::LowPass, 1000.0F, 0.70710677F}});
     require(kestrel::allocate_bus_mixer_state(plan, 512U, 4096U, st).code == kestrel::BusMixerErrorCode::None,
             "BUS-19 worst case 8.67 MB <= 16 MiB should pass");
 }
@@ -995,12 +1142,12 @@ void test_bus29_bus30_manifest_parsing_and_precedence() {
     cfg.enabled = true;
     const auto p_manifest = kestrel::build_bus_routing_plan(m, cfg);
     require(p_manifest.ok() && !p_manifest.plan->use_legacy_fast_path &&
-            p_manifest.plan->buses[0].filter.enabled,
+            p_manifest.plan->source_buses[0].filter.enabled,
             "BUS-30 fallback to manifest.buses failed");
     cfg.buses.push_back(kestrel::BusDefinition{"bus_1", 3.0F, 0.0F, false, {}});
     const auto p_api = kestrel::build_bus_routing_plan(m, cfg);
-    require(p_api.ok() && !p_api.plan->buses[0].filter.enabled &&
-            p_api.plan->buses[0].linear_gain > 1.3F,
+    require(p_api.ok() && !p_api.plan->source_buses[0].filter.enabled &&
+            p_api.plan->source_buses[0].linear_gain > 1.3F,
             "BUS-30 API override failed");
 }
 
@@ -1198,7 +1345,7 @@ void test_bus34_routed_preflight_validation() {
                 "BUS-34(i) fast path rejected");
         require(!kestrel::has_pending_mixer_tail(bad_plan, st), "BUS-34(i) tail false");
         bad_plan = valid_plan;
-        bad_plan.bus_count = 0U;
+        bad_plan.source_bus_count = 0U;
         require(kestrel::render_active_voices_routed(
                     engine, bank, cursors, env, bad_plan, st, 16U,
                     kestrel::InterpolationMode::Linear, nullptr, {}, vfs, vfc) == kestrel::PlaybackErrorCode::InvalidBufferSize,
@@ -1391,7 +1538,7 @@ void test_bus35_identity_pairing_and_bus_bounds() {
     for (const float bad_g : {kestrel::kMinBusLinearGain * 0.5F, kestrel::kMaxBusLinearGain * 1.1F, -1.0F, 0.0F,
                               std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
         auto bp = valid_plan;
-        bp.buses[0].linear_gain = bad_g;
+        bp.source_buses[0].linear_gain = bad_g;
         require(kestrel::render_active_voices_routed(engine, bank, cursors, env, bp, st, 16U) == kestrel::PlaybackErrorCode::InvalidBufferSize,
                 "BUS-35(H) failed");
         assert_unmodified();
@@ -1401,13 +1548,13 @@ void test_bus35_identity_pairing_and_bus_bounds() {
     for (const float bad_p : {-0.1F, 1.01F, std::numeric_limits<float>::infinity(),
                               -std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
         auto bp_l = valid_plan;
-        bp_l.buses[0].pan_gain_l = bad_p;
+        bp_l.source_buses[0].pan_gain_l = bad_p;
         require(kestrel::render_active_voices_routed(engine, bank, cursors, env, bp_l, st, 16U) == kestrel::PlaybackErrorCode::InvalidBufferSize,
                 "BUS-35(I) pan_gain_l failed");
         assert_unmodified();
 
         auto bp_r = valid_plan;
-        bp_r.buses[0].pan_gain_r = bad_p;
+        bp_r.source_buses[0].pan_gain_r = bad_p;
         require(kestrel::render_active_voices_routed(engine, bank, cursors, env, bp_r, st, 16U) == kestrel::PlaybackErrorCode::InvalidBufferSize,
                 "BUS-35(I) pan_gain_r failed");
         assert_unmodified();
@@ -1416,8 +1563,8 @@ void test_bus35_identity_pairing_and_bus_bounds() {
     // (J) Both pan gains < 1.0
     {
         auto bp = valid_plan;
-        bp.buses[0].pan_gain_l = 0.5F;
-        bp.buses[0].pan_gain_r = 0.5F;
+        bp.source_buses[0].pan_gain_l = 0.5F;
+        bp.source_buses[0].pan_gain_r = 0.5F;
         require(kestrel::render_active_voices_routed(engine, bank, cursors, env, bp, st, 16U) == kestrel::PlaybackErrorCode::InvalidBufferSize,
                 "BUS-35(J) failed");
         assert_unmodified();
@@ -1447,19 +1594,19 @@ void test_bus36_endpoints_candidate_preflight_and_nan() {
         };
         const auto p = kestrel::build_bus_routing_plan(m_ep, c);
         require(p.ok(), "BUS-36(A/B) real plan failed");
-        require(std::bit_cast<std::uint32_t>(p.plan->buses[0].linear_gain) == 0x3784F352U &&
-                p.plan->buses[0].linear_gain >= kestrel::kMinBusLinearGain,
+        require(std::bit_cast<std::uint32_t>(p.plan->source_buses[0].linear_gain) == 0x3784F352U &&
+                p.plan->source_buses[0].linear_gain >= kestrel::kMinBusLinearGain,
                 "BUS-36(A/D) -96 dB real plan mismatch");
-        require(std::bit_cast<std::uint32_t>(p.plan->buses[1].linear_gain) == 0x417D953AU &&
-                p.plan->buses[1].linear_gain <= kestrel::kMaxBusLinearGain,
+        require(std::bit_cast<std::uint32_t>(p.plan->source_buses[1].linear_gain) == 0x417D953AU &&
+                p.plan->source_buses[1].linear_gain <= kestrel::kMaxBusLinearGain,
                 "BUS-36(B/D) +24 dB real plan mismatch");
 
         c.buses[0].gain_db = std::nextafter(-96.0F, 0.0F);
         c.buses[1].gain_db = std::nextafter(24.0F, 0.0F);
         const auto p_next = kestrel::build_bus_routing_plan(m_ep, c);
         require(p_next.ok() &&
-                p_next.plan->buses[0].linear_gain >= kestrel::kMinBusLinearGain &&
-                p_next.plan->buses[1].linear_gain <= kestrel::kMaxBusLinearGain,
+                p_next.plan->source_buses[0].linear_gain >= kestrel::kMinBusLinearGain &&
+                p_next.plan->source_buses[1].linear_gain <= kestrel::kMaxBusLinearGain,
                 "BUS-36(C) nextafter endpoints failed");
     }
 
@@ -2032,7 +2179,7 @@ void test_bus40_public_validator_standalone() {
                 bytes_equal(std::span<const kestrel::StereoFilterState>(st.bus_states), snap_b),
                 "BUS-40(H) D1");
         bp = valid_plan;
-        bp.buses.pop_back();
+        bp.source_buses.pop_back();
         require(kestrel::validate_enabled_mixer_filter_states(bp, st) == kestrel::BusMixerErrorCode::InvalidBufferSize,
                 "BUS-40(D) buses failed");
         require(bytes_equal(std::span<const kestrel::StereoFilterState>(st.group_states), snap_g) &&
@@ -2049,7 +2196,7 @@ void test_bus40_public_validator_standalone() {
         require(kestrel::validate_enabled_mixer_filter_states(bp, st) == kestrel::BusMixerErrorCode::InvalidBufferSize,
                 "BUS-40(E) group_count failed");
         bp = valid_plan;
-        bp.bus_count = 0U;
+        bp.source_bus_count = 0U;
         require(kestrel::validate_enabled_mixer_filter_states(bp, st) == kestrel::BusMixerErrorCode::InvalidBufferSize,
                 "BUS-40(E) bus_count=0 failed");
         bp = valid_plan;
@@ -2106,6 +2253,7 @@ int main() {
         test_bus01_default_single_bus_zero_ulp();
         test_bus02_bus03_multi_group_and_multi_bus();
         test_bus04_bus05_bus06_plan_validation_and_limits();
+        test_dsp006_imp001_auxiliary_plan_validation();
         test_bus07_bus08_bus33_isolation_and_leakage_proof();
         test_bus09_bus10_bus11_svf_response_and_stereo_isolation();
         test_bus12_bus15_bus32_gain_pan_mute();
@@ -2129,6 +2277,6 @@ int main() {
         std::cerr << "kestrel_bus_mixer_tests FAILED: " << ex.what() << '\n';
         return 1;
     }
-    std::cout << "kestrel_bus_mixer_tests: all BUS-01..BUS-40 checks passed\n";
+    std::cout << "kestrel_bus_mixer_tests: all BUS-01..BUS-40 and IMP-001 checks passed\n";
     return 0;
 }

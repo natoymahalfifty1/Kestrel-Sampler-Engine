@@ -577,14 +577,14 @@ void test_int01_02_03_04_09() {
         BusMixerConfig base_bcfg{};
         base_bcfg.enabled = true;
         const auto base_plan = build_bus_routing_plan(m_nobus, base_bcfg);
-        require(base_plan.ok() && base_plan.plan->bus_count == 1U && base_plan.plan->use_legacy_fast_path,
+        require(base_plan.ok() && base_plan.plan->source_bus_count == 1U && base_plan.plan->use_legacy_fast_path,
                 "INT-09 neutral synthesized bus_1 baseline");
 
         BusMixerConfig comp_bcfg{};
         comp_bcfg.enabled = true;
         comp_bcfg.master_compressor = CompressorConfig{true, -24.0F, 4.0F, 0.05F, 50.0F, 0.0F, 0.0F};
         const auto comp_plan = build_bus_routing_plan(m_nobus, comp_bcfg);
-        require(comp_plan.ok() && comp_plan.plan->bus_count == 1U && !comp_plan.plan->use_legacy_fast_path,
+        require(comp_plan.ok() && comp_plan.plan->source_bus_count == 1U && !comp_plan.plan->use_legacy_fast_path,
                 "INT-09 synthesized neutral bus_1 + master_compressor must route");
 
         OfflineRenderConfig base_cfg{};
@@ -735,7 +735,7 @@ void test_int05_int06_atomic_rejection_and_zero_alloc() {
 
     // R29-02: Tier-2 preflight rejects malformed finite ResolvedCompressorConfig with 0 mutation
     BusRoutingPlan bad_plan = plan;
-    bad_plan.buses[0].compressor.ratio = 105.0;
+    bad_plan.source_buses[0].compressor.ratio = 105.0;
     const auto s_gl = snapshot_bytes(state.group_left);
     const auto s_gr = snapshot_bytes(state.group_right);
     const auto s_bl = snapshot_bytes(state.bus_left);

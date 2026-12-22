@@ -20,6 +20,7 @@ namespace kestrel {
 inline constexpr std::size_t kMaxBuses = 8U;
 inline constexpr std::size_t kMaxMixerGroups = 256U;
 inline constexpr std::size_t kMaxMixerScratchBytes = 16ULL * 1024ULL * 1024ULL;
+inline constexpr std::size_t kMaxAuxSendDefinitions = 16U;
 
 enum class BusMixerErrorCode : std::uint8_t {
     None = 0,
@@ -29,6 +30,7 @@ enum class BusMixerErrorCode : std::uint8_t {
     UnknownGroupReference,
     BusLimitExceeded,
     GroupLimitExceeded,
+    AuxProcessingUnavailable,
     MemoryBudgetExceeded,
     InvalidBufferSize,
     NonFiniteOutput,
@@ -44,12 +46,32 @@ struct GroupFilterSetting final {
     StaticFilterConfig filter{};   // validated unconditionally
 };
 
+struct AuxBusDefinition final {
+    BusDefinition processing{};
+};
+
+enum class SendTapPoint : std::uint8_t {
+    PreFader = 0,
+    PostFader,
+};
+
+struct AuxSendDefinition final {
+    std::string id;
+    std::string source_bus_id;
+    std::string destination_aux_id;
+    float gain_db{0.0F};
+    SendTapPoint tap_point{SendTapPoint::PreFader};
+    bool enabled{true};
+};
+
 struct BusMixerConfig final {
     bool enabled{false};
     std::vector<BusDefinition> buses;              // optional override; falls back to manifest.buses -> "bus_1"
     std::vector<GroupFilterSetting> group_filters; // optional per-group static filters
     ParametricEqConfig master_eq{};                // optional master 4-band parametric EQ
     CompressorConfig master_compressor{};          // optional master dynamics compressor
+    std::vector<AuxBusDefinition> aux_buses;        // API-only auxiliary return definitions
+    std::vector<AuxSendDefinition> aux_sends;       // API-only bus-owned sends
 };
 
 struct VoiceRoutingState final {
@@ -73,17 +95,29 @@ struct ResolvedBusConfig final {
     ResolvedCompressorConfig compressor{};
 };
 
+struct ResolvedAuxSend final {
+    std::uint8_t source_bus_index{0U};
+    std::uint8_t aux_bus_index{0U};
+    float linear_gain{1.0F};
+    SendTapPoint tap_point{SendTapPoint::PreFader};
+    bool enabled{false};
+};
+
 struct BusRoutingPlan final {
     bool use_legacy_fast_path{true};
+    bool requires_aux_processing{false};
     bool any_group_filter_enabled{false};
     bool any_bus_filter_enabled{false};
     bool any_bus_eq_enabled{false};
     bool any_bus_comp_enabled{false};
     std::size_t group_count{0U};
-    std::size_t bus_count{0U};
+    std::size_t source_bus_count{0U};
+    std::size_t aux_bus_count{0U};
     std::vector<std::uint8_t> group_to_bus;          // size = group_count
     std::vector<StaticFilterConfig> group_filters;   // size = group_count
-    std::vector<ResolvedBusConfig> buses;            // size = bus_count
+    std::vector<ResolvedBusConfig> source_buses;      // source domain; size = source_bus_count
+    std::vector<ResolvedBusConfig> aux_buses;         // aux domain; size = aux_bus_count
+    std::vector<ResolvedAuxSend> sends;               // configured definitions, in declaration order
     ResolvedParametricEq master_eq{};
     ResolvedCompressorConfig master_compressor{};
 };
@@ -93,13 +127,13 @@ struct BusMixerState final {
     std::vector<VoiceRoutingState> voice_routing;    // size = max_voices (0 on fast path)
     std::vector<float> group_left;                   // size = any_group_filter ? group_count * block_size : 0
     std::vector<float> group_right;                  // size = any_group_filter ? group_count * block_size : 0
-    std::vector<float> bus_left;                     // size = bus_count * block_size (0 on fast path)
-    std::vector<float> bus_right;                    // size = bus_count * block_size (0 on fast path)
+    std::vector<float> bus_left;                     // size = source_bus_count * block_size (0 on fast path)
+    std::vector<float> bus_right;                    // size = source_bus_count * block_size (0 on fast path)
     std::vector<StereoFilterState> group_states;     // size = any_group_filter ? group_count : 0
-    std::vector<StereoFilterState> bus_states;       // size = any_bus_filter ? bus_count : 0
-    std::vector<StereoEqState> bus_eq_states;        // size = any_bus_eq_enabled ? bus_count : 0
+    std::vector<StereoFilterState> bus_states;       // size = any_bus_filter ? source_bus_count : 0
+    std::vector<StereoEqState> bus_eq_states;        // size = any_bus_eq_enabled ? source_bus_count : 0
     std::vector<StereoEqState> master_eq_state;      // size = master_eq.enabled ? 1 : 0
-    std::vector<CompressorState> bus_comp_states;    // size = any_bus_comp_enabled ? bus_count : 0
+    std::vector<CompressorState> bus_comp_states;    // size = any_bus_comp_enabled ? source_bus_count : 0
     std::vector<CompressorState> master_comp_state;  // size = master_compressor.enabled ? 1 : 0
 };
 

@@ -35,6 +35,7 @@ enum class PlaybackErrorCode : std::uint8_t {
     InvalidVelocityCurve,
     InvalidVelocity,
     InvalidFilterConfig,
+    AuxProcessingUnavailable,
 };
 
 inline constexpr float kMinVelocityGamma = 0.1F;
