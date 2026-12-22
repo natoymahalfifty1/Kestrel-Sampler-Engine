@@ -8,6 +8,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "kestrel/dsp_eq.hpp"
 #include "kestrel/filter_svf.hpp"
 #include "kestrel/instrument_manifest.hpp"
 #include "kestrel/sample_cursor.hpp"
@@ -46,6 +47,7 @@ struct BusMixerConfig final {
     bool enabled{false};
     std::vector<BusDefinition> buses;              // optional override; falls back to manifest.buses -> "bus_1"
     std::vector<GroupFilterSetting> group_filters; // optional per-group static filters
+    ParametricEqConfig master_eq{};                // optional master 4-band parametric EQ
 };
 
 struct VoiceRoutingState final {
@@ -65,19 +67,20 @@ struct ResolvedBusConfig final {
     float pan_gain_r{1.0F};
     bool muted{false};
     StaticFilterConfig filter{};
+    ResolvedParametricEq eq{};
 };
-
-static_assert(sizeof(ResolvedBusConfig) == 28U, "ResolvedBusConfig must be 28 bytes");
 
 struct BusRoutingPlan final {
     bool use_legacy_fast_path{true};
     bool any_group_filter_enabled{false};
     bool any_bus_filter_enabled{false};
+    bool any_bus_eq_enabled{false};
     std::size_t group_count{0U};
     std::size_t bus_count{0U};
     std::vector<std::uint8_t> group_to_bus;          // size = group_count
     std::vector<StaticFilterConfig> group_filters;   // size = group_count
     std::vector<ResolvedBusConfig> buses;            // size = bus_count
+    ResolvedParametricEq master_eq{};
 };
 
 struct BusMixerState final {
@@ -89,6 +92,8 @@ struct BusMixerState final {
     std::vector<float> bus_right;                    // size = bus_count * block_size (0 on fast path)
     std::vector<StereoFilterState> group_states;     // size = any_group_filter ? group_count : 0
     std::vector<StereoFilterState> bus_states;       // size = any_bus_filter ? bus_count : 0
+    std::vector<StereoEqState> bus_eq_states;        // size = any_bus_eq_enabled ? bus_count : 0
+    std::vector<StereoEqState> master_eq_state;      // size = master_eq.enabled ? 1 : 0
 };
 
 struct BusRoutingPlanResult final {
