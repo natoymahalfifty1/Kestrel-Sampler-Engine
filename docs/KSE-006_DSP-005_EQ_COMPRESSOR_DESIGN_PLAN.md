@@ -1,6 +1,6 @@
 # KSE-006 DSP-005 — Parametric EQ & Dynamics Compressor Design Plan
 
-**Status:** `DESIGN ONLY — Revision R2 (PROPOSED FOR INDEPENDENT REVIEW)`  
+**Status:** `DESIGN ONLY — Revision R3 (PROPOSED FOR INDEPENDENT REVIEW)`  
 **Repository:** `natoymahalfifty1/Kestrel-Sampler-Engine`  
 **Branch:** `design/kse-006-dsp-005-eq-compressor`  
 **Verified Base Commit (`origin/main`):** `4538088c4d90c3249afc03cab7ec4ac9581ab1bd` (merged PR #26, `DSP-004`, post-merge CI run #111 `50818691647` `completed/success`)  
@@ -14,7 +14,8 @@
 |---|---|---|---|
 | **R0** | 2026-12-21 | Initial DSP-005 Parametric EQ & Dynamics Compressor design plan. | Superseded by R1 |
 | **R1** | 2026-12-21 | **`R1`** (master DSP location, state ownership, preflight, tail, error guarantees, non-silent `BusMixerConfig::enabled == false` rule); **`R2`** (fast bounded `log2`/`exp2` compressor math, domain, error `< 1e-4 dB`, reference test); **`R3`** (3-tier atomic error handling + bounded input pre-scan); **`R4`** (dedicated EQ shelf `slope` parameter); **`R5`** (`BusMixerConfig::enabled`, master-only activation, fast-path eligibility, precedence); **`R6`** (0-ULP bypass vs. active tolerances, atomic rejection, master-only & max-config benchmark). | Superseded by R2 |
-| **R2** | 2026-12-22 | **`R2-Poly`** (upgraded `fast_log2`/`fast_exp2` from degree-5 to degree-6 Chebyshev polynomials after numerical check showed degree-5 `log2` error `9.943e-5 dB` had insufficient margin; specified exact 17-digit `double` coefficients, Horner evaluation order, IEEE-754 bit decomposition/reconstruction, boundary handling, error metrics, and reproducible `CMP-13` protocol; marked as proposed contract pending implementation tests and Release benchmarks). | **Proposed for independent review** |
+| **R2** | 2026-12-22 | **`R2-Poly`** (upgraded `fast_log2`/`fast_exp2` from degree-5 to degree-6 Chebyshev polynomials after numerical check showed degree-5 `log2` error `9.943e-5 dB` had insufficient margin; specified exact 17-digit `double` coefficients, Horner evaluation order, IEEE-754 bit decomposition/reconstruction, boundary handling, error metrics, and reproducible `CMP-13` protocol; marked as proposed contract pending implementation tests and Release benchmarks). | Superseded by R3 |
+| **R3** | 2026-12-22 | **`R3-Mem`** (replaced `std::optional` master state ambiguity with explicit off-RT `std::vector` ownership inside `BusMixerState`, distinguishing `0 B` dynamic heap payload when disabled from `96 B`–`128 B` inline `std::vector` container headers and `1,224 B` worst-case dynamic payload; scoped `branch-free` strictly to the Horner polynomial evaluation kernel; clarified that `1.471e-5 dB` / `2.198e-8 dB` are sampled verification results rather than a continuous-domain proof). | **Proposed for independent review** |
 
 ---
 
@@ -27,7 +28,7 @@ Key design pillars:
 2. **Portable C++20 DSP with `double` internal state:**
    - **Parametric EQ (`dsp_eq.hpp/.cpp`):** Up to `kMaxEqBands = 4` bands per bus and `4` bands on master (`LowShelf`, `Peaking`, `HighShelf`, `HighPass`, `LowPass`), Audio EQ Cookbook biquads with dedicated `slope` parameter for shelves and `q` for peaking/HPF/LPF, Direct Form II Transposed (`DF2T`) in `double` precision (`32 B` stereo state per band) with off-RT coefficient precomputation.
    - **Dynamics Compressor (`dsp_compressor.hpp/.cpp`):** Stereo-linked feed-forward peak compressor (`max(|L|, |R|)`), decoupled attack/release exponential ballistics in dB, quadratic soft-knee transfer curve, post-gain-reduction makeup gain, and bounded fast IEEE-754 `log2`/`exp2` degree-6 Chebyshev polynomial approximations (`< 1e-4 dB` error vs. `std::log10`/`std::pow`, zero lookup tables).
-3. **Atomic preflight & zero RT allocations:** All EQ/Compressor coefficients and states are precomputed/allocated once off-RT (`0 B` when disabled). RT entry runs 3-tier atomic preflight (config/resolved params, state finiteness, and bounded input-buffer finiteness scan) before clearing outputs or mutating any state.
+3. **Atomic preflight & zero RT allocations:** All EQ/Compressor coefficients and dynamic state buffers are precomputed/allocated once off-RT (`0 B` dynamically allocated state payload when disabled; `BusMixerState` retains fixed inline `std::vector` headers). RT entry runs 3-tier atomic preflight (config/resolved params, state finiteness, and bounded input-buffer finiteness scan) before clearing outputs or mutating any state.
 
 ---
 
@@ -150,8 +151,9 @@ To avoid per-sample `std::log10` and `std::pow(10.0, ...)` FPU overhead across u
 4. **Numerical Error Metrics & Acceptance Thresholds:**
    - **Reference functions:** `std::log10(x)` and `std::pow(10.0, g_db / 20.0)` in `double`.
    - **Metric:** Absolute error in dB:
-     - `err_log_db = |20.0 * log10(2) * fast_log2(x) - 20.0 * std::log10(x)|` (measured max `1.471e-5 dB`, acceptance threshold **`< 1.0e-4 dB`**).
-     - `err_exp_db = |20.0 * std::log10(fast_exp2(g_db * log2(10)/20) / std::pow(10.0, g_db / 20.0))|` (measured max `2.198e-8 dB`, relative linear error `2.531e-9`, acceptance threshold **`< 1.0e-4 dB`**).
+     - `err_log_db = |20.0 * log10(2) * fast_log2(x) - 20.0 * std::log10(x)|` (sampled max `1.471e-5 dB` over `20,001` points, acceptance threshold **`< 1.0e-4 dB`**).
+     - `err_exp_db = |20.0 * std::log10(fast_exp2(g_db * log2(10)/20) / std::pow(10.0, g_db / 20.0))|` (sampled max `2.198e-8 dB`, relative linear error `2.531e-9` over `20,001` points, acceptance threshold **`< 1.0e-4 dB`**).
+   - *(Note: Reported error values are **sampled verification results** on the discrete test grid, not a mathematical proof of the continuous-domain supremum; `CMP-13` independently verifies the `10,001`-point grid in C++.)*
 - **Performance caveat:** No claim of real-time deadline compliance is made until measured in the standalone Release benchmark (§11).
 
 ---
@@ -177,7 +179,12 @@ Routed Path (use_legacy_fast_path == false):
 
 ### 5.2 Exact Master Processing Location & State Ownership (`R1`)
 - **Processing location:** Inside `mix_and_process_buses(plan, state, out_left, out_right)` immediately **after** all non-muted buses are summed into `out_left` / `out_right`.
-- **State ownership:** `BusMixerState` owns `std::optional<StereoEqState> master_eq_state` (or 1-element vector, `0 B` when `!plan.master_eq.enabled`, `128 B` when enabled) and `std::optional<CompressorState> master_comp_state` (`0 B` when `!plan.master_compressor.enabled`, `8 B` when enabled), allocated lazily off-RT in `allocate_bus_mixer_state()`.
+- **State ownership & lifetime (`R3-Mem`):** `BusMixerState` owns four off-RT heap-allocated `std::vector` containers (matching `group_states` and `bus_states` in `DSP-004`):
+  - `std::vector<StereoEqState> bus_eq_states;` (`size = any_bus_eq_enabled ? bus_count : 0`)
+  - `std::vector<CompressorState> bus_comp_states;` (`size = any_bus_comp_enabled ? bus_count : 0`)
+  - `std::vector<StereoEqState> master_eq_state;` (`size = master_eq.enabled ? 1 : 0`)
+  - `std::vector<CompressorState> master_comp_state;` (`size = master_compressor.enabled ? 1 : 0`)
+  Allocated once off-RT inside `allocate_bus_mixer_state()` with overflow-checked multiplication/addition against `kMaxMixerScratchBytes = 16 MiB` (`MemoryBudgetExceeded` / `bad_alloc` mapped to `RenderErrorCode::MemoryBudgetExceeded` off-RT), immutable in size during render, and freed when `BusMixerState` is destroyed.
 - **Tail detection integration:** `has_pending_mixer_tail(plan, state)` returns `true` if any enabled non-muted bus SVF, enabled group SVF targeting a non-muted bus, enabled non-muted bus EQ band, **or enabled master EQ band** has non-zero state (`s1 != 0 || s2 != 0`). Compressor `env_db` never extends tail on zero input.
 
 ### 5.3 Configuration Semantics & Non-Silent Master DSP (`R1`, `R5`)
@@ -275,8 +282,21 @@ All validation executes **unconditionally off-RT** (even when `enabled == false`
 3. **Tier 3 — Bounded RT Input-Buffer Preflight (before clearing `out_left`/`out_right` or mutating any state):** `mix_and_process_buses()` scans `[0, frame_count)` of all active group buffers (if `any_group_filter_enabled`) and all non-muted bus buffers (`0 .. bus_count - 1`) for `std::isfinite()`. Complexity is strictly bounded `O((group_count + bus_count) * frame_count)` where `frame_count <= 4096`. If any sample is non-finite, `mix_and_process_buses()` immediately returns `BusMixerErrorCode::NonFiniteOutput` with **zero mutation** of `out_left`, `out_right`, `group_states`, `bus_states`, `bus_eq_states`, `bus_comp_states`, `master_eq_state`, or `master_comp_state`.
    - *(Any non-finite intermediate overflow generated during processing itself aborts the render immediately via `NonFiniteOutput` in `offline_renderer.cpp`.)*
 
-### Worst-Case Additional Memory
-- `8` buses × `128 B` (EQ) + `1 × 128 B` (Master EQ) + `9 × 8 B` (Compressors) = **`1,224 B` (~1.2 KiB)** (`0 B` when disabled).
+### State Storage & Memory Accounting (`R3-Mem`)
+- **Disabled DSP (`0 B` dynamic heap payload, non-zero inline container headers):**
+  - When EQ and compressor are disabled, all four `std::vector` members (`bus_eq_states`, `bus_comp_states`, `master_eq_state`, `master_comp_state`) remain empty with **`0 B` dynamically allocated heap payload** (`capacity == 0`).
+  - `BusMixerState` itself carries the fixed inline `std::vector` object headers (`4 × 24 B = 96 B` on 64-bit libstdc++/libc++; `4 × 32 B = 128 B` on 64-bit MSVC).
+- **Per-element size & alignment (64-bit):**
+  - `BiquadChannelState`: `2 × double = 16 B` (align `8 B`, zero padding).
+  - `StereoEqBandState`: `2 × 16 B = 32 B` (align `8 B`, zero padding).
+  - `StereoEqState`: `4 × 32 B = 128 B` (align `8 B`, zero padding).
+  - `CompressorState`: `1 × double = 8 B` (align `8 B`, zero padding).
+- **Worst-case dynamically allocated logical payload (all `8` buses + master enabled):**
+  - `bus_eq_states`: `8 × 128 B = 1,024 B`
+  - `master_eq_state`: `1 × 128 B = 128 B`
+  - `bus_comp_states`: `8 × 8 B = 64 B`
+  - `master_comp_state`: `1 × 8 B = 8 B`
+  - **Total dynamic logical payload:** **`1,224 B` (`~1.20 KiB`)**, accounted inside `allocate_bus_mixer_state()` against `kMaxMixerScratchBytes = 16 MiB` (plus `96 B`–`128 B` inline `std::vector` headers in `BusMixerState` and OS heap allocator metadata).
 
 ---
 
@@ -326,7 +346,7 @@ All validation executes **unconditionally off-RT** (even when `enabled == false`
 ## 13. Explicit Design Decisions & Rationale
 
 1. **Dedicated `slope` (`[0.1, 2.0]`, default `1.0`) for EQ shelves (`R4`):** Prevents `Q`/`slope` ambiguity.
-2. **Fast IEEE-754 `log2`/`exp2` degree-6 Chebyshev polynomials in Compressor (`R2`):** `< 1e-4 dB` error (`1.471e-5 dB` / `2.198e-8 dB`), `0 B` LUT, branch-free (proposed contract pending `CMP-13` and benchmark verification).
+2. **Fast IEEE-754 `log2`/`exp2` degree-6 Chebyshev polynomials in Compressor (`R2`):** `< 1e-4 dB` acceptance threshold (`1.471e-5 dB` / `2.198e-8 dB` sampled verification results), `0 B` LUT, **branch-free Horner polynomial evaluation kernel** (clamping/flooring outside the kernel may use conditional moves or branches depending on compiler/ISA; proposed contract pending `CMP-13` and benchmark verification).
 3. **3-tier atomic validation with bounded input pre-scan (`R3`):** Guarantees zero partial mutation on invalid state or non-finite scratch input.
 4. **Explicit `InvalidConfig` when `BusMixerConfig::enabled == false` and master DSP is enabled (`R1`, `R5`):** Never silently ignores enabled master DSP while preserving `BusMixerConfig::enabled == false` legacy fast-path semantics.
 
