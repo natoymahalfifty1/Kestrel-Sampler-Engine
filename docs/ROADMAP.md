@@ -55,6 +55,7 @@
 - [x] DSP-005a — Per-bus and master 4-band Parametric EQ (merged via PR #28).
 - [x] DSP-005b — Per-bus and master peak-only Dynamics Compressor (merged and accepted via PR #29).
 - [ ] DSP-006 IMP-001 — Auxiliary routing API, resolved plan representation, and off-RT validation (implemented; pending independent review; aux audio execution deferred to subsequent IMP tasks).
+- [ ] DSP-006 IMP-002 — Auxiliary scratch/state allocation, 16 MiB accounting, candidate-state commit, and RT preflight (implemented; pending independent review; send accumulation and aux processing remain deferred).
 - Convolution implementation with isolated tests (pending).
 
 ## KSE-007 — Live Windows Host and MIDI

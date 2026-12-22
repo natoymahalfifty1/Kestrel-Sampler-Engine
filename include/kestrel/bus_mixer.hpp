@@ -6,6 +6,7 @@
 #include <span>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "kestrel/dsp_compressor.hpp"
@@ -32,6 +33,7 @@ enum class BusMixerErrorCode : std::uint8_t {
     GroupLimitExceeded,
     AuxProcessingUnavailable,
     MemoryBudgetExceeded,
+    AllocationFailed,
     InvalidBufferSize,
     NonFiniteOutput,
 };
@@ -110,6 +112,9 @@ struct BusRoutingPlan final {
     bool any_bus_filter_enabled{false};
     bool any_bus_eq_enabled{false};
     bool any_bus_comp_enabled{false};
+    bool any_aux_filter_enabled{false};
+    bool any_aux_eq_enabled{false};
+    bool any_aux_comp_enabled{false};
     std::size_t group_count{0U};
     std::size_t source_bus_count{0U};
     std::size_t aux_bus_count{0U};
@@ -129,13 +134,41 @@ struct BusMixerState final {
     std::vector<float> group_right;                  // size = any_group_filter ? group_count * block_size : 0
     std::vector<float> bus_left;                     // size = source_bus_count * block_size (0 on fast path)
     std::vector<float> bus_right;                    // size = source_bus_count * block_size (0 on fast path)
+    std::vector<float> aux_left;                     // size = aux_bus_count * block_size when routing is active
+    std::vector<float> aux_right;                    // size = aux_bus_count * block_size when routing is active
     std::vector<StereoFilterState> group_states;     // size = any_group_filter ? group_count : 0
     std::vector<StereoFilterState> bus_states;       // size = any_bus_filter ? source_bus_count : 0
     std::vector<StereoEqState> bus_eq_states;        // size = any_bus_eq_enabled ? source_bus_count : 0
     std::vector<StereoEqState> master_eq_state;      // size = master_eq.enabled ? 1 : 0
     std::vector<CompressorState> bus_comp_states;    // size = any_bus_comp_enabled ? source_bus_count : 0
     std::vector<CompressorState> master_comp_state;  // size = master_compressor.enabled ? 1 : 0
+    std::vector<StereoFilterState> aux_states;       // size = any_aux_filter_enabled ? aux_bus_count : 0
+    std::vector<StereoEqState> aux_eq_states;        // size = any_aux_eq_enabled ? aux_bus_count : 0
+    std::vector<CompressorState> aux_comp_states;    // size = any_aux_comp_enabled ? aux_bus_count : 0
+
+    void swap(BusMixerState& other) noexcept {
+        using std::swap;
+        swap(block_size, other.block_size);
+        voice_routing.swap(other.voice_routing);
+        group_left.swap(other.group_left);
+        group_right.swap(other.group_right);
+        bus_left.swap(other.bus_left);
+        bus_right.swap(other.bus_right);
+        aux_left.swap(other.aux_left);
+        aux_right.swap(other.aux_right);
+        group_states.swap(other.group_states);
+        bus_states.swap(other.bus_states);
+        bus_eq_states.swap(other.bus_eq_states);
+        master_eq_state.swap(other.master_eq_state);
+        bus_comp_states.swap(other.bus_comp_states);
+        master_comp_state.swap(other.master_comp_state);
+        aux_states.swap(other.aux_states);
+        aux_eq_states.swap(other.aux_eq_states);
+        aux_comp_states.swap(other.aux_comp_states);
+    }
 };
+
+static_assert(noexcept(std::declval<BusMixerState&>().swap(std::declval<BusMixerState&>())));
 
 struct BusRoutingPlanResult final {
     std::optional<BusRoutingPlan> plan;
