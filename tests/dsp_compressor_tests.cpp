@@ -339,6 +339,40 @@ void test_cmp08_cmp09_cmp10_cmp11_cmp12() {
         check_bad_resolved([](ResolvedCompressorConfig& r) { r.alpha_release = 0.9; }, "R29-02 resolved alpha_release out of range");
         check_bad_resolved([](ResolvedCompressorConfig& r) { r.makeup_linear = 0.05; }, "R29-02 resolved makeup < -24 dB");
         check_bad_resolved([](ResolvedCompressorConfig& r) { r.makeup_linear = 16.0; }, "R29-02 resolved makeup > +24 dB");
+
+        // R29-05: exact 6 min/max boundary tests for resolve_compressor_config & validate_resolved_compressor
+        {
+            CompressorConfig min_cfg{true, -60.0F, 1.0F, 0.05F, 5.0F, 0.0F, -24.0F};
+            ResolvedCompressorConfig min_res{};
+            require(resolve_compressor_config(min_cfg, min_res) == CompressorErrorCode::None,
+                    "R29-05 min boundary resolve failed");
+            require(validate_resolved_compressor(min_res) == CompressorErrorCode::None,
+                    "R29-05 min boundary validate failed");
+
+            CompressorConfig max_cfg{true, 0.0F, 100.0F, 500.0F, 5000.0F, 24.0F, 24.0F};
+            ResolvedCompressorConfig max_res{};
+            require(resolve_compressor_config(max_cfg, max_res) == CompressorErrorCode::None,
+                    "R29-05 max boundary resolve failed");
+            require(validate_resolved_compressor(max_res) == CompressorErrorCode::None,
+                    "R29-05 max boundary validate failed");
+        }
+        {
+            ResolvedCompressorConfig b = res;
+            b.alpha_attack = 0.6592406302004438;
+            require(validate_resolved_compressor(b) == CompressorErrorCode::None, "R29-05 min alpha_attack");
+            b.alpha_attack = 0.9999583342013768;
+            require(validate_resolved_compressor(b) == CompressorErrorCode::None, "R29-05 max alpha_attack");
+            b.alpha_attack = res.alpha_attack;
+            b.alpha_release = 0.99584200184511;
+            require(validate_resolved_compressor(b) == CompressorErrorCode::None, "R29-05 min alpha_release");
+            b.alpha_release = 0.9999958333420139;
+            require(validate_resolved_compressor(b) == CompressorErrorCode::None, "R29-05 max alpha_release");
+            b.alpha_release = res.alpha_release;
+            b.makeup_linear = 0.06309573444801933;
+            require(validate_resolved_compressor(b) == CompressorErrorCode::None, "R29-05 min makeup_linear");
+            b.makeup_linear = 15.848931924611133;
+            require(validate_resolved_compressor(b) == CompressorErrorCode::None, "R29-05 max makeup_linear");
+        }
     }
     // CMP-11 Denormal handling & CMP-12 Reset
     {
