@@ -115,10 +115,15 @@ BenchResult run_case(
     }
 
     const auto bank_res = load_sample_bank(m, asset_dir);
+    if (!bank_res.ok()) {
+        throw std::runtime_error("load_sample_bank failed: " + bank_res.error.message);
+    }
     const auto sel_res = ZoneSelector::create_bounded(m);
+    if (!sel_res.ok()) {
+        throw std::runtime_error("ZoneSelector::create_bounded failed: " + sel_res.error.message);
+    }
     VoiceEngineConfig vcfg{};
     vcfg.max_voices = 64U;
-    auto eng_res = VoiceEngine::create(vcfg);
 
     BusMixerConfig bcfg{};
     bcfg.enabled = true;
@@ -127,33 +132,76 @@ BenchResult run_case(
     bcfg.master_compressor = make_comp_config(comp_on);
 
     const auto plan_res = build_bus_routing_plan(m, bcfg);
-    BusMixerState mstate{};
-    (void)allocate_bus_mixer_state(*plan_res.plan, 64U, block_size, mstate);
-
-    std::vector<SampleCursor> cursors(64U);
-    std::vector<float> env(block_size, 0.0F);
-    std::vector<float> out_l(block_size, 0.0F);
-    std::vector<float> out_r(block_size, 0.0F);
+    if (!plan_res.ok()) {
+        throw std::runtime_error("build_bus_routing_plan failed: " + plan_res.error.message);
+    }
+    const BusRoutingPlan& plan = *plan_res.plan;
 
     auto run_one_trial = [&]() -> double {
-        (void)eng_res.engine->all_notes_off();
+        auto eng_res = VoiceEngine::create(vcfg);
+        if (!eng_res.ok()) {
+            throw std::runtime_error("VoiceEngine::create failed: " + eng_res.error.message);
+        }
+        BusMixerState mstate{};
+        const BusMixerError alloc_err = allocate_bus_mixer_state(plan, 64U, block_size, mstate);
+        if (alloc_err.code != BusMixerErrorCode::None) {
+            throw std::runtime_error("allocate_bus_mixer_state failed: " + alloc_err.message);
+        }
+        std::vector<SampleCursor> cursors(64U);
+        std::vector<float> env(block_size, 0.0F);
+        std::vector<float> out_l(block_size, 0.0F);
+        std::vector<float> out_r(block_size, 0.0F);
+
         for (std::size_t v = 0U; v < active_voices; ++v) {
             const std::uint8_t key = static_cast<std::uint8_t>(v % bus_count);
-            (void)eng_res.engine->note_on(*sel_res.selector, 0U, key, 100U);
+            const NoteOnResult note_res = eng_res.engine->note_on(*sel_res.selector, 0U, key, 100U);
+            if (note_res.status != VoiceEventStatus::Ok) {
+                throw std::runtime_error("note_on failed");
+            }
         }
+        if (eng_res.engine->active_voice_count() != active_voices) {
+            throw std::runtime_error("active_voice_count mismatch");
+        }
+        float max_abs_out = 0.0F;
         const auto t0 = std::chrono::steady_clock::now();
         for (std::size_t pos = 0U; pos < kTotalFrames; pos += block_size) {
             const std::size_t chunk = std::min(block_size, kTotalFrames - pos);
-            (void)render_active_voices_routed(
-                *eng_res.engine, *bank_res.bank, cursors,
-                std::span<float>(env.data(), chunk),
-                *plan_res.plan, mstate, chunk);
-            (void)mix_and_process_buses(
-                *plan_res.plan, mstate,
-                std::span<float>(out_l.data(), chunk),
-                std::span<float>(out_r.data(), chunk));
+            if (plan.use_legacy_fast_path) {
+                const PlaybackErrorCode pb_err = render_active_voices_block(
+                    *eng_res.engine, *bank_res.bank, cursors,
+                    std::span<float>(env.data(), chunk),
+                    std::span<float>(out_l.data(), chunk),
+                    std::span<float>(out_r.data(), chunk));
+                if (pb_err != PlaybackErrorCode::None) {
+                    throw std::runtime_error("render_active_voices_block failed");
+                }
+            } else {
+                const PlaybackErrorCode pb_err = render_active_voices_routed(
+                    *eng_res.engine, *bank_res.bank, cursors,
+                    std::span<float>(env.data(), chunk),
+                    plan, mstate, chunk);
+                if (pb_err != PlaybackErrorCode::None) {
+                    throw std::runtime_error("render_active_voices_routed failed");
+                }
+                const BusMixerErrorCode mix_err = mix_and_process_buses(
+                    plan, mstate,
+                    std::span<float>(out_l.data(), chunk),
+                    std::span<float>(out_r.data(), chunk));
+                if (mix_err != BusMixerErrorCode::None) {
+                    throw std::runtime_error("mix_and_process_buses failed");
+                }
+            }
+            for (std::size_t f = 0U; f < chunk; ++f) {
+                if (!std::isfinite(out_l[f]) || !std::isfinite(out_r[f])) {
+                    throw std::runtime_error("non-finite benchmark output");
+                }
+                max_abs_out = std::max(max_abs_out, std::max(std::abs(out_l[f]), std::abs(out_r[f])));
+            }
         }
         const auto t1 = std::chrono::steady_clock::now();
+        if (max_abs_out <= 1e-4F) {
+            throw std::runtime_error("benchmark output unexpectedly silent");
+        }
         return std::chrono::duration<double>(t1 - t0).count();
     };
 
@@ -176,46 +224,51 @@ BenchResult run_case(
 } // namespace
 
 int main(int argc, char** argv) {
-    const std::filesystem::path csv_path =
-        (argc >= 2) ? std::filesystem::path(argv[1]) : std::filesystem::path("dsp005b_bench_results.csv");
-    const std::filesystem::path asset_dir =
-        std::filesystem::temp_directory_path() / "kse_dsp005b_bench_assets";
-    std::filesystem::create_directories(asset_dir);
-    write_stereo_wav(asset_dir / "stereo.wav", 48000U * 4U);
+    try {
+        const std::filesystem::path csv_path =
+            (argc >= 2) ? std::filesystem::path(argv[1]) : std::filesystem::path("dsp005b_bench_results.csv");
+        const std::filesystem::path asset_dir =
+            std::filesystem::temp_directory_path() / "kse_dsp005b_bench_assets";
+        std::filesystem::create_directories(asset_dir);
+        write_stereo_wav(asset_dir / "stereo.wav", 48000U * 4U);
 
-    std::ofstream csv(csv_path, std::ios::trunc);
-    csv << "block_size,active_voices,bus_count,eq_bands,compressor,is_max_config,median_ns_per_frame_voice,median_rtf\n";
+        std::ofstream csv(csv_path, std::ios::trunc);
+        csv << "block_size,active_voices,bus_count,eq_bands,compressor,is_max_config,median_ns_per_frame_voice,median_rtf\n";
 
-    const std::size_t blocks[] = {64U, 128U, 512U};
-    const std::size_t voices[] = {1U, 16U, 64U};
-    const std::size_t buses[] = {1U, 4U, 8U};
-    const std::size_t eqs[] = {0U, 4U};
-    const bool comps[] = {false, true};
+        const std::size_t blocks[] = {64U, 128U, 512U};
+        const std::size_t voices[] = {1U, 16U, 64U};
+        const std::size_t buses[] = {1U, 4U, 8U};
+        const std::size_t eqs[] = {0U, 4U};
+        const bool comps[] = {false, true};
 
-    double worst_rtf = 0.0;
-    std::size_t count = 0U;
-    for (const std::size_t bs : blocks) {
-        for (const std::size_t av : voices) {
-            for (const std::size_t bc : buses) {
-                for (const std::size_t eq : eqs) {
-                    for (const bool cp : comps) {
-                        const bool is_max = (av == 64U && bc == 8U && eq == 4U && cp);
-                        const BenchResult r = run_case(bs, av, bc, eq, cp, asset_dir);
-                        worst_rtf = std::max(worst_rtf, r.median_rtf);
-                        ++count;
-                        csv << bs << "," << av << "," << bc << "," << eq << ","
-                            << (cp ? "on" : "off") << "," << (is_max ? "true" : "false") << ","
-                            << std::fixed << std::setprecision(3) << r.median_ns_per_frame_voice << ","
-                            << std::setprecision(5) << r.median_rtf << "\n";
+        double worst_rtf = 0.0;
+        std::size_t count = 0U;
+        for (const std::size_t bs : blocks) {
+            for (const std::size_t av : voices) {
+                for (const std::size_t bc : buses) {
+                    for (const std::size_t eq : eqs) {
+                        for (const bool cp : comps) {
+                            const bool is_max = (av == 64U && bc == 8U && eq == 4U && cp);
+                            const BenchResult r = run_case(bs, av, bc, eq, cp, asset_dir);
+                            worst_rtf = std::max(worst_rtf, r.median_rtf);
+                            ++count;
+                            csv << bs << "," << av << "," << bc << "," << eq << ","
+                                << (cp ? "on" : "off") << "," << (is_max ? "true" : "false") << ","
+                                << std::fixed << std::setprecision(3) << r.median_ns_per_frame_voice << ","
+                                << std::setprecision(5) << r.median_rtf << "\n";
+                        }
                     }
                 }
             }
         }
-    }
 
-    std::error_code ec;
-    std::filesystem::remove_all(asset_dir, ec);
-    std::cout << "dsp005b_bench: " << count << " configurations completed, worst_rtf="
-              << std::fixed << std::setprecision(5) << worst_rtf << "\n";
-    return 0;
+        std::error_code ec;
+        std::filesystem::remove_all(asset_dir, ec);
+        std::cout << "dsp005b_bench: " << count << " configurations completed, worst_rtf="
+                  << std::fixed << std::setprecision(5) << worst_rtf << "\n";
+        return 0;
+    } catch (const std::exception& ex) {
+        std::cerr << "dsp005b_bench FAILED: " << ex.what() << "\n";
+        return 1;
+    }
 }

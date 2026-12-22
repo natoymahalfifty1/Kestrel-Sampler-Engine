@@ -77,18 +77,55 @@ CompressorErrorCode resolve_compressor_config(
 CompressorErrorCode validate_resolved_compressor(
     const ResolvedCompressorConfig& resolved) noexcept {
     if (!std::isfinite(resolved.threshold_db) ||
-        !std::isfinite(resolved.ratio) ||
-        resolved.ratio < 1.0 ||
-        !std::isfinite(resolved.slope_factor) ||
-        !std::isfinite(resolved.knee_width_db) ||
-        resolved.knee_width_db < 0.0 ||
-        !std::isfinite(resolved.alpha_attack) ||
+        resolved.threshold_db < static_cast<double>(kMinCompThresholdDb) ||
+        resolved.threshold_db > static_cast<double>(kMaxCompThresholdDb)) {
+        return CompressorErrorCode::InvalidConfig;
+    }
+    if (!std::isfinite(resolved.ratio) ||
+        resolved.ratio < static_cast<double>(kMinCompRatio) ||
+        resolved.ratio > static_cast<double>(kMaxCompRatio)) {
+        return CompressorErrorCode::InvalidConfig;
+    }
+    const double expected_slope = 1.0 - 1.0 / resolved.ratio;
+    if (!std::isfinite(resolved.slope_factor) ||
+        std::abs(resolved.slope_factor - expected_slope) > 1e-12) {
+        return CompressorErrorCode::InvalidConfig;
+    }
+    if (!std::isfinite(resolved.knee_width_db) ||
+        resolved.knee_width_db < static_cast<double>(kMinCompKneeDb) ||
+        resolved.knee_width_db > static_cast<double>(kMaxCompKneeDb)) {
+        return CompressorErrorCode::InvalidConfig;
+    }
+
+    const double min_alpha_atk = std::exp(
+        -1.0 / (static_cast<double>(kCompSampleRateHz) * static_cast<double>(kMinCompAttackMs) * 1e-3));
+    const double max_alpha_atk = std::exp(
+        -1.0 / (static_cast<double>(kCompSampleRateHz) * static_cast<double>(kMaxCompAttackMs) * 1e-3));
+    if (!std::isfinite(resolved.alpha_attack) ||
+        resolved.alpha_attack < min_alpha_atk - 1e-12 ||
+        resolved.alpha_attack > max_alpha_atk + 1e-12 ||
         resolved.alpha_attack <= 0.0 ||
-        resolved.alpha_attack >= 1.0 ||
-        !std::isfinite(resolved.alpha_release) ||
+        resolved.alpha_attack >= 1.0) {
+        return CompressorErrorCode::InvalidConfig;
+    }
+
+    const double min_alpha_rel = std::exp(
+        -1.0 / (static_cast<double>(kCompSampleRateHz) * static_cast<double>(kMinCompReleaseMs) * 1e-3));
+    const double max_alpha_rel = std::exp(
+        -1.0 / (static_cast<double>(kCompSampleRateHz) * static_cast<double>(kMaxCompReleaseMs) * 1e-3));
+    if (!std::isfinite(resolved.alpha_release) ||
+        resolved.alpha_release < min_alpha_rel - 1e-12 ||
+        resolved.alpha_release > max_alpha_rel + 1e-12 ||
         resolved.alpha_release <= 0.0 ||
-        resolved.alpha_release >= 1.0 ||
-        !std::isfinite(resolved.makeup_linear) ||
+        resolved.alpha_release >= 1.0) {
+        return CompressorErrorCode::InvalidConfig;
+    }
+
+    const double min_makeup = std::pow(10.0, static_cast<double>(kMinCompMakeupDb) / 20.0);
+    const double max_makeup = std::pow(10.0, static_cast<double>(kMaxCompMakeupDb) / 20.0);
+    if (!std::isfinite(resolved.makeup_linear) ||
+        resolved.makeup_linear < min_makeup * (1.0 - 1e-12) ||
+        resolved.makeup_linear > max_makeup * (1.0 + 1e-12) ||
         resolved.makeup_linear <= 0.0) {
         return CompressorErrorCode::InvalidConfig;
     }

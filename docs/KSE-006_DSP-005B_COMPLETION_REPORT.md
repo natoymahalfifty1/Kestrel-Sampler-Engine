@@ -26,5 +26,5 @@
 - **GCC `15.2.0` Release CTest:** **21/21 PASSED (100%, 2.89 s)**.
 - **Clang `21.1.8` Release CTest:** **21/21 PASSED (100%, 2.55 s)**.
 - **Golden Manifest SHA-256:** `972BB8234068145467753852DA158278AEFCBF9BE286DAACEFB275AFF0E0A721` (`24` WAVs, `69,712` frames, `559,040` bytes).
-- **Standalone Release Benchmark (`docs/benchmarks/dsp005b/dsp005b_bench_results.csv`):** `108` configurations, worst-case `RTF = 0.16890` (`64` voices, `8` buses, `4` EQ bands, `9` compressors, `64` frames/block).
+- **Standalone Release Benchmark (`docs/benchmarks/dsp005b/dsp005b_bench_results.csv`):** `108` validated configurations, worst-case `RTF = 0.18285` (`64` voices, `8` buses, `4` EQ bands, `9` compressors, `64` frames/block).
 - **Listening Fixtures (`48 kHz` stereo float32, pending user listening):** `LC-3` (`6.00 s` step-transient), `LC-4` (`4.50 s` hard vs soft knee), `LC-5` (`4.50 s` full EQ + Compressor mix A/B), all at `-18.0000 dBFS` RMS and peak `<= -3.08 dBFS`.

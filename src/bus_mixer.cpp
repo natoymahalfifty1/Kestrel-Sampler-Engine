@@ -235,6 +235,16 @@ BusRoutingPlanResult build_bus_routing_plan(
                 "master DSP requires BusMixerConfig::enabled == true");
         }
         for (const BusDefinition& bus : manifest.buses) {
+            if (validate_parametric_eq_config(bus.eq) != EqErrorCode::None) {
+                return make_plan_error(
+                    BusMixerErrorCode::InvalidConfig,
+                    "invalid per-bus EQ config in manifest.buses");
+            }
+            if (validate_compressor_config(bus.compressor) != CompressorErrorCode::None) {
+                return make_plan_error(
+                    BusMixerErrorCode::InvalidConfig,
+                    "invalid per-bus compressor config in manifest.buses");
+            }
             if (bus.eq.enabled || bus.compressor.enabled) {
                 return make_plan_error(
                     BusMixerErrorCode::InvalidConfig,
@@ -242,6 +252,16 @@ BusRoutingPlanResult build_bus_routing_plan(
             }
         }
         for (const BusDefinition& bus : config.buses) {
+            if (validate_parametric_eq_config(bus.eq) != EqErrorCode::None) {
+                return make_plan_error(
+                    BusMixerErrorCode::InvalidConfig,
+                    "invalid per-bus EQ config in config.buses");
+            }
+            if (validate_compressor_config(bus.compressor) != CompressorErrorCode::None) {
+                return make_plan_error(
+                    BusMixerErrorCode::InvalidConfig,
+                    "invalid per-bus compressor config in config.buses");
+            }
             if (bus.eq.enabled || bus.compressor.enabled) {
                 return make_plan_error(
                     BusMixerErrorCode::InvalidConfig,

@@ -15,9 +15,10 @@
 
 | Block Size | Active Voices | Buses | EQ Bands | Compressor | Median `ns/frame/voice` | Median `RTF` |
 |---:|---:|---:|---:|---|---:|---:|
-| 64 | 64 | 8 | 4 | on | 54.979 | 0.16890 |
-| 128 | 64 | 8 | 4 | on | 53.852 | 0.16543 |
-| 512 | 64 | 8 | 4 | on | 52.919 | 0.16257 |
+| 64 | 64 | 8 | 4 | on | 59.520 | 0.18285 |
+| 128 | 64 | 8 | 4 | on | 53.394 | 0.16403 |
+| 512 | 64 | 8 | 4 | on | 52.738 | 0.16201 |
 
-- **Worst-Case Measured `RTF` across all `108` configurations:** `0.16890` (`64` frames/block max config on this desktop x64 host).
+- **Worst-Case Measured `RTF` across all `108` configurations:** `0.18285` (`64` frames/block max config on this desktop x64 host).
+- **Validity Checks (`R29-03`):** Every configuration verifies setup return codes, `active_voice_count == active_voices`, `render_active_voices_block` (on `use_legacy_fast_path`) or `render_active_voices_routed` + `mix_and_process_buses` (on routed configs), finite samples, and `max_abs_out > 1e-4F`.
 - **Performance Note:** Results are host-specific measurements on Windows x64 MSVC Release and do not constitute a universal real-time guarantee across mobile/embedded targets.

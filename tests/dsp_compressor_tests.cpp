@@ -323,6 +323,22 @@ void test_cmp08_cmp09_cmp10_cmp11_cmp12() {
         st.env_db = std::numeric_limits<double>::quiet_NaN();
         require(process_stereo_compressor_frame(l, r, st, res) == CompressorErrorCode::NonFiniteOutput,
                 "CMP-10 non-finite state");
+
+        // R29-02: finite out-of-domain ResolvedCompressorConfig values
+        auto check_bad_resolved = [&](auto mut, const char* msg) {
+            ResolvedCompressorConfig bad = res;
+            mut(bad);
+            require(validate_resolved_compressor(bad) == CompressorErrorCode::InvalidConfig, msg);
+        };
+        check_bad_resolved([](ResolvedCompressorConfig& r) { r.threshold_db = -60.01; }, "R29-02 resolved threshold < -60");
+        check_bad_resolved([](ResolvedCompressorConfig& r) { r.threshold_db = 0.01; }, "R29-02 resolved threshold > 0");
+        check_bad_resolved([](ResolvedCompressorConfig& r) { r.ratio = 100.01; }, "R29-02 resolved ratio > 100");
+        check_bad_resolved([](ResolvedCompressorConfig& r) { r.slope_factor = 0.5; }, "R29-02 resolved slope_factor mismatch");
+        check_bad_resolved([](ResolvedCompressorConfig& r) { r.knee_width_db = 24.01; }, "R29-02 resolved knee > 24");
+        check_bad_resolved([](ResolvedCompressorConfig& r) { r.alpha_attack = 0.5; }, "R29-02 resolved alpha_attack out of range");
+        check_bad_resolved([](ResolvedCompressorConfig& r) { r.alpha_release = 0.9; }, "R29-02 resolved alpha_release out of range");
+        check_bad_resolved([](ResolvedCompressorConfig& r) { r.makeup_linear = 0.05; }, "R29-02 resolved makeup < -24 dB");
+        check_bad_resolved([](ResolvedCompressorConfig& r) { r.makeup_linear = 16.0; }, "R29-02 resolved makeup > +24 dB");
     }
     // CMP-11 Denormal handling & CMP-12 Reset
     {
@@ -518,17 +534,35 @@ void test_int01_02_03_04_09() {
         }
     }
 
-    // INT-09: Master-only compressor (empty buses + master_compressor enabled)
+    // INT-09: Master-only compressor (manifest with NO BusDefinition entries -> synthesized neutral bus_1)
     {
-        OfflineRenderConfig base_cfg{};
-        base_cfg.bus_config.enabled = true;
-        const auto r_base = render_midi_to_buffer(m, bank, midi, base_cfg);
+        InstrumentManifest m_nobus = make_test_manifest(0U);
+        require(m_nobus.buses.empty(), "INT-09 manifest must have no BusDefinition entries");
+        const SampleBank bank_nobus = make_test_bank(m_nobus);
 
-        OfflineRenderConfig comp_cfg = base_cfg;
-        comp_cfg.bus_config.master_compressor = CompressorConfig{true, -24.0F, 4.0F, 0.05F, 50.0F, 0.0F, 0.0F};
-        const auto r_comp = render_midi_to_buffer(m, bank, midi, comp_cfg);
+        BusMixerConfig base_bcfg{};
+        base_bcfg.enabled = true;
+        const auto base_plan = build_bus_routing_plan(m_nobus, base_bcfg);
+        require(base_plan.ok() && base_plan.plan->bus_count == 1U && base_plan.plan->use_legacy_fast_path,
+                "INT-09 neutral synthesized bus_1 baseline");
+
+        BusMixerConfig comp_bcfg{};
+        comp_bcfg.enabled = true;
+        comp_bcfg.master_compressor = CompressorConfig{true, -24.0F, 4.0F, 0.05F, 50.0F, 0.0F, 0.0F};
+        const auto comp_plan = build_bus_routing_plan(m_nobus, comp_bcfg);
+        require(comp_plan.ok() && comp_plan.plan->bus_count == 1U && !comp_plan.plan->use_legacy_fast_path,
+                "INT-09 synthesized neutral bus_1 + master_compressor must route");
+
+        OfflineRenderConfig base_cfg{};
+        base_cfg.bus_config = base_bcfg;
+        const auto r_base = render_midi_to_buffer(m_nobus, bank_nobus, midi, base_cfg);
+
+        OfflineRenderConfig comp_cfg{};
+        comp_cfg.bus_config = comp_bcfg;
+        const auto r_comp = render_midi_to_buffer(m_nobus, bank_nobus, midi, comp_cfg);
         require(r_base.ok() && r_comp.ok(), "INT-09 render failed");
-        require(r_base.buffer->frame_count() == r_comp.buffer->frame_count(),
+        require(r_base.report->tail_frames == r_comp.report->tail_frames &&
+                r_base.buffer->frame_count() == r_comp.buffer->frame_count(),
                 "INT-09 compressor must NOT extend tail");
 
         double base_sq = 0.0;
@@ -643,6 +677,56 @@ void test_int05_int06_atomic_rejection_and_zero_alloc() {
     verify_atomic("INT-06 master_comp_state NaN",
         [&]() { state.master_comp_state[0].env_db = nan_d; },
         [&]() { state.master_comp_state[0] = saved_mc; });
+
+    // R29-04A: corrupt active group_states, bus_states, bus_eq_states, master_eq_state
+    const StereoFilterState saved_gs = state.group_states[0];
+    verify_atomic("INT-06 group_states NaN",
+        [&]() { state.group_states[0].ch[0].ic1eq = nan_f; },
+        [&]() { state.group_states[0] = saved_gs; });
+
+    const StereoFilterState saved_bs = state.bus_states[0];
+    verify_atomic("INT-06 bus_states NaN",
+        [&]() { state.bus_states[0].ch[1].ic2eq = nan_f; },
+        [&]() { state.bus_states[0] = saved_bs; });
+
+    const StereoEqState saved_beq = state.bus_eq_states[0];
+    verify_atomic("INT-06 bus_eq_states NaN",
+        [&]() { state.bus_eq_states[0].bands[0].ch[0].s1 = nan_d; },
+        [&]() { state.bus_eq_states[0] = saved_beq; });
+
+    const StereoEqState saved_meq = state.master_eq_state[0];
+    verify_atomic("INT-06 master_eq_state NaN",
+        [&]() { state.master_eq_state[0].bands[0].ch[0].s1 = nan_d; },
+        [&]() { state.master_eq_state[0] = saved_meq; });
+
+    // R29-02: Tier-2 preflight rejects malformed finite ResolvedCompressorConfig with 0 mutation
+    BusRoutingPlan bad_plan = plan;
+    bad_plan.buses[0].compressor.ratio = 105.0;
+    const auto s_gl = snapshot_bytes(state.group_left);
+    const auto s_gr = snapshot_bytes(state.group_right);
+    const auto s_bl = snapshot_bytes(state.bus_left);
+    const auto s_br = snapshot_bytes(state.bus_right);
+    const auto s_ol = snapshot_bytes(out_l);
+    const auto s_or = snapshot_bytes(out_r);
+    const auto s_gs = snapshot_bytes(state.group_states);
+    const auto s_bs = snapshot_bytes(state.bus_states);
+    const auto s_beq = snapshot_bytes(state.bus_eq_states);
+    const auto s_bc = snapshot_bytes(state.bus_comp_states);
+    const auto s_meq = snapshot_bytes(state.master_eq_state);
+    const auto s_mc = snapshot_bytes(state.master_comp_state);
+    {
+        ScopedNoAllocations guard;
+        require(mix_and_process_buses(bad_plan, state, out_l, out_r) == BusMixerErrorCode::InvalidBufferSize,
+                "R29-02 Tier-2 malformed resolved compressor must reject");
+    }
+    require(g_allocation_count.load(std::memory_order_relaxed) == 0U, "R29-02 RT alloc on error");
+    require(bytes_equal(state.group_left, s_gl) && bytes_equal(state.group_right, s_gr) &&
+            bytes_equal(state.bus_left, s_bl) && bytes_equal(state.bus_right, s_br) &&
+            bytes_equal(out_l, s_ol) && bytes_equal(out_r, s_or) &&
+            bytes_equal(state.group_states, s_gs) && bytes_equal(state.bus_states, s_bs) &&
+            bytes_equal(state.bus_eq_states, s_beq) && bytes_equal(state.bus_comp_states, s_bc) &&
+            bytes_equal(state.master_eq_state, s_meq) && bytes_equal(state.master_comp_state, s_mc),
+            "R29-02 Tier-2 rejection mutated state");
 }
 
 void test_int07_tail_rule() {
@@ -731,6 +815,38 @@ void test_int10_disabled_bus_mixer_comp_and_legacy() {
         const auto res = build_bus_routing_plan(m_comp, cfg);
         require(!res.ok() && res.error.code == BusMixerErrorCode::InvalidConfig,
                 "INT-10 disabled BusMixer + manifest.buses compressor");
+    }
+    // R29-01: Disabled BusMixer + disabled manifest.buses compressor with threshold_db = NaN -> InvalidConfig
+    {
+        InstrumentManifest m_nan = m;
+        m_nan.buses[0].compressor.enabled = false;
+        m_nan.buses[0].compressor.threshold_db = std::numeric_limits<float>::quiet_NaN();
+        BusMixerConfig cfg{};
+        cfg.enabled = false;
+        const auto res = build_bus_routing_plan(m_nan, cfg);
+        require(!res.ok() && res.error.code == BusMixerErrorCode::InvalidConfig,
+                "R29-01 disabled BusMixer + disabled manifest.buses NaN threshold_db");
+    }
+    // R29-01: Disabled BusMixer + disabled config.buses compressor with ratio = NaN -> InvalidConfig
+    {
+        BusMixerConfig cfg{};
+        cfg.enabled = false;
+        cfg.buses = m.buses;
+        cfg.buses[0].compressor.enabled = false;
+        cfg.buses[0].compressor.ratio = std::numeric_limits<float>::quiet_NaN();
+        const auto res = build_bus_routing_plan(m, cfg);
+        require(!res.ok() && res.error.code == BusMixerErrorCode::InvalidConfig,
+                "R29-01 disabled BusMixer + disabled config.buses NaN ratio");
+    }
+    // R29-01: Disabled BusMixer + valid disabled compressor in manifest/config -> legacy fast path
+    {
+        BusMixerConfig cfg{};
+        cfg.enabled = false;
+        cfg.buses = m.buses;
+        cfg.buses[0].compressor.enabled = false;
+        const auto res = build_bus_routing_plan(m, cfg);
+        require(res.ok() && res.plan->use_legacy_fast_path,
+                "R29-01 valid disabled compressor must preserve legacy fast path");
     }
 }
 
