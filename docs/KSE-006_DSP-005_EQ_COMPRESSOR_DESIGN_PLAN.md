@@ -1,6 +1,6 @@
 # KSE-006 DSP-005 — Parametric EQ & Dynamics Compressor Design Plan
 
-**Status:** `DESIGN ONLY — Revision R1 (PROPOSED FOR INDEPENDENT REVIEW)`  
+**Status:** `DESIGN ONLY — Revision R2 (PROPOSED FOR INDEPENDENT REVIEW)`  
 **Repository:** `natoymahalfifty1/Kestrel-Sampler-Engine`  
 **Branch:** `design/kse-006-dsp-005-eq-compressor`  
 **Verified Base Commit (`origin/main`):** `4538088c4d90c3249afc03cab7ec4ac9581ab1bd` (merged PR #26, `DSP-004`, post-merge CI run #111 `50818691647` `completed/success`)  
@@ -13,7 +13,8 @@
 | Revision | Date | Findings Addressed | Status |
 |---|---|---|---|
 | **R0** | 2026-12-21 | Initial DSP-005 Parametric EQ & Dynamics Compressor design plan. | Superseded by R1 |
-| **R1** | 2026-12-21 | **`R1`** (master DSP location, state ownership, preflight, tail, error guarantees, non-silent `BusMixerConfig::enabled == false` rule); **`R2`** (fast bounded `log2`/`exp2` compressor math, domain, error `< 1e-4 dB`, reference test); **`R3`** (3-tier atomic error handling + bounded input pre-scan); **`R4`** (dedicated EQ shelf `slope` parameter); **`R5`** (`BusMixerConfig::enabled`, master-only activation, fast-path eligibility, precedence); **`R6`** (0-ULP bypass vs. active tolerances, atomic rejection, master-only & max-config benchmark). | **Proposed for independent review** |
+| **R1** | 2026-12-21 | **`R1`** (master DSP location, state ownership, preflight, tail, error guarantees, non-silent `BusMixerConfig::enabled == false` rule); **`R2`** (fast bounded `log2`/`exp2` compressor math, domain, error `< 1e-4 dB`, reference test); **`R3`** (3-tier atomic error handling + bounded input pre-scan); **`R4`** (dedicated EQ shelf `slope` parameter); **`R5`** (`BusMixerConfig::enabled`, master-only activation, fast-path eligibility, precedence); **`R6`** (0-ULP bypass vs. active tolerances, atomic rejection, master-only & max-config benchmark). | Superseded by R2 |
+| **R2** | 2026-12-22 | **`R2-Poly`** (upgraded `fast_log2`/`fast_exp2` from degree-5 to degree-6 Chebyshev polynomials after numerical check showed degree-5 `log2` error `9.943e-5 dB` had insufficient margin; specified exact 17-digit `double` coefficients, Horner evaluation order, IEEE-754 bit decomposition/reconstruction, boundary handling, error metrics, and reproducible `CMP-13` protocol; marked as proposed contract pending implementation tests and Release benchmarks). | **Proposed for independent review** |
 
 ---
 
@@ -25,7 +26,7 @@ Key design pillars:
 1. **Strict preservation of `DSP-001`–`DSP-004` invariants:** `SampleCursor` stays `48 B`, `VoiceFilterState` stays `40 B`, `render_active_voices_block()` remains unchanged verbatim, `kMaxBuses = 8`, `kMaxMixerGroups = 256`, `kMaxMixerScratchBytes = 16 MiB`, `schema_version = 1`, and the `0`-ULP legacy fast path (`use_legacy_fast_path`) and all `24` KSE-005 golden WAVs (`golden_manifest.json` SHA-256 `972BB8234068145467753852DA158278AEFCBF9BE286DAACEFB275AFF0E0A721`) remain untouched.
 2. **Portable C++20 DSP with `double` internal state:**
    - **Parametric EQ (`dsp_eq.hpp/.cpp`):** Up to `kMaxEqBands = 4` bands per bus and `4` bands on master (`LowShelf`, `Peaking`, `HighShelf`, `HighPass`, `LowPass`), Audio EQ Cookbook biquads with dedicated `slope` parameter for shelves and `q` for peaking/HPF/LPF, Direct Form II Transposed (`DF2T`) in `double` precision (`32 B` stereo state per band) with off-RT coefficient precomputation.
-   - **Dynamics Compressor (`dsp_compressor.hpp/.cpp`):** Stereo-linked feed-forward peak compressor (`max(|L|, |R|)`), decoupled attack/release exponential ballistics in dB, quadratic soft-knee transfer curve, post-gain-reduction makeup gain, and bounded fast IEEE-754 `log2`/`exp2` polynomial approximations (`< 1e-4 dB` error vs. `std::log10`/`std::pow`, zero lookup tables).
+   - **Dynamics Compressor (`dsp_compressor.hpp/.cpp`):** Stereo-linked feed-forward peak compressor (`max(|L|, |R|)`), decoupled attack/release exponential ballistics in dB, quadratic soft-knee transfer curve, post-gain-reduction makeup gain, and bounded fast IEEE-754 `log2`/`exp2` degree-6 Chebyshev polynomial approximations (`< 1e-4 dB` error vs. `std::log10`/`std::pow`, zero lookup tables).
 3. **Atomic preflight & zero RT allocations:** All EQ/Compressor coefficients and states are precomputed/allocated once off-RT (`0 B` when disabled). RT entry runs 3-tier atomic preflight (config/resolved params, state finiteness, and bounded input-buffer finiteness scan) before clearing outputs or mutating any state.
 
 ---
@@ -105,14 +106,52 @@ With `threshold_db` ($T$), `ratio` ($R \ge 1.0$), `knee_width_db` ($W \ge 0.0$),
   $$G_{\text{env}}[n] = \alpha \cdot G_{\text{env}}[n-1] + (1.0 - \alpha) \cdot G_{\text{target}}[n] \quad (\alpha = \alpha_{\text{atk}} \text{ if } G_{\text{target}} < G_{\text{env}}[n-1] \text{ else } \alpha_{\text{rel}})$$
 - **Makeup Gain Placement:** Applied **post-gain-reduction** ($g_{\text{total}}[n] = 10^{G_{\text{env}}[n]/20} \cdot g_{\text{makeup}}$), preserving threshold/ratio behavior.
 
-### 4.3 Bounded Fast Real-Time `log2`/`exp2` Approximation (`R2`)
-To avoid per-sample `std::log10` and `std::pow(10.0, ...)` FPU overhead across up to `9` stereo compressors:
-- **Method:** IEEE-754 `double` exponent/mantissa decomposition (`std::bit_cast<std::uint64_t>`) + degree-5 minimax polynomial on $[1, 2)$ for $\log_2(m)$ and $[0, 1)$ for $2^f$:
-  - $L_{\text{in}} = 20 \cdot \log_{10}(2) \cdot \text{fast\_log2}(x_{\text{clamped}})$
-  - $10^{G_{\text{env}} / 20} = \text{fast\_exp2}\left(G_{\text{env}} \cdot \frac{\log_2(10)}{20}\right)$
-- **Domains:** `fast_log2` input domain $[10^{-12}, 10^{6}]$ (`[-240, +120] dBFS`); `fast_exp2` input domain `[-40.0, 0.0]` (covering `[-240, 0] dB` GR).
-- **Maximum Numerical Error:** `< 1e-4 dB` against `std::log10` / `std::pow(10.0, ...)` across the full domain (`0 B` lookup table, branch-free, deterministic).
-- **Verification:** Dedicated unit test `CMP-13` verifies `< 1e-4 dB` max deviation across `10,000` points against `std::log10` / `std::pow`.
+### 4.3 Bounded Fast Real-Time `log2`/`exp2` Approximation (`R2`, Revised R2)
+*(Proposed implementation contract — subject to independent verification via `CMP-13` unit tests and standalone Release benchmarks.)*
+
+To avoid per-sample `std::log10` and `std::pow(10.0, ...)` FPU overhead across up to `9` stereo compressors, `fast_log2` and `fast_exp2` use **degree-6 Chebyshev minimax polynomials** in `double` precision. *(Numerical evaluation showed a degree-5 `log2` polynomial reaches `9.943e-5 dB`, leaving almost zero margin below `1e-4 dB`; upgrading to degree-6 achieves `1.471e-5 dB` for `fast_log2` and `2.198e-8 dB` for `fast_exp2`.)*
+
+1. **Assumptions & Input Boundaries:**
+   - Inputs to `fast_log2(x)` are pre-clamped finite normal positive `double` values in $[10^{-12},\; 10^{6}]$ (`[-240.0, +120.0] dBFS`). Non-finite inputs are rejected upstream by Tier 3 preflight (§8).
+   - Inputs to `fast_exp2(y)` are clamped finite `double` values in $[-40.0,\; 0.0]$ (covering `[-240.0, 0.0] dB` gain reduction via $y = G_{\text{env}} \cdot \frac{\log_2(10)}{20}$).
+2. **IEEE-754 `double` Decomposition & Reconstruction:**
+   - **`fast_log2(double x)`:**
+     1. Clamp `x = std::clamp(x, 1e-12, 1e6)`.
+     2. Bit-cast `u = std::bit_cast<std::uint64_t>(x)`. Since `x` is finite normal positive, extract unbiased exponent $e = \text{int}((u \gg 52) \ \& \ 0x7\text{FFU}) - 1023$.
+     3. Reconstruct normalized mantissa $m \in [1.0, 2.0)$ via `m = std::bit_cast<double>((u & 0x000FFFFFFFFFFFFFULL) | 0x3FF0000000000000ULL)`.
+     4. Evaluate $P_{\log_2}(m)$ via **Horner's method** (`c6 * m + c5`, etc.) and return `static_cast<double>(e) + P_log2(m)`.
+     5. Detector level: $L_{\text{in}} = 20.0 \cdot \log_{10}(2) \cdot \text{fast\_log2}(x_{\text{clamped}})$ (`20.0 * 0.30102999566398119521 * fast_log2(x)`).
+   - **`fast_exp2(double y)`:**
+     1. Clamp `y = std::clamp(y, -40.0, 0.0)`.
+     2. Decompose `k = static_cast<std::int64_t>(std::floor(y))` (so $k \in [-40, 0]$) and fractional part $f = y - \text{static\_cast<double>}(k) \in [0.0, 1.0)$.
+     3. Evaluate $P_{\exp_2}(f)$ via **Horner's method** on $[0.0, 1.0)$.
+     4. Construct $2^k$ directly in IEEE-754 `double`: `scale = std::bit_cast<double>(static_cast<std::uint64_t>(k + 1023) << 52)` (exact normal power of 2 for all $k \in [-40, 0]$).
+     5. Return `scale * P_exp2(f)`.
+     6. Linear GR gain: $10^{G_{\text{env}}/20} = \text{fast\_exp2}(G_{\text{env}} \cdot (\log_2(10) / 20.0))$ (`0.16609640474436811739`).
+3. **Complete Degree-6 Polynomial Coefficients (`double`, Horner evaluation order):**
+   - **`fast_log2` ($P_{\log_2}(m) = \sum_{j=0}^{6} c_j m^j$, $m \in [1, 2)$):**
+     - `c0 = -3.02915153887888877e+00`
+     - `c1 =  6.06687145146394347e+00`
+     - `c2 = -5.26168250767231260e+00`
+     - `c3 =  3.21280028704711507e+00`
+     - `c4 = -1.22929100629904831e+00`
+     - `c5 =  2.65024292521427396e-01`
+     - `c6 = -2.45685347435136391e-02`
+     - Horner form: `((((((c6 * m + c5) * m + c4) * m + c3) * m + c2) * m + c1) * m + c0)`
+   - **`fast_exp2` ($P_{\exp_2}(f) = \sum_{j=0}^{6} d_j f^j$, $f \in [0, 1)$):**
+     - `d0 =  1.00000000253074517e+00`
+     - `d1 =  6.93146932758870626e-01`
+     - `d2 =  2.40230454412262512e-01`
+     - `d3 =  5.54806301968877244e-02`
+     - `d4 =  9.68418630999384571e-03`
+     - `d5 =  1.23913318375007387e-03`
+     - `d6 =  2.18657847762545145e-04`
+     - Horner form: `((((((d6 * f + d5) * f + d4) * f + d3) * f + d2) * f + d1) * f + d0)`
+4. **Numerical Error Metrics & Acceptance Thresholds:**
+   - **Reference functions:** `std::log10(x)` and `std::pow(10.0, g_db / 20.0)` in `double`.
+   - **Metric:** Absolute error in dB:
+     - `err_log_db = |20.0 * log10(2) * fast_log2(x) - 20.0 * std::log10(x)|` (measured max `1.471e-5 dB`, acceptance threshold **`< 1.0e-4 dB`**).
+     - `err_exp_db = |20.0 * std::log10(fast_exp2(g_db * log2(10)/20) / std::pow(10.0, g_db / 20.0))|` (measured max `2.198e-8 dB`, relative linear error `2.531e-9`, acceptance threshold **`< 1.0e-4 dB`**).
 - **Performance caveat:** No claim of real-time deadline compliance is made until measured in the standalone Release benchmark (§11).
 
 ---
@@ -255,7 +294,9 @@ All validation executes **unconditionally off-RT** (even when `enabled == false`
 - **Active DSP Tolerances (single-build analytic verification; not claimed bit-identical across different algorithms or compilers):**
   - `EQ-01`–`EQ-06`: Analytic magnitude response within `±0.2 dB` (`±0.3 dB` 4-band cascade).
   - `EQ-07`–`EQ-12`: Stereo isolation, `0`-ULP bypass, validation (incl. `slope` `[0.1, 2.0]`), denormal flush, reset, extreme corner (`20 Hz, Q=18, +24 dB`) stability.
-  - `CMP-01`–`CMP-13`: Static transfer curve (`±0.1 dB`), threshold/ratio/soft-knee continuity, step attack/release (`±1` sample), stereo-link (`1e-6`), makeup gain (`1e-5`), silence (`0.0F` safe), `0`-ULP bypass, validation, denormal flush, reset, and **`CMP-13` fast `log2`/`exp2` vs. `std::log10`/`std::pow` (`< 1e-4 dB` over `10,000` points)**.
+  - `CMP-01`–`CMP-13`: Static transfer curve (`±0.1 dB`), threshold/ratio/soft-knee continuity, step attack/release (`±1` sample), stereo-link (`1e-6`), makeup gain (`1e-5`), silence (`0.0F` safe), `0`-ULP bypass, validation, denormal flush, reset, and **`CMP-13` reproducible polynomial verification**:
+    - **`fast_log2` sweep:** `10,001` deterministic log-spaced points `x_i = std::pow(10.0, -12.0 + 18.0 * i / 10000.0)` for `i = 0 .. 10000` (exact endpoints `1e-12`, `1.0`, `1e6`, plus `nextafter` around `1.0` and `2.0`), computing `max_i |20.0 * log10(2) * fast_log2(x_i) - 20.0 * std::log10(x_i)| < 1.0e-4 dB`.
+    - **`fast_exp2` sweep:** `10,001` deterministic uniform points `g_i = -240.0 + 240.0 * i / 10000.0` for `i = 0 .. 10000` (exact endpoints `-240.0`, `-12.0`, `0.0`, plus integer boundaries `-6.0205999...` / `y = -1.0`), computing `max_i |20.0 * std::log10(fast_exp2(g_i * log2(10)/20) / std::pow(10.0, g_i / 20.0))| < 1.0e-4 dB`.
 - **Integration & Atomic Rejection (`INT-01`–`INT-09`):**
   - `INT-01`–`INT-03`: Bus isolation, Master EQ/Comp, full `SVF → EQ → Comp → Gain → Pan → Master EQ → Master Comp` chain.
   - `INT-04`: Block-partition invariance (`64, 128, 512` frames match `0` ULP within same build).
@@ -285,7 +326,7 @@ All validation executes **unconditionally off-RT** (even when `enabled == false`
 ## 13. Explicit Design Decisions & Rationale
 
 1. **Dedicated `slope` (`[0.1, 2.0]`, default `1.0`) for EQ shelves (`R4`):** Prevents `Q`/`slope` ambiguity.
-2. **Fast IEEE-754 `log2`/`exp2` polynomial in Compressor (`R2`):** `< 1e-4 dB` error, `0 B` LUT, branch-free.
+2. **Fast IEEE-754 `log2`/`exp2` degree-6 Chebyshev polynomials in Compressor (`R2`):** `< 1e-4 dB` error (`1.471e-5 dB` / `2.198e-8 dB`), `0 B` LUT, branch-free (proposed contract pending `CMP-13` and benchmark verification).
 3. **3-tier atomic validation with bounded input pre-scan (`R3`):** Guarantees zero partial mutation on invalid state or non-finite scratch input.
 4. **Explicit `InvalidConfig` when `BusMixerConfig::enabled == false` and master DSP is enabled (`R1`, `R5`):** Never silently ignores enabled master DSP while preserving `BusMixerConfig::enabled == false` legacy fast-path semantics.
 
