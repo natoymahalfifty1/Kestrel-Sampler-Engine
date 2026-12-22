@@ -525,13 +525,38 @@ void test_bus_and_master_eq_integration_and_partition() {
         }
     }
 
-    // Master-only EQ (INT-09): empty buses + master_eq enabled
-    OfflineRenderConfig master_only{};
-    master_only.bus_config.enabled = true;
+    // Master-only EQ (INT-09): empty buses + master_eq enabled vs baseline disabled
+    OfflineRenderConfig master_base{};
+    master_base.bus_config.enabled = true;
+    const OfflineRenderResult r_master_base = render_midi_to_buffer(m, bank, midi, master_base);
+    require(r_master_base.ok(), "INT-09 master baseline render failed");
+
+    OfflineRenderConfig master_only = master_base;
     master_only.bus_config.master_eq.enabled = true;
     master_only.bus_config.master_eq.bands[0] = EqBandConfig{true, EqBandType::Peaking, 1000.0F, 6.0F, 1.0F, 1.0F};
-    const OfflineRenderResult r_master = render_midi_to_buffer(m, bank, midi, master_only);
-    require(r_master.ok(), "INT-09 master-only EQ render failed");
+    const OfflineRenderResult r_master_eq = render_midi_to_buffer(m, bank, midi, master_only);
+    require(r_master_eq.ok(), "INT-09 master-only EQ render failed");
+    require(r_master_eq.buffer->frame_count() >= r_master_base.buffer->frame_count(),
+            "INT-09 master EQ frame count must be >= baseline (EQ tail)");
+
+    const std::size_t common_frames = r_master_base.buffer->frame_count();
+    double base_sq = 0.0;
+    double eq_sq = 0.0;
+    float max_abs_diff = 0.0F;
+    for (std::size_t ch = 0U; ch < 2U; ++ch) {
+        const float* pb = r_master_base.buffer->channel_data(ch);
+        const float* pe = r_master_eq.buffer->channel_data(ch);
+        for (std::size_t i = 0U; i < common_frames; ++i) {
+            base_sq += static_cast<double>(pb[i]) * static_cast<double>(pb[i]);
+            eq_sq += static_cast<double>(pe[i]) * static_cast<double>(pe[i]);
+            max_abs_diff = std::max(max_abs_diff, std::abs(pe[i] - pb[i]));
+        }
+    }
+    const double base_rms = std::sqrt(base_sq / static_cast<double>(common_frames * 2U));
+    const double eq_rms = std::sqrt(eq_sq / static_cast<double>(common_frames * 2U));
+    const double gain_diff_db = 20.0 * std::log10(eq_rms / std::max(base_rms, 1e-12));
+    require(max_abs_diff > 0.05F, "INT-09 master EQ produced no measurable sample difference");
+    require(gain_diff_db > 3.0, "INT-09 master +6 dB 1 kHz EQ boost not applied");
 }
 
 void test_rt_zero_alloc_and_atomic_rejection() {
@@ -539,6 +564,8 @@ void test_rt_zero_alloc_and_atomic_rejection() {
     BusMixerConfig cfg{};
     cfg.enabled = true;
     cfg.buses = m.buses;
+    cfg.group_filters.push_back(GroupFilterSetting{"g1", StaticFilterConfig{true, FilterMode::LowPass, 2000.0F, 0.70710677F}});
+    cfg.buses[0].filter = StaticFilterConfig{true, FilterMode::HighPass, 120.0F, 0.70710677F};
     cfg.buses[0].eq.enabled = true;
     cfg.buses[0].eq.bands[0] = EqBandConfig{true, EqBandType::Peaking, 1000.0F, 6.0F, 2.0F, 1.0F};
     cfg.buses[1].muted = true;
@@ -558,8 +585,10 @@ void test_rt_zero_alloc_and_atomic_rejection() {
     std::vector<float> out_l(64U, 0.25F);
     std::vector<float> out_r(64U, -0.25F);
 
-    // Zero-allocation RT check (INT-05)
+    // Zero-allocation RT check (INT-05) and prime all SVF + EQ states to non-zero finite values
     for (std::size_t f = 0U; f < 64U; ++f) {
+        state.group_left[f] = 0.15F;
+        state.group_right[f] = -0.15F;
         state.bus_left[f] = 0.1F;
         state.bus_right[f] = -0.1F;
     }
@@ -568,39 +597,88 @@ void test_rt_zero_alloc_and_atomic_rejection() {
         const BusMixerErrorCode err = mix_and_process_buses(plan, state, out_l, out_r);
         require(err == BusMixerErrorCode::None, "RT mix_and_process_buses failed");
         const bool tail = has_pending_mixer_tail(plan, state);
-        require(tail, "expected pending EQ tail");
+        require(tail, "expected pending SVF/EQ tail");
     }
     require(g_allocation_count.load(std::memory_order_relaxed) == 0U, "RT allocation detected");
 
-    // Atomic rejection on NaN in bus_left (INT-06)
-    const auto snap_out_l = snapshot_bytes(out_l);
-    const auto snap_out_r = snapshot_bytes(out_r);
-    const auto snap_bus_eq = snapshot_bytes(state.bus_eq_states);
-    const auto snap_master_eq = snapshot_bytes(state.master_eq_state);
+    auto verify_atomic_rejection = [&](const char* case_name, auto&& corrupt_fn, auto&& restore_fn) {
+        corrupt_fn();
+        const auto snap_group_l = snapshot_bytes(state.group_left);
+        const auto snap_group_r = snapshot_bytes(state.group_right);
+        const auto snap_bus_l = snapshot_bytes(state.bus_left);
+        const auto snap_bus_r = snapshot_bytes(state.bus_right);
+        const auto snap_out_l = snapshot_bytes(out_l);
+        const auto snap_out_r = snapshot_bytes(out_r);
+        const auto snap_group_svf = snapshot_bytes(state.group_states);
+        const auto snap_bus_svf = snapshot_bytes(state.bus_states);
+        const auto snap_bus_eq = snapshot_bytes(state.bus_eq_states);
+        const auto snap_master_eq = snapshot_bytes(state.master_eq_state);
 
-    state.bus_left[10U] = std::numeric_limits<float>::quiet_NaN();
-    {
-        ScopedNoAllocations guard;
-        const BusMixerErrorCode err = mix_and_process_buses(plan, state, out_l, out_r);
-        require(err == BusMixerErrorCode::NonFiniteOutput, "expected NonFiniteOutput on NaN input");
-    }
-    require(g_allocation_count.load(std::memory_order_relaxed) == 0U, "RT allocation on error");
-    require(bytes_equal(out_l, snap_out_l) && bytes_equal(out_r, snap_out_r),
-            "INT-06 output buffers mutated on rejection");
-    require(bytes_equal(state.bus_eq_states, snap_bus_eq) &&
-            bytes_equal(state.master_eq_state, snap_master_eq),
-            "INT-06 EQ state mutated on rejection");
+        {
+            ScopedNoAllocations guard;
+            const BusMixerErrorCode err = mix_and_process_buses(plan, state, out_l, out_r);
+            require(err == BusMixerErrorCode::NonFiniteOutput, case_name);
+        }
+        require(g_allocation_count.load(std::memory_order_relaxed) == 0U,
+                "INT-06 RT allocation on error");
+        require(bytes_equal(state.group_left, snap_group_l) &&
+                bytes_equal(state.group_right, snap_group_r) &&
+                bytes_equal(state.bus_left, snap_bus_l) &&
+                bytes_equal(state.bus_right, snap_bus_r) &&
+                bytes_equal(out_l, snap_out_l) &&
+                bytes_equal(out_r, snap_out_r) &&
+                bytes_equal(state.group_states, snap_group_svf) &&
+                bytes_equal(state.bus_states, snap_bus_svf) &&
+                bytes_equal(state.bus_eq_states, snap_bus_eq) &&
+                bytes_equal(state.master_eq_state, snap_master_eq),
+                case_name);
+        restore_fn();
+    };
 
-    // Atomic rejection on NaN inside master_eq_state
-    state.bus_left[10U] = 0.1F;
-    state.master_eq_state[0].bands[0].ch[0].s1 = std::numeric_limits<double>::quiet_NaN();
-    const auto snap_master_nan = snapshot_bytes(state.master_eq_state);
-    require(mix_and_process_buses(plan, state, out_l, out_r) == BusMixerErrorCode::NonFiniteOutput,
-            "expected NonFiniteOutput on NaN master_eq_state");
-    require(bytes_equal(out_l, snap_out_l) && bytes_equal(out_r, snap_out_r) &&
-            bytes_equal(state.bus_eq_states, snap_bus_eq) &&
-            bytes_equal(state.master_eq_state, snap_master_nan),
-            "INT-06 state/output mutated on master_eq_state NaN");
+    const float nan_f = std::numeric_limits<float>::quiet_NaN();
+    const double nan_d = std::numeric_limits<double>::quiet_NaN();
+
+    // 1. Non-finite group_left input
+    const float saved_gl = state.group_left[10U];
+    verify_atomic_rejection(
+        "INT-06 group_left NaN",
+        [&]() { state.group_left[10U] = nan_f; },
+        [&]() { state.group_left[10U] = saved_gl; });
+
+    // 2. Non-finite bus_left input
+    const float saved_bl = state.bus_left[10U];
+    verify_atomic_rejection(
+        "INT-06 bus_left NaN",
+        [&]() { state.bus_left[10U] = nan_f; },
+        [&]() { state.bus_left[10U] = saved_bl; });
+
+    // 3. Non-finite group_states
+    const StereoFilterState saved_gs = state.group_states[0];
+    verify_atomic_rejection(
+        "INT-06 group_states NaN",
+        [&]() { state.group_states[0].ch[0].ic1eq = nan_f; },
+        [&]() { state.group_states[0] = saved_gs; });
+
+    // 4. Non-finite bus_states
+    const StereoFilterState saved_bs = state.bus_states[0];
+    verify_atomic_rejection(
+        "INT-06 bus_states NaN",
+        [&]() { state.bus_states[0].ch[1].ic2eq = nan_f; },
+        [&]() { state.bus_states[0] = saved_bs; });
+
+    // 5. Non-finite bus_eq_states
+    const StereoEqState saved_beq = state.bus_eq_states[0];
+    verify_atomic_rejection(
+        "INT-06 bus_eq_states NaN",
+        [&]() { state.bus_eq_states[0].bands[0].ch[0].s1 = nan_d; },
+        [&]() { state.bus_eq_states[0] = saved_beq; });
+
+    // 6. Non-finite master_eq_state
+    const StereoEqState saved_meq = state.master_eq_state[0];
+    verify_atomic_rejection(
+        "INT-06 master_eq_state NaN",
+        [&]() { state.master_eq_state[0].bands[0].ch[0].s1 = nan_d; },
+        [&]() { state.master_eq_state[0] = saved_meq; });
 }
 
 void test_eq_tail_lifecycle() {
