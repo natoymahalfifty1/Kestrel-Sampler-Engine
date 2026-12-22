@@ -1,6 +1,6 @@
 # KSE-006 DSP-005 — Parametric EQ & Dynamics Compressor Design Plan
 
-**Status:** `DESIGN ONLY — Revision R5 (USER DESIGN DECISIONS RECORDED)`  
+**Status:** `DESIGN ONLY — Revision R6 (INDEPENDENT REVIEW REMEDIATION)`  
 **Repository:** `natoymahalfifty1/Kestrel-Sampler-Engine`  
 **Branch:** `design/kse-006-dsp-005-eq-compressor`  
 **Verified Base Commit (`origin/main`):** `4538088c4d90c3249afc03cab7ec4ac9581ab1bd` (merged PR #26, `DSP-004`, post-merge CI run #111 `50818691647` `completed/success`)  
@@ -17,7 +17,8 @@
 | **R2** | 2026-12-22 | **`R2-Poly`** (upgraded `fast_log2`/`fast_exp2` from degree-5 to degree-6 Chebyshev polynomials after numerical check showed degree-5 `log2` error `9.943e-5 dB` had insufficient margin; specified exact 17-digit `double` coefficients, Horner evaluation order, IEEE-754 bit decomposition/reconstruction, boundary handling, error metrics, and reproducible `CMP-13` protocol; marked as proposed contract pending implementation tests and Release benchmarks). | Superseded by R3 |
 | **R3** | 2026-12-22 | **`R3-Mem`** (replaced `std::optional` master state ambiguity with explicit off-RT `std::vector` ownership inside `BusMixerState`, distinguishing `0 B` dynamic heap payload when disabled from `96 B`–`128 B` inline `std::vector` container headers and `1,224 B` worst-case dynamic payload; scoped `branch-free` strictly to the Horner polynomial evaluation kernel; clarified that `1.471e-5 dB` / `2.198e-8 dB` are sampled verification results rather than a continuous-domain proof). | Superseded by R4 |
 | **R4** | 2026-12-22 | **`R4-Shelf`** (derived exact coupled Cookbook shelf radicand validity condition $(A + 1/A)(1/S - 1) + 2 \ge 0$ and $S_{\max}(\pm 24\text{ dB}) \approx 1.89595284$; selected coupled off-RT validation retaining `gain_db ∈ [-24, +24]` and `slope ∈ [0.1, 2.0]`; required finite generated `BiquadCoefficients`; added §10 shelf boundary tests). | Superseded by R5 |
-| **R5** | 2026-12-22 | **User Design Decisions Recorded** (accepted peak-only stereo-linked detector `max(\|L\|, \|R\|)` excluding RMS; accepted API-only configuration excluding manifest JSON parsing from DSP-005; accepted two-stage implementation split into `DSP-005a` Parametric EQ and `DSP-005b` Dynamics Compressor; resolved §14 open questions; updated §4.1, §13, §14, §15). | **Design decisions accepted — ready for final review** |
+| **R5** | 2026-12-22 | **User Design Decisions Recorded** (accepted peak-only stereo-linked detector `max(\|L\|, \|R\|)` excluding RMS; accepted API-only configuration excluding manifest JSON parsing from DSP-005; accepted two-stage implementation split into `DSP-005a` Parametric EQ and `DSP-005b` Dynamics Compressor; resolved §14 open questions; updated §4.1, §13, §14, §15). | Superseded by R6 |
+| **R6** | 2026-12-22 | **`R6-01`–`R6-03`** (reconciled unambiguous API ownership across `BusDefinition`, `BusMixerConfig`, and `OfflineRenderConfig::bus_config` in §5.3/§6/§13/§15; prevented silent bypass of enabled per-bus EQ/Compressor in `manifest.buses`/`config.buses` when `BusMixerConfig::enabled == false`; cleanly separated `DSP-005a` EQ-only and `DSP-005b` Compressor/combined acceptance gates in §10/§15). | **Ready for final review** |
 
 ---
 
@@ -199,26 +200,35 @@ Routed Path (use_legacy_fast_path == false):
   Allocated once off-RT inside `allocate_bus_mixer_state()` with overflow-checked multiplication/addition against `kMaxMixerScratchBytes = 16 MiB` (`MemoryBudgetExceeded` / `bad_alloc` mapped to `RenderErrorCode::MemoryBudgetExceeded` off-RT), immutable in size during render, and freed when `BusMixerState` is destroyed.
 - **Tail detection integration:** `has_pending_mixer_tail(plan, state)` returns `true` if any enabled non-muted bus SVF, enabled group SVF targeting a non-muted bus, enabled non-muted bus EQ band, **or enabled master EQ band** has non-zero state (`s1 != 0 || s2 != 0`). Compressor `env_db` never extends tail on zero input.
 
-### 5.3 Configuration Semantics & Non-Silent Master DSP (`R1`, `R5`)
-- `BusMixerConfig` holds `enabled`, `buses`, `group_filters`, `master_eq`, and `master_compressor`.
-- **Rule when `BusMixerConfig::enabled == false`:**
-  - If `!master_eq.enabled && !master_compressor.enabled`: `use_legacy_fast_path = true` (`0`-ULP legacy path, ignores `manifest.buses`/`output_bus`).
-  - If `master_eq.enabled || master_compressor.enabled`: `build_bus_routing_plan()` **rejects off-RT with `BusMixerErrorCode::InvalidConfig`** (`"master DSP requires BusMixerConfig::enabled == true"`). Enabled master DSP is **never silently ignored**.
+### 5.3 API Ownership, Data Flow & Configuration Semantics (`R1`, `R5`, `R6-01`, `R6-02`)
+- **Unambiguous API Ownership (`R6-01`):**
+  - **Per-bus DSP settings** belong to `BusDefinition` (`include/kestrel/instrument_manifest.hpp`): `eq` (`ParametricEqConfig`, added in `DSP-005a`) and `compressor` (`CompressorConfig`, added in `DSP-005b`). Both default-initialize to disabled; manifest JSON parsing (`parse_instrument_manifest_json()`) is unchanged (API-only configuration).
+  - **Master DSP settings** belong to `BusMixerConfig` (`include/kestrel/bus_mixer.hpp`): `master_eq` (`ParametricEqConfig`, added in `DSP-005a`) and `master_compressor` (`CompressorConfig`, added in `DSP-005b`).
+  - **`OfflineRenderConfig`** (`include/kestrel/offline_renderer.hpp`) exposes all bus and master DSP settings exclusively through its existing `bus_config` member (`config.bus_config.master_eq`, `config.bus_config.master_compressor`, and `config.bus_config.buses[i].eq` / `.compressor`). No duplicate top-level master DSP fields are added to `OfflineRenderConfig`.
+- **Data Flow (`build_bus_routing_plan` → `BusRoutingPlan` → `mix_and_process_buses`):**
+  - `build_bus_routing_plan(manifest, config)` reads `config.master_eq` / `config.master_compressor` from `BusMixerConfig` and per-bus `eq` / `compressor` from `config.buses` or `manifest.buses` (preserving DSP-004 precedence: `config.buses` > `manifest.buses` > synthesized `"bus_1"`), validates all parameters off-RT, precomputes `ResolvedParametricEq` / `ResolvedCompressorConfig`, and stores per-bus resolved configs in `BusRoutingPlan::buses[b]` and master resolved configs in `BusRoutingPlan::master_eq` / `BusRoutingPlan::master_compressor` (plus `any_bus_eq_enabled` / `any_bus_comp_enabled` flags).
+- **Rule when `BusMixerConfig::enabled == false` (`R6-02`):**
+  - *DSP-004 baseline note:* Currently `build_bus_routing_plan()` returns `use_legacy_fast_path = true` immediately when `!config.enabled`. Under `DSP-005`, enabled per-bus or master DSP must **never** be silently ignored.
+  - **Validation order when `config.enabled == false`:**
+    1. Check master DSP: if `config.master_eq.enabled || config.master_compressor.enabled`, reject off-RT with `BusMixerErrorCode::InvalidConfig`.
+    2. Check per-bus DSP across **both** `manifest.buses` and `config.buses`: if any bus in `manifest.buses` or `config.buses` has `eq.enabled || compressor.enabled`, reject off-RT with `BusMixerErrorCode::InvalidConfig`.
+    3. Only when **no** master DSP and **no** per-bus EQ/Compressor is enabled does `build_bus_routing_plan()` return `use_legacy_fast_path = true` with `BusMixerErrorCode::None`, preserving exact `DSP-004` legacy fast-path behavior and its `0`-ULP guarantee.
 - **Rule when `BusMixerConfig::enabled == true`:**
   - Existing API precedence (`config.buses` > `manifest.buses` > synthesized `"bus_1"`) is preserved unchanged.
   - **Master-only DSP:** Leaving `buses` and `group_filters` empty with `master_eq.enabled || master_compressor.enabled` synthesizes neutral `"bus_1"` and sets `use_legacy_fast_path = false`, routing audio through `"bus_1"` → `Master EQ` → `Master Compressor`.
-  - **Legacy fast-path eligibility:** `use_legacy_fast_path == true` iff `config.enabled == false` (with master DSP disabled) OR (`config.enabled == true` AND all 8 DSP-004 neutral conditions hold AND `!any_bus_eq_enabled && !any_bus_comp_enabled && !master_eq.enabled && !master_compressor.enabled`).
+  - **Legacy fast-path eligibility:** `use_legacy_fast_path == true` iff (`config.enabled == false` AND no per-bus or master DSP is enabled) OR (`config.enabled == true` AND all 8 DSP-004 neutral conditions hold AND `!any_bus_eq_enabled && !any_bus_comp_enabled && !master_eq.enabled && !master_compressor.enabled`).
 
 ---
 
 ## 6. API & Configuration Proposal
 
-### Acyclic Header DAG
+### Acyclic Header DAG (`R6-01`)
 ```text
-filter_svf.hpp ──► instrument_manifest.hpp ──┬──► bus_mixer.hpp ──► offline_renderer.hpp
-dsp_eq.hpp ──────────────────────────────────┤
-dsp_compressor.hpp ──────────────────────────┘
+filter_svf.hpp ──────┐
+dsp_eq.hpp ──────────┼──► instrument_manifest.hpp ──► bus_mixer.hpp ──► offline_renderer.hpp
+dsp_compressor.hpp ──┘
 ```
+*(In `DSP-005a`, only `dsp_eq.hpp` is added; `dsp_compressor.hpp` is added in `DSP-005b`. Neither `dsp_eq.hpp` nor `dsp_compressor.hpp` includes `instrument_manifest.hpp` or `bus_mixer.hpp`.)*
 
 ### Proposed Types (`include/kestrel/dsp_eq.hpp`)
 ```cpp
@@ -262,7 +272,36 @@ struct CompressorConfig final {
     float makeup_gain_db{0.0F};   // [-24.0F, 24.0F]
 };
 ```
-*(Plus `ResolvedCompressorConfig`, `CompressorState { double env_db{0.0}; }`, and `fast_log2`/`fast_exp2` internal helpers.)*
+### Proposed Bus, Mixer & Renderer Ownership Additions (`R6-01`)
+```cpp
+// In include/kestrel/instrument_manifest.hpp (BusDefinition):
+struct BusDefinition final {
+    std::string id;
+    float gain_db{0.0F};
+    float pan{0.0F};
+    bool muted{false};
+    StaticFilterConfig filter{};
+    ParametricEqConfig eq{};          // added in DSP-005a (default disabled)
+    CompressorConfig compressor{};    // added in DSP-005b (default disabled)
+};
+
+// In include/kestrel/bus_mixer.hpp (BusMixerConfig, ResolvedBusConfig, BusRoutingPlan):
+struct BusMixerConfig final {
+    bool enabled{false};
+    std::vector<BusDefinition> buses;
+    std::vector<GroupFilterSetting> group_filters;
+    ParametricEqConfig master_eq{};          // added in DSP-005a (default disabled)
+    CompressorConfig master_compressor{};    // added in DSP-005b (default disabled)
+};
+// ResolvedBusConfig gains `ResolvedParametricEq eq{}` (DSP-005a) and `ResolvedCompressorConfig compressor{}` (DSP-005b).
+// BusRoutingPlan gains `any_bus_eq_enabled`, `master_eq` (DSP-005a), and `any_bus_comp_enabled`, `master_compressor` (DSP-005b).
+
+// In include/kestrel/offline_renderer.hpp (OfflineRenderConfig):
+// Exposes master_eq and master_compressor exclusively via existing `bus_config`:
+//   config.bus_config.master_eq
+//   config.bus_config.master_compressor
+// No duplicate master DSP fields on OfflineRenderConfig.
+```
 
 ---
 
@@ -330,15 +369,20 @@ All validation executes **unconditionally off-RT** (even when `enabled == false`
   - `CMP-01`–`CMP-13`: Static transfer curve (`±0.1 dB`), threshold/ratio/soft-knee continuity, step attack/release (`±1` sample), stereo-link (`1e-6`), makeup gain (`1e-5`), silence (`0.0F` safe), `0`-ULP bypass, validation, denormal flush, reset, and **`CMP-13` reproducible polynomial verification**:
     - **`fast_log2` sweep:** `10,001` deterministic log-spaced points `x_i = std::pow(10.0, -12.0 + 18.0 * i / 10000.0)` for `i = 0 .. 10000` (exact endpoints `1e-12`, `1.0`, `1e6`, plus `nextafter` around `1.0` and `2.0`), computing `max_i |20.0 * log10(2) * fast_log2(x_i) - 20.0 * std::log10(x_i)| < 1.0e-4 dB`.
     - **`fast_exp2` sweep:** `10,001` deterministic uniform points `g_i = -240.0 + 240.0 * i / 10000.0` for `i = 0 .. 10000` (exact endpoints `-240.0`, `-12.0`, `0.0`, plus integer boundaries `-6.0205999...` / `y = -1.0`), computing `max_i |20.0 * std::log10(fast_exp2(g_i * log2(10)/20) / std::pow(10.0, g_i / 20.0))| < 1.0e-4 dB`.
-- **Integration & Atomic Rejection (`INT-01`–`INT-09`):**
-  - `INT-01`–`INT-03`: Bus isolation, Master EQ/Comp, full `SVF → EQ → Comp → Gain → Pan → Master EQ → Master Comp` chain.
+- **Integration & Atomic Rejection (`INT-EQ-*` in `DSP-005a`, full `INT-01`–`INT-10` in `DSP-005b`):**
+  - `INT-01`–`INT-03`: Bus isolation, Master EQ/Comp, full `SVF → EQ → Comp → Gain → Pan → Master EQ → Master Comp` chain (`DSP-005a` verifies `SVF → EQ → Gain → Pan → Master EQ` without compressor).
   - `INT-04`: Block-partition invariance (`64, 128, 512` frames match `0` ULP within same build).
   - `INT-05`: `ScopedNoAllocations` (`0` RT allocations).
-  - `INT-06`: **Atomic rejection tests** (`snapshot_bytes`/`bytes_equal`) proving `group_left/right`, `bus_left/right`, `out_left/right`, and all SVF/EQ/Comp states remain bit-for-bit unchanged on non-finite input or state rejection.
-  - `INT-07`: High-Q EQ tail continuation + `max_tail_frames`; muted bus exclusion.
-  - `INT-08`: Golden reference preservation (`24` WAVs, `972BB8234068145467753852DA158278AEFCBF9BE286DAACEFB275AFF0E0A721`).
-  - `INT-09`: **Master-only DSP integration** (`BusMixerConfig::enabled = true`, default `"bus_1"`, `master_eq`/`master_compressor` enabled) + `BusMixerConfig::enabled == false` with enabled master DSP rejected as `InvalidConfig`.
-- **Extended Listening (`LC-1`–`LC-5`, off-CTest, `48 kHz` stereo float32, `≥ 4.0 s`, `-18.0 dBFS` RMS / `-1.0 dBFS` peak ceiling):** EQ A/B, HPF+LowShelf A/B, 6-second step-transient compressor (`-24 → -6 → -24 dBFS`), soft-vs-hard knee, full Bus+Master mix A/B.
+  - `INT-06`: **Atomic rejection tests** (`snapshot_bytes`/`bytes_equal`) proving `group_left/right`, `bus_left/right`, `out_left/right`, and all active SVF/EQ/Comp states remain bit-for-bit unchanged on non-finite input or state rejection (`DSP-005a` covers SVF + EQ states; `DSP-005b` covers SVF + EQ + Compressor states).
+  - `INT-07`: High-Q EQ tail continuation (`DSP-005a`) and combined EQ + Compressor release tail (`DSP-005b`) + `max_tail_frames`; muted bus exclusion.
+  - `INT-08`: Golden reference preservation (`24` WAVs, `972BB8234068145467753852DA158278AEFCBF9BE286DAACEFB275AFF0E0A721`) and `DSP-004` regression preservation.
+  - `INT-09`: **Master-only DSP integration** (`BusMixerConfig::enabled = true`, default `"bus_1"`, `master_eq` in `DSP-005a` / `master_eq` + `master_compressor` in `DSP-005b`).
+  - `INT-10` (**`R6-02` Disabled-`BusMixerConfig` Rejection & Legacy Preservation**):
+    - `BusMixerConfig::enabled == false` with active per-bus EQ in `manifest.buses` or `config.buses` → `BusMixerErrorCode::InvalidConfig` (`DSP-005a` & `DSP-005b`).
+    - `BusMixerConfig::enabled == false` with active per-bus Compressor in `manifest.buses` or `config.buses` → `BusMixerErrorCode::InvalidConfig` (`DSP-005b`).
+    - `BusMixerConfig::enabled == false` with active `master_eq` (`DSP-005a` & `DSP-005b`) or `master_compressor` (`DSP-005b`) → `BusMixerErrorCode::InvalidConfig`.
+    - `BusMixerConfig::enabled == false` with all per-bus and master DSP disabled → `use_legacy_fast_path == true` and `0`-ULP match against `DSP-004` legacy output.
+- **Extended Listening (`LC-1`–`LC-5`, off-CTest, `48 kHz` stereo float32, `≥ 4.0 s`, `-18.0 dBFS` RMS / `-1.0 dBFS` peak ceiling):** `LC-1` Bus EQ A/B & `LC-2` Master HPF+LowShelf A/B (`DSP-005a`); `LC-3` 6-second step-transient compressor (`-24 → -6 → -24 dBFS`), `LC-4` soft-vs-hard knee, and `LC-5` full Bus+Master EQ+Comp mix A/B (`DSP-005b`).
 
 ---
 
@@ -361,9 +405,9 @@ All validation executes **unconditionally off-RT** (even when `enabled == false`
 1. **Dedicated `slope` (`[0.1, 2.0]`, default `1.0`) for EQ shelves (`R4`):** Prevents `Q`/`slope` ambiguity.
 2. **Fast IEEE-754 `log2`/`exp2` degree-6 Chebyshev polynomials in Compressor (`R2`):** `< 1e-4 dB` acceptance threshold (`1.471e-5 dB` / `2.198e-8 dB` sampled verification results), `0 B` LUT, **branch-free Horner polynomial evaluation kernel** (clamping/flooring outside the kernel may use conditional moves or branches depending on compiler/ISA; proposed contract pending `CMP-13` and benchmark verification).
 3. **3-tier atomic validation with bounded input pre-scan (`R3`):** Guarantees zero partial mutation on invalid state or non-finite scratch input.
-4. **Explicit `InvalidConfig` when `BusMixerConfig::enabled == false` and master DSP is enabled (`R1`, `R5`):** Never silently ignores enabled master DSP while preserving `BusMixerConfig::enabled == false` legacy fast-path semantics.
+4. **Explicit `InvalidConfig` when `BusMixerConfig::enabled == false` and any per-bus or master DSP is enabled (`R1`, `R5`, `R6-02`):** Never silently ignores enabled per-bus EQ/Compressor (in `manifest.buses` or `config.buses`) or enabled master DSP, while preserving `BusMixerConfig::enabled == false` legacy fast-path `0`-ULP semantics when no DSP is enabled.
 5. **Compressor detector: Peak-only (`max(|L|, |R|)`), stereo-linked (`R5` — accepted):** Provides clean transient control with minimal per-sample cost and zero RMS ring-buffer/window state. RMS detection, RMS modes, and RMS-specific state are excluded from `DSP-005`.
-6. **Configuration interface: API-only (`R5` — accepted):** EQ and Compressor settings are configured exclusively through C++ API structures (`BusMixerConfig`, `BusDefinition`, `OfflineRenderConfig`). Optional manifest JSON parsing in `instrument_manifest.cpp` is excluded from `DSP-005` and deferred to a separate future milestone.
+6. **Configuration interface: API-only & unambiguous ownership (`R5` — accepted, `R6-01`):** Per-bus EQ/Compressor belong to `BusDefinition`, master EQ/Compressor belong to `BusMixerConfig`, and `OfflineRenderConfig` exposes them solely through `config.bus_config` (no duplicate top-level master fields). Optional manifest JSON parsing in `instrument_manifest.cpp` is excluded from `DSP-005` and deferred to a separate future milestone.
 7. **Two-stage implementation split (`DSP-005a` then `DSP-005b`) (`R5` — accepted):** Implementing `DSP-005a` (Parametric EQ) followed by `DSP-005b` (Dynamics Compressor + full chain integration) keeps each PR focused, independently testable, and easier to review and benchmark.
 
 ---
@@ -380,33 +424,34 @@ All validation executes **unconditionally off-RT** (even when `enabled == false`
 
 ## 15. Proposed Implementation Milestones & Acceptance Gates
 
-### Stage 1: `DSP-005a` — Parametric EQ (Bus EQ + Master EQ)
-- **Scope:**
+### Stage 1: `DSP-005a` — Parametric EQ (Bus EQ + Master EQ Only)
+- **Scope (`R6-01`, `R6-03`):**
   - `include/kestrel/dsp_eq.hpp` and `src/dsp_eq.cpp` (4-band stereo parametric EQ with `DF2T` biquad topology, Audio EQ Cookbook coefficients, coupled shelf validity, and off-RT coefficient generation).
-  - API-only configuration fields on `BusDefinition` (Bus EQ) and `OfflineRenderConfig` (Master EQ), with no manifest JSON changes.
-  - Bus EQ integration (`SVF -> EQ -> Gain -> Pan`) and Master EQ integration (`Master Sum -> Master EQ`), including 3-tier atomic validation, bounded non-finite pre-scan, `BusMixerConfig::enabled == false` + enabled Master EQ `InvalidConfig` guard, and tail detection.
+  - API-only ownership: `BusDefinition::eq` (`ParametricEqConfig`) and `BusMixerConfig::master_eq` (`ParametricEqConfig`), exposed via `OfflineRenderConfig::bus_config` with no duplicate top-level `OfflineRenderConfig` fields and no manifest JSON parser changes.
+  - Bus EQ integration (`SVF -> EQ -> Gain -> Pan`) and Master EQ integration (`Master Sum -> Master EQ`), including 3-tier atomic validation, bounded non-finite pre-scan, `BusMixerConfig::enabled == false` + enabled per-bus/master EQ `InvalidConfig` guard, and EQ tail detection.
+  - **Explicit exclusion:** **No** Compressor implementation, Compressor headers/fields, or Compressor-dependent acceptance requirements in `DSP-005a`.
 - **Dependencies & Sequencing:**
   - Builds directly on merged `DSP-004` (`main`). Must be completed, verified, and merged before `DSP-005b` begins.
-- **Verification & Acceptance Gates:**
-  - `EQ-01`–`EQ-12` unit and boundary tests (bypass bit-exactness, bell/shelf frequency responses, coupled shelf `gain_db`/`slope` validation, non-finite rejection, zero-allocation RT check).
-  - EQ bus/master integration, tail-ringing, and atomic no-mutation tests.
-  - Standalone header compilation checks (`dsp_eq.hpp`, `bus_mixer.hpp`, `offline_renderer.hpp`).
+- **Verification & Acceptance Gates (`R6-03`):**
+  - `EQ-01`–`EQ-12` EQ-only unit and boundary tests (bypass bit-exactness, bell/shelf frequency responses, coupled shelf `gain_db`/`slope` validation, non-finite rejection, zero-allocation RT check).
+  - EQ-only integration subset: Bus EQ integration, Master EQ integration (`INT-09` EQ), EQ state & tail continuation (`INT-07` EQ), EQ atomic rejection (`INT-06` EQ), zero-allocation RT check (`INT-05` EQ), and `BusMixerConfig::enabled == false` per-bus/master EQ rejection + no-DSP `0`-ULP legacy preservation (`INT-10` EQ).
+  - Standalone header compilation checks (`dsp_eq.hpp`, `instrument_manifest.hpp`, `bus_mixer.hpp`, `offline_renderer.hpp`).
   - Clean MSVC, GCC, and Clang Release builds and full CTest pass.
-  - Existing KSE-005 golden WAV SHA-256 hash preservation (`972BB8234068145467753852DA158278AEFCBF9BE286DAACEFB275AFF0E0A721`).
+  - Existing `DSP-004` and KSE-005 golden WAV SHA-256 hash preservation (`972BB8234068145467753852DA158278AEFCBF9BE286DAACEFB275AFF0E0A721`).
   - EQ listening fixtures (`LC-1` Bus EQ, `LC-2` Master EQ).
 
-### Stage 2: `DSP-005b` — Dynamics Compressor (Bus Compressor + Master Compressor)
-- **Scope:**
+### Stage 2: `DSP-005b` — Dynamics Compressor (Bus Compressor + Master Compressor & Full Chain)
+- **Scope (`R6-01`, `R6-03`):**
   - `include/kestrel/dsp_compressor.hpp` and `src/dsp_compressor.cpp` (peak-only stereo-linked `max(|L|, |R|)` detector, decoupled attack/release envelope, soft-knee gain computer, degree-6 Chebyshev `fast_log2`/`fast_exp2` kernels, and off-RT parameter validation; no RMS mode or state).
-  - API-only configuration fields on `BusDefinition` (Bus Compressor) and `OfflineRenderConfig` (Master Compressor), completing the full `DSP-005` signal chain: `SVF -> EQ -> Compressor -> Gain -> Pan` per bus, and `Master EQ -> Master Compressor` on master.
-  - Full compressor preflight validation, bounded non-finite pre-scan, and release-tail detection.
+  - API-only ownership: `BusDefinition::compressor` (`CompressorConfig`) and `BusMixerConfig::master_compressor` (`CompressorConfig`), exposed via `OfflineRenderConfig::bus_config`, completing the full `DSP-005` signal chain: `SVF -> EQ -> Compressor -> Gain -> Pan` per bus, and `Master EQ -> Master Compressor` on master.
+  - Full compressor preflight validation, `BusMixerConfig::enabled == false` + enabled per-bus/master Compressor `InvalidConfig` guard, bounded non-finite pre-scan, and release-tail detection.
 - **Dependencies & Sequencing:**
-  - Depends on merged `DSP-005a` (`Parametric EQ`) and `DSP-004` bus/master infrastructure.
-- **Verification & Acceptance Gates:**
-  - `CMP-01`–`CMP-13` unit and accuracy tests (bypass bit-exactness, threshold/ratio/knee static curves, attack/release ballistics, stereo-linked peak detection, `fast_log2`/`fast_exp2` `< 1e-4 dB` accuracy, zero-allocation RT check).
-  - Full `INT-01`–`INT-09` combined EQ + Compressor bus/master integration, ordering, tail, and atomic no-mutation tests.
-  - Standalone header compilation checks (`dsp_compressor.hpp`, `bus_mixer.hpp`, `offline_renderer.hpp`).
+  - **Depends on merged and formally accepted `DSP-005a` (`Parametric EQ`)** and `DSP-004` bus/master infrastructure.
+- **Verification & Acceptance Gates (`R6-03`):**
+  - `CMP-01`–`CMP-13` Compressor-only unit and accuracy tests (bypass bit-exactness, threshold/ratio/knee static curves, attack/release ballistics, stereo-linked peak detection, `fast_log2`/`fast_exp2` `< 1e-4 dB` accuracy, zero-allocation RT check).
+  - Full combined `INT-01`–`INT-10` EQ + Compressor Bus/Master integration, ordering, tail, atomic no-mutation, zero-allocation, and disabled-`BusMixerConfig` rejection tests.
+  - Standalone header compilation checks (`dsp_compressor.hpp`, `instrument_manifest.hpp`, `bus_mixer.hpp`, `offline_renderer.hpp`).
   - Clean MSVC, GCC, and Clang Release builds and full CTest pass.
-  - Existing KSE-005 golden WAV SHA-256 hash preservation (`972BB8234068145467753852DA158278AEFCBF9BE286DAACEFB275AFF0E0A721`).
-  - Standalone Release benchmark (including max-configuration EQ + Compressor sweep).
-  - Full `LC-1`–`LC-5` listening fixtures (completing `LC-3` Bus Compressor, `LC-4` Master Compressor, and `LC-5` Combined EQ + Compressor).
+  - Existing `DSP-004` and KSE-005 golden WAV SHA-256 hash preservation (`972BB8234068145467753852DA158278AEFCBF9BE286DAACEFB275AFF0E0A721`).
+  - Standalone Release performance benchmark (including max-configuration EQ + Compressor sweep).
+  - Full listening fixtures (`LC-1`–`LC-5`, completing `LC-3` Bus Compressor, `LC-4` Master Compressor, and `LC-5` Combined EQ + Compressor).
