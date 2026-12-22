@@ -1,6 +1,6 @@
 # KSE-006 DSP-005 — Parametric EQ & Dynamics Compressor Design Plan
 
-**Status:** `DESIGN ONLY — Revision R3 (PROPOSED FOR INDEPENDENT REVIEW)`  
+**Status:** `DESIGN ONLY — Revision R4 (PROPOSED FOR INDEPENDENT REVIEW)`  
 **Repository:** `natoymahalfifty1/Kestrel-Sampler-Engine`  
 **Branch:** `design/kse-006-dsp-005-eq-compressor`  
 **Verified Base Commit (`origin/main`):** `4538088c4d90c3249afc03cab7ec4ac9581ab1bd` (merged PR #26, `DSP-004`, post-merge CI run #111 `50818691647` `completed/success`)  
@@ -15,7 +15,8 @@
 | **R0** | 2026-12-21 | Initial DSP-005 Parametric EQ & Dynamics Compressor design plan. | Superseded by R1 |
 | **R1** | 2026-12-21 | **`R1`** (master DSP location, state ownership, preflight, tail, error guarantees, non-silent `BusMixerConfig::enabled == false` rule); **`R2`** (fast bounded `log2`/`exp2` compressor math, domain, error `< 1e-4 dB`, reference test); **`R3`** (3-tier atomic error handling + bounded input pre-scan); **`R4`** (dedicated EQ shelf `slope` parameter); **`R5`** (`BusMixerConfig::enabled`, master-only activation, fast-path eligibility, precedence); **`R6`** (0-ULP bypass vs. active tolerances, atomic rejection, master-only & max-config benchmark). | Superseded by R2 |
 | **R2** | 2026-12-22 | **`R2-Poly`** (upgraded `fast_log2`/`fast_exp2` from degree-5 to degree-6 Chebyshev polynomials after numerical check showed degree-5 `log2` error `9.943e-5 dB` had insufficient margin; specified exact 17-digit `double` coefficients, Horner evaluation order, IEEE-754 bit decomposition/reconstruction, boundary handling, error metrics, and reproducible `CMP-13` protocol; marked as proposed contract pending implementation tests and Release benchmarks). | Superseded by R3 |
-| **R3** | 2026-12-22 | **`R3-Mem`** (replaced `std::optional` master state ambiguity with explicit off-RT `std::vector` ownership inside `BusMixerState`, distinguishing `0 B` dynamic heap payload when disabled from `96 B`–`128 B` inline `std::vector` container headers and `1,224 B` worst-case dynamic payload; scoped `branch-free` strictly to the Horner polynomial evaluation kernel; clarified that `1.471e-5 dB` / `2.198e-8 dB` are sampled verification results rather than a continuous-domain proof). | **Proposed for independent review** |
+| **R3** | 2026-12-22 | **`R3-Mem`** (replaced `std::optional` master state ambiguity with explicit off-RT `std::vector` ownership inside `BusMixerState`, distinguishing `0 B` dynamic heap payload when disabled from `96 B`–`128 B` inline `std::vector` container headers and `1,224 B` worst-case dynamic payload; scoped `branch-free` strictly to the Horner polynomial evaluation kernel; clarified that `1.471e-5 dB` / `2.198e-8 dB` are sampled verification results rather than a continuous-domain proof). | Superseded by R4 |
+| **R4** | 2026-12-22 | **`R4-Shelf`** (derived exact coupled Cookbook shelf radicand validity condition $(A + 1/A)(1/S - 1) + 2 \ge 0$ and $S_{\max}(\pm 24\text{ dB}) \approx 1.89595284$; selected coupled off-RT validation retaining `gain_db ∈ [-24, +24]` and `slope ∈ [0.1, 2.0]`; required finite generated `BiquadCoefficients`; added §10 shelf boundary tests). | **Proposed for independent review** |
 
 ---
 
@@ -55,6 +56,16 @@ Let:
 - $A = 10^{G_{\text{dB}} / 40}$
 - $\alpha_Q = \frac{s}{2 Q}$ (used by `Peaking`, `HighPass`, `LowPass`)
 - $\alpha_S = \frac{s}{2} \sqrt{\left(A + \frac{1}{A}\right)\left(\frac{1}{S} - 1\right) + 2}$ (used by `LowShelf`, `HighShelf`, where $S = \text{slope} \in [0.1, 2.0]$, default `1.0F`)
+
+**Coupled Shelf Validity Condition & Policy (`R4-Shelf`):**
+The Cookbook shelf radicand is:
+$$R(A, S) = \left(A + \frac{1}{A}\right)\left(\frac{1}{S} - 1\right) + 2$$
+Since $A = 10^{G_{\text{dB}} / 40} > 0$, $A + 1/A \ge 2$:
+- For $S \le 1.0$: $1/S - 1 \ge 0 \implies R(A, S) \ge 2 > 0$ unconditionally for all `gain_db`.
+- For $S > 1.0$: $R(A, S) \ge 0$ holds **if and only if**:
+  $$S \le S_{\max}(A) = \frac{A + 1/A}{A + 1/A - 2}$$
+  At $G_{\text{dB}} = \pm 24.0\text{ dB}$ ($A = 10^{\pm 0.6} \approx 3.9810717055$, $A + 1/A \approx 4.2322603487$), $S_{\max}(\pm 24\text{ dB}) \approx 1.8959528404$; at $S = 2.0$, $R = -0.1161301743 < 0$, which would produce `NaN`.
+- **Chosen policy:** Retain `gain_db ∈ [-24.0F, +24.0F]` and `slope ∈ [0.1F, 2.0F]` (so moderate boosts/cuts such as `±12 dB` can use `slope = 2.0F`), and enforce the **coupled radicand check** $R(A, S) \ge 0.0$ in `double` precision off-RT for `LowShelf` and `HighShelf` **before** coefficient generation or render-state allocation (rejecting any negative radicand with `InvalidConfig` even when `enabled == false` or `muted == true`). All generated `BiquadCoefficients` (`b0, b1, b2, a1, a2`) **must** also be verified finite (`std::isfinite`) with $a_0 \ne 0$ off-RT.
 
 **Why `slope` is dedicated (`R4`):** For shelf filters, `Q` in peaking/resonant filters represents center-frequency bandwidth, whereas the Cookbook shelf equation is parameterized by shelf slope $S$ ($S = 1.0$ yields the maximally flat Butterworth-like transition without overshoot; $S > 1.0$ adds resonant under/overshoot). Reusing `q` for `S` causes semantic confusion (e.g., `Q = 0.7071` would give $S = 0.7071$ instead of $S = 1.0$). Therefore, `EqBandConfig` exposes a dedicated `float slope{1.0F}` for `LowShelf`/`HighShelf` and `float q{0.70710677F}` for `Peaking`/`HighPass`/`LowPass`. Both fields are validated unconditionally off-RT (even when unused by the selected `EqBandType` or when `enabled == false`).
 
@@ -264,7 +275,8 @@ All validation executes **unconditionally off-RT** (even when `enabled == false`
 | `frequency_hz` | Finite, `[20.0F, 21600.0F]` | `InvalidConfig` |
 | `gain_db` (EQ) | Finite, `[-24.0F, +24.0F]` | `InvalidConfig` |
 | `q` (EQ) | Finite, `[0.1F, 18.0F]` | `InvalidConfig` |
-| `slope` (EQ) | Finite, `[0.1F, 2.0F]` | `InvalidConfig` |
+| `slope` (EQ) | Finite, `[0.1F, 2.0F]`; plus coupled shelf radicand $(A + 1/A)(1/S - 1) + 2 \ge 0$ for `LowShelf`/`HighShelf` | `InvalidConfig` |
+| `BiquadCoefficients` | All normalized `b0, b1, b2, a1, a2` finite (`std::isfinite`) off-RT | `InvalidConfig` |
 | `threshold_db` | Finite, `[-60.0F, 0.0F]` | `InvalidConfig` |
 | `ratio` | Finite, `[1.0F, 100.0F]` | `InvalidConfig` |
 | `attack_ms` | Finite, `[0.05F, 500.0F]` | `InvalidConfig` |
@@ -313,7 +325,7 @@ All validation executes **unconditionally off-RT** (even when `enabled == false`
 - **Bypass `0`-ULP Guarantees:** Disabled EQ bands, disabled `ParametricEqConfig`, disabled `CompressorConfig`, and `use_legacy_fast_path == true` must match un-effected reference output at **0 ULP**.
 - **Active DSP Tolerances (single-build analytic verification; not claimed bit-identical across different algorithms or compilers):**
   - `EQ-01`–`EQ-06`: Analytic magnitude response within `±0.2 dB` (`±0.3 dB` 4-band cascade).
-  - `EQ-07`–`EQ-12`: Stereo isolation, `0`-ULP bypass, validation (incl. `slope` `[0.1, 2.0]`), denormal flush, reset, extreme corner (`20 Hz, Q=18, +24 dB`) stability.
+  - `EQ-07`–`EQ-12`: Stereo isolation, `0`-ULP bypass, validation (incl. `slope` `[0.1, 2.0]`, coupled shelf radicand boundaries: `±24.0 dB` with accepted `slope = 1.8959F` passing and `±24.0 dB` with `slope = 1.8960F` / `2.0F` rejected as `InvalidConfig`, `±12.0 dB` with maximum `slope = 2.0F` accepted, and finite `BiquadCoefficients` assertion), denormal flush, reset, extreme corner (`20 Hz, Q=18, +24 dB`) stability.
   - `CMP-01`–`CMP-13`: Static transfer curve (`±0.1 dB`), threshold/ratio/soft-knee continuity, step attack/release (`±1` sample), stereo-link (`1e-6`), makeup gain (`1e-5`), silence (`0.0F` safe), `0`-ULP bypass, validation, denormal flush, reset, and **`CMP-13` reproducible polynomial verification**:
     - **`fast_log2` sweep:** `10,001` deterministic log-spaced points `x_i = std::pow(10.0, -12.0 + 18.0 * i / 10000.0)` for `i = 0 .. 10000` (exact endpoints `1e-12`, `1.0`, `1e6`, plus `nextafter` around `1.0` and `2.0`), computing `max_i |20.0 * log10(2) * fast_log2(x_i) - 20.0 * std::log10(x_i)| < 1.0e-4 dB`.
     - **`fast_exp2` sweep:** `10,001` deterministic uniform points `g_i = -240.0 + 240.0 * i / 10000.0` for `i = 0 .. 10000` (exact endpoints `-240.0`, `-12.0`, `0.0`, plus integer boundaries `-6.0205999...` / `y = -1.0`), computing `max_i |20.0 * std::log10(fast_exp2(g_i * log2(10)/20) / std::pow(10.0, g_i / 20.0))| < 1.0e-4 dB`.
