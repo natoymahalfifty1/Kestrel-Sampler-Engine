@@ -7,6 +7,7 @@
 #include <string_view>
 #include <vector>
 
+#include "kestrel/dsp_compressor.hpp"
 #include "kestrel/dsp_eq.hpp"
 #include "kestrel/filter_svf.hpp"
 
@@ -102,6 +103,7 @@ struct BusDefinition final {
     bool muted{false};             // session-static mute
     StaticFilterConfig filter{};   // validated unconditionally
     ParametricEqConfig eq{};       // validated unconditionally (API-only)
+    CompressorConfig compressor{}; // validated unconditionally (API-only)
 };
 
 struct InstrumentManifest final {

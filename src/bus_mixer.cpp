@@ -137,12 +137,16 @@ BusMixerErrorCode validate_bus_routing_plan_and_state(
 
     bool computed_any_bus = false;
     bool computed_any_bus_eq = false;
+    bool computed_any_bus_comp = false;
     for (std::size_t b = 0U; b < plan.bus_count; ++b) {
         const ResolvedBusConfig& bus = plan.buses[b];
         if (validate_static_filter_config(bus.filter) != FilterErrorCode::None) {
             return BusMixerErrorCode::InvalidBufferSize;
         }
         if (validate_resolved_eq(bus.eq) != EqErrorCode::None) {
+            return BusMixerErrorCode::InvalidBufferSize;
+        }
+        if (validate_resolved_compressor(bus.compressor) != CompressorErrorCode::None) {
             return BusMixerErrorCode::InvalidBufferSize;
         }
         if (!std::isfinite(bus.linear_gain) ||
@@ -165,12 +169,19 @@ BusMixerErrorCode validate_bus_routing_plan_and_state(
         if (bus.eq.enabled) {
             computed_any_bus_eq = true;
         }
+        if (bus.compressor.enabled) {
+            computed_any_bus_comp = true;
+        }
     }
     if (plan.any_bus_filter_enabled != computed_any_bus ||
-        plan.any_bus_eq_enabled != computed_any_bus_eq) {
+        plan.any_bus_eq_enabled != computed_any_bus_eq ||
+        plan.any_bus_comp_enabled != computed_any_bus_comp) {
         return BusMixerErrorCode::InvalidBufferSize;
     }
     if (validate_resolved_eq(plan.master_eq) != EqErrorCode::None) {
+        return BusMixerErrorCode::InvalidBufferSize;
+    }
+    if (validate_resolved_compressor(plan.master_compressor) != CompressorErrorCode::None) {
         return BusMixerErrorCode::InvalidBufferSize;
     }
 
@@ -210,25 +221,51 @@ BusRoutingPlanResult build_bus_routing_plan(
             BusMixerErrorCode::InvalidConfig,
             "invalid master parametric EQ config");
     }
+    ResolvedCompressorConfig resolved_master_comp{};
+    if (resolve_compressor_config(config.master_compressor, resolved_master_comp) != CompressorErrorCode::None) {
+        return make_plan_error(
+            BusMixerErrorCode::InvalidConfig,
+            "invalid master compressor config");
+    }
 
     if (!config.enabled) {
-        if (config.master_eq.enabled) {
+        if (config.master_eq.enabled || config.master_compressor.enabled) {
             return make_plan_error(
                 BusMixerErrorCode::InvalidConfig,
-                "master EQ requires BusMixerConfig::enabled == true");
+                "master DSP requires BusMixerConfig::enabled == true");
         }
         for (const BusDefinition& bus : manifest.buses) {
-            if (bus.eq.enabled) {
+            if (validate_parametric_eq_config(bus.eq) != EqErrorCode::None) {
                 return make_plan_error(
                     BusMixerErrorCode::InvalidConfig,
-                    "per-bus EQ in manifest.buses requires BusMixerConfig::enabled == true");
+                    "invalid per-bus EQ config in manifest.buses");
+            }
+            if (validate_compressor_config(bus.compressor) != CompressorErrorCode::None) {
+                return make_plan_error(
+                    BusMixerErrorCode::InvalidConfig,
+                    "invalid per-bus compressor config in manifest.buses");
+            }
+            if (bus.eq.enabled || bus.compressor.enabled) {
+                return make_plan_error(
+                    BusMixerErrorCode::InvalidConfig,
+                    "per-bus DSP in manifest.buses requires BusMixerConfig::enabled == true");
             }
         }
         for (const BusDefinition& bus : config.buses) {
-            if (bus.eq.enabled) {
+            if (validate_parametric_eq_config(bus.eq) != EqErrorCode::None) {
                 return make_plan_error(
                     BusMixerErrorCode::InvalidConfig,
-                    "per-bus EQ in config.buses requires BusMixerConfig::enabled == true");
+                    "invalid per-bus EQ config in config.buses");
+            }
+            if (validate_compressor_config(bus.compressor) != CompressorErrorCode::None) {
+                return make_plan_error(
+                    BusMixerErrorCode::InvalidConfig,
+                    "invalid per-bus compressor config in config.buses");
+            }
+            if (bus.eq.enabled || bus.compressor.enabled) {
+                return make_plan_error(
+                    BusMixerErrorCode::InvalidConfig,
+                    "per-bus DSP in config.buses requires BusMixerConfig::enabled == true");
             }
         }
         BusRoutingPlan plan{};
@@ -283,6 +320,7 @@ BusRoutingPlanResult build_bus_routing_plan(
     plan.group_filters.assign(plan.group_count, StaticFilterConfig{});
     plan.buses.reserve(plan.bus_count);
     plan.master_eq = resolved_master_eq;
+    plan.master_compressor = resolved_master_comp;
 
     std::unordered_map<std::string, std::size_t> bus_id_to_index;
     bus_id_to_index.reserve(plan.bus_count);
@@ -323,6 +361,12 @@ BusRoutingPlanResult build_bus_routing_plan(
                 BusMixerErrorCode::InvalidConfig,
                 "invalid bus parametric EQ config");
         }
+        ResolvedCompressorConfig resolved_bus_comp{};
+        if (resolve_compressor_config(src.compressor, resolved_bus_comp) != CompressorErrorCode::None) {
+            return make_plan_error(
+                BusMixerErrorCode::InvalidConfig,
+                "invalid bus compressor config");
+        }
 
         const float linear_gain = static_cast<float>(
             std::pow(10.0, static_cast<double>(src.gain_db) / 20.0));
@@ -341,11 +385,15 @@ BusRoutingPlanResult build_bus_routing_plan(
         resolved.muted = src.muted;
         resolved.filter = src.filter;
         resolved.eq = resolved_bus_eq;
+        resolved.compressor = resolved_bus_comp;
         if (resolved.filter.enabled) {
             plan.any_bus_filter_enabled = true;
         }
         if (resolved.eq.enabled) {
             plan.any_bus_eq_enabled = true;
+        }
+        if (resolved.compressor.enabled) {
+            plan.any_bus_comp_enabled = true;
         }
         plan.buses.push_back(resolved);
     }
@@ -401,7 +449,9 @@ BusRoutingPlanResult build_bus_routing_plan(
         !first_bus.muted &&
         !first_bus.filter.enabled &&
         !first_bus.eq.enabled &&
-        !plan.master_eq.enabled;
+        !first_bus.compressor.enabled &&
+        !plan.master_eq.enabled &&
+        !plan.master_compressor.enabled;
 
     plan.use_legacy_fast_path = neutral_single_bus;
     return BusRoutingPlanResult{std::move(plan), BusMixerError{BusMixerErrorCode::None, ""}};
@@ -467,6 +517,15 @@ BusMixerError allocate_bus_mixer_state(
 
     const std::size_t master_eq_state_bytes = plan.master_eq.enabled ? sizeof(StereoEqState) : 0U;
 
+    std::size_t bus_comp_states_bytes = 0U;
+    if (plan.any_bus_comp_enabled) {
+        if (!detail::checked_mul(plan.bus_count, sizeof(CompressorState), bus_comp_states_bytes)) {
+            return BusMixerError{BusMixerErrorCode::MemoryBudgetExceeded, "bus compressor state size overflow"};
+        }
+    }
+
+    const std::size_t master_comp_state_bytes = plan.master_compressor.enabled ? sizeof(CompressorState) : 0U;
+
     std::size_t total_bytes = 0U;
     if (!checked_add(voice_routing_bytes, bus_buffers_bytes, total_bytes) ||
         !checked_add(total_bytes, group_buffers_bytes, total_bytes) ||
@@ -474,6 +533,8 @@ BusMixerError allocate_bus_mixer_state(
         !checked_add(total_bytes, bus_states_bytes, total_bytes) ||
         !checked_add(total_bytes, bus_eq_states_bytes, total_bytes) ||
         !checked_add(total_bytes, master_eq_state_bytes, total_bytes) ||
+        !checked_add(total_bytes, bus_comp_states_bytes, total_bytes) ||
+        !checked_add(total_bytes, master_comp_state_bytes, total_bytes) ||
         total_bytes > kMaxMixerScratchBytes) {
         return BusMixerError{
             BusMixerErrorCode::MemoryBudgetExceeded,
@@ -497,6 +558,12 @@ BusMixerError allocate_bus_mixer_state(
     }
     if (plan.master_eq.enabled) {
         out_state.master_eq_state.assign(1U, StereoEqState{});
+    }
+    if (plan.any_bus_comp_enabled) {
+        out_state.bus_comp_states.assign(plan.bus_count, CompressorState{});
+    }
+    if (plan.master_compressor.enabled) {
+        out_state.master_comp_state.assign(1U, CompressorState{});
     }
 
     return BusMixerError{BusMixerErrorCode::None, ""};
@@ -526,6 +593,7 @@ BusMixerErrorCode validate_enabled_mixer_filter_states(
 
     bool computed_any_bus = false;
     bool computed_any_bus_eq = false;
+    bool computed_any_bus_comp = false;
     for (std::size_t b = 0U; b < plan.bus_count; ++b) {
         if (plan.buses[b].filter.enabled) {
             computed_any_bus = true;
@@ -533,9 +601,13 @@ BusMixerErrorCode validate_enabled_mixer_filter_states(
         if (plan.buses[b].eq.enabled) {
             computed_any_bus_eq = true;
         }
+        if (plan.buses[b].compressor.enabled) {
+            computed_any_bus_comp = true;
+        }
     }
     if (plan.any_bus_filter_enabled != computed_any_bus ||
-        plan.any_bus_eq_enabled != computed_any_bus_eq) {
+        plan.any_bus_eq_enabled != computed_any_bus_eq ||
+        plan.any_bus_comp_enabled != computed_any_bus_comp) {
         return BusMixerErrorCode::InvalidBufferSize;
     }
 
@@ -581,6 +653,28 @@ BusMixerErrorCode validate_enabled_mixer_filter_states(
             return BusMixerErrorCode::InvalidBufferSize;
         }
         if (!is_finite_stereo_eq_state(state.master_eq_state[0])) {
+            return BusMixerErrorCode::NonFiniteOutput;
+        }
+    }
+
+    if (plan.any_bus_comp_enabled) {
+        if (state.bus_comp_states.size() != plan.bus_count) {
+            return BusMixerErrorCode::InvalidBufferSize;
+        }
+        for (std::size_t b = 0U; b < plan.bus_count; ++b) {
+            if (!plan.buses[b].muted &&
+                plan.buses[b].compressor.enabled &&
+                !is_finite_compressor_state(state.bus_comp_states[b])) {
+                return BusMixerErrorCode::NonFiniteOutput;
+            }
+        }
+    }
+
+    if (plan.master_compressor.enabled) {
+        if (state.master_comp_state.size() != 1U) {
+            return BusMixerErrorCode::InvalidBufferSize;
+        }
+        if (!is_finite_compressor_state(state.master_comp_state[0])) {
             return BusMixerErrorCode::NonFiniteOutput;
         }
     }
@@ -733,6 +827,12 @@ BusMixerErrorCode mix_and_process_buses(
                     return BusMixerErrorCode::NonFiniteOutput;
                 }
             }
+            if (bus.compressor.enabled) {
+                if (process_stereo_compressor_frame(
+                        bl, br, state.bus_comp_states[b], bus.compressor) != CompressorErrorCode::None) {
+                    return BusMixerErrorCode::NonFiniteOutput;
+                }
+            }
 
             const float scaled_l = bl * bus.linear_gain * bus.pan_gain_l;
             const float scaled_r = br * bus.linear_gain * bus.pan_gain_r;
@@ -751,6 +851,19 @@ BusMixerErrorCode mix_and_process_buses(
             float ml = out_left[f];
             float mr = out_right[f];
             if (process_stereo_eq_frame(ml, mr, state.master_eq_state[0], plan.master_eq) != EqErrorCode::None) {
+                return BusMixerErrorCode::NonFiniteOutput;
+            }
+            out_left[f] = ml;
+            out_right[f] = mr;
+        }
+    }
+
+    if (plan.master_compressor.enabled) {
+        for (std::size_t f = 0U; f < frame_count; ++f) {
+            float ml = out_left[f];
+            float mr = out_right[f];
+            if (process_stereo_compressor_frame(
+                    ml, mr, state.master_comp_state[0], plan.master_compressor) != CompressorErrorCode::None) {
                 return BusMixerErrorCode::NonFiniteOutput;
             }
             out_left[f] = ml;

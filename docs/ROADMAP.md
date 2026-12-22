@@ -48,10 +48,13 @@
 - [ ] IMP-011 — Controlled golden reference renders and matched-loudness listening tests (implemented; pending independent review and user listening).
 
 ## KSE-006 — Playback Quality and DSP
-- Interpolation and resampling evaluation.
-- Velocity response and filter modulation.
-- Group/bus/instrument routing.
-- Compressor, EQ and convolution implementation with isolated tests.
+- [x] DSP-001a / DSP-001b — Linear, CubicHermite4, and WindowedSinc32 resampling (merged).
+- [x] DSP-002 — Velocity-to-amplitude curves (merged).
+- [x] DSP-003 — Per-voice State-Variable Filter & modulation (merged).
+- [x] DSP-004 — Group/bus routing and per-group/per-bus SVF (merged).
+- [x] DSP-005a — Per-bus and master 4-band Parametric EQ (merged via PR #28).
+- [ ] DSP-005b — Per-bus and master peak-only Dynamics Compressor (implemented; pending independent review & user listening).
+- Convolution implementation with isolated tests (pending).
 
 ## KSE-007 — Live Windows Host and MIDI
 - WASAPI audio adapter.
