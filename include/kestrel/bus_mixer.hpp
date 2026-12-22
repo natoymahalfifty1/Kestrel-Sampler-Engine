@@ -8,6 +8,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "kestrel/dsp_compressor.hpp"
 #include "kestrel/dsp_eq.hpp"
 #include "kestrel/filter_svf.hpp"
 #include "kestrel/instrument_manifest.hpp"
@@ -48,6 +49,7 @@ struct BusMixerConfig final {
     std::vector<BusDefinition> buses;              // optional override; falls back to manifest.buses -> "bus_1"
     std::vector<GroupFilterSetting> group_filters; // optional per-group static filters
     ParametricEqConfig master_eq{};                // optional master 4-band parametric EQ
+    CompressorConfig master_compressor{};          // optional master dynamics compressor
 };
 
 struct VoiceRoutingState final {
@@ -68,6 +70,7 @@ struct ResolvedBusConfig final {
     bool muted{false};
     StaticFilterConfig filter{};
     ResolvedParametricEq eq{};
+    ResolvedCompressorConfig compressor{};
 };
 
 struct BusRoutingPlan final {
@@ -75,12 +78,14 @@ struct BusRoutingPlan final {
     bool any_group_filter_enabled{false};
     bool any_bus_filter_enabled{false};
     bool any_bus_eq_enabled{false};
+    bool any_bus_comp_enabled{false};
     std::size_t group_count{0U};
     std::size_t bus_count{0U};
     std::vector<std::uint8_t> group_to_bus;          // size = group_count
     std::vector<StaticFilterConfig> group_filters;   // size = group_count
     std::vector<ResolvedBusConfig> buses;            // size = bus_count
     ResolvedParametricEq master_eq{};
+    ResolvedCompressorConfig master_compressor{};
 };
 
 struct BusMixerState final {
@@ -94,6 +99,8 @@ struct BusMixerState final {
     std::vector<StereoFilterState> bus_states;       // size = any_bus_filter ? bus_count : 0
     std::vector<StereoEqState> bus_eq_states;        // size = any_bus_eq_enabled ? bus_count : 0
     std::vector<StereoEqState> master_eq_state;      // size = master_eq.enabled ? 1 : 0
+    std::vector<CompressorState> bus_comp_states;    // size = any_bus_comp_enabled ? bus_count : 0
+    std::vector<CompressorState> master_comp_state;  // size = master_compressor.enabled ? 1 : 0
 };
 
 struct BusRoutingPlanResult final {
