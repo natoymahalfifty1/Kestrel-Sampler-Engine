@@ -1,6 +1,6 @@
 # KSE-006 DSP-005 — Parametric EQ & Dynamics Compressor Design Plan
 
-**Status:** `DESIGN ONLY — Revision R4 (PROPOSED FOR INDEPENDENT REVIEW)`  
+**Status:** `DESIGN ONLY — Revision R5 (USER DESIGN DECISIONS RECORDED)`  
 **Repository:** `natoymahalfifty1/Kestrel-Sampler-Engine`  
 **Branch:** `design/kse-006-dsp-005-eq-compressor`  
 **Verified Base Commit (`origin/main`):** `4538088c4d90c3249afc03cab7ec4ac9581ab1bd` (merged PR #26, `DSP-004`, post-merge CI run #111 `50818691647` `completed/success`)  
@@ -16,7 +16,8 @@
 | **R1** | 2026-12-21 | **`R1`** (master DSP location, state ownership, preflight, tail, error guarantees, non-silent `BusMixerConfig::enabled == false` rule); **`R2`** (fast bounded `log2`/`exp2` compressor math, domain, error `< 1e-4 dB`, reference test); **`R3`** (3-tier atomic error handling + bounded input pre-scan); **`R4`** (dedicated EQ shelf `slope` parameter); **`R5`** (`BusMixerConfig::enabled`, master-only activation, fast-path eligibility, precedence); **`R6`** (0-ULP bypass vs. active tolerances, atomic rejection, master-only & max-config benchmark). | Superseded by R2 |
 | **R2** | 2026-12-22 | **`R2-Poly`** (upgraded `fast_log2`/`fast_exp2` from degree-5 to degree-6 Chebyshev polynomials after numerical check showed degree-5 `log2` error `9.943e-5 dB` had insufficient margin; specified exact 17-digit `double` coefficients, Horner evaluation order, IEEE-754 bit decomposition/reconstruction, boundary handling, error metrics, and reproducible `CMP-13` protocol; marked as proposed contract pending implementation tests and Release benchmarks). | Superseded by R3 |
 | **R3** | 2026-12-22 | **`R3-Mem`** (replaced `std::optional` master state ambiguity with explicit off-RT `std::vector` ownership inside `BusMixerState`, distinguishing `0 B` dynamic heap payload when disabled from `96 B`–`128 B` inline `std::vector` container headers and `1,224 B` worst-case dynamic payload; scoped `branch-free` strictly to the Horner polynomial evaluation kernel; clarified that `1.471e-5 dB` / `2.198e-8 dB` are sampled verification results rather than a continuous-domain proof). | Superseded by R4 |
-| **R4** | 2026-12-22 | **`R4-Shelf`** (derived exact coupled Cookbook shelf radicand validity condition $(A + 1/A)(1/S - 1) + 2 \ge 0$ and $S_{\max}(\pm 24\text{ dB}) \approx 1.89595284$; selected coupled off-RT validation retaining `gain_db ∈ [-24, +24]` and `slope ∈ [0.1, 2.0]`; required finite generated `BiquadCoefficients`; added §10 shelf boundary tests). | **Proposed for independent review** |
+| **R4** | 2026-12-22 | **`R4-Shelf`** (derived exact coupled Cookbook shelf radicand validity condition $(A + 1/A)(1/S - 1) + 2 \ge 0$ and $S_{\max}(\pm 24\text{ dB}) \approx 1.89595284$; selected coupled off-RT validation retaining `gain_db ∈ [-24, +24]` and `slope ∈ [0.1, 2.0]`; required finite generated `BiquadCoefficients`; added §10 shelf boundary tests). | Superseded by R5 |
+| **R5** | 2026-12-22 | **User Design Decisions Recorded** (accepted peak-only stereo-linked detector `max(\|L\|, \|R\|)` excluding RMS; accepted API-only configuration excluding manifest JSON parsing from DSP-005; accepted two-stage implementation split into `DSP-005a` Parametric EQ and `DSP-005b` Dynamics Compressor; resolved §14 open questions; updated §4.1, §13, §14, §15). | **Design decisions accepted — ready for final review** |
 
 ---
 
@@ -101,7 +102,7 @@ s_2  &= \tilde{b}_2 x[n] - \tilde{a}_2 y[n]
 ### 4.1 Stereo-Linked Feed-Forward Topology & Detection
 $$x_{\text{det}}[n] = \max(|x_L[n]|,\; |x_R[n]|), \qquad x_{\text{clamped}}[n] = \text{clamp}(x_{\text{det}}[n],\; 10^{-12},\; 10^{6})$$
 $$L_{\text{in}}[n] = 20 \log_{10}(x_{\text{clamped}}[n]) \in [-240.0,\; +120.0]\text{ dBFS}$$
-*(Peak detection is the recommended default for transient control; optional RMS mode is listed in §14 Question 1.)*
+*(Accepted design decision: Peak-only stereo-linked detection using `max(|L|, |R|)` is used for `DSP-005`. RMS detection, RMS modes, and RMS-specific state are explicitly excluded from `DSP-005`.)*
 
 ### 4.2 Static Transfer Curve with Soft Knee & Ballistics
 With `threshold_db` ($T$), `ratio` ($R \ge 1.0$), `knee_width_db` ($W \ge 0.0$), overshoot $d = L_{\text{in}} - T$, and $S_R = 1.0 - 1.0 / R$:
@@ -361,18 +362,51 @@ All validation executes **unconditionally off-RT** (even when `enabled == false`
 2. **Fast IEEE-754 `log2`/`exp2` degree-6 Chebyshev polynomials in Compressor (`R2`):** `< 1e-4 dB` acceptance threshold (`1.471e-5 dB` / `2.198e-8 dB` sampled verification results), `0 B` LUT, **branch-free Horner polynomial evaluation kernel** (clamping/flooring outside the kernel may use conditional moves or branches depending on compiler/ISA; proposed contract pending `CMP-13` and benchmark verification).
 3. **3-tier atomic validation with bounded input pre-scan (`R3`):** Guarantees zero partial mutation on invalid state or non-finite scratch input.
 4. **Explicit `InvalidConfig` when `BusMixerConfig::enabled == false` and master DSP is enabled (`R1`, `R5`):** Never silently ignores enabled master DSP while preserving `BusMixerConfig::enabled == false` legacy fast-path semantics.
+5. **Compressor detector: Peak-only (`max(|L|, |R|)`), stereo-linked (`R5` — accepted):** Provides clean transient control with minimal per-sample cost and zero RMS ring-buffer/window state. RMS detection, RMS modes, and RMS-specific state are excluded from `DSP-005`.
+6. **Configuration interface: API-only (`R5` — accepted):** EQ and Compressor settings are configured exclusively through C++ API structures (`BusMixerConfig`, `BusDefinition`, `OfflineRenderConfig`). Optional manifest JSON parsing in `instrument_manifest.cpp` is excluded from `DSP-005` and deferred to a separate future milestone.
+7. **Two-stage implementation split (`DSP-005a` then `DSP-005b`) (`R5` — accepted):** Implementing `DSP-005a` (Parametric EQ) followed by `DSP-005b` (Dynamics Compressor + full chain integration) keeps each PR focused, independently testable, and easier to review and benchmark.
 
 ---
 
 ## 14. Unresolved Questions Requiring User Decision
 
-1. **Compressor Detector Mode:** Is `Peak` (`max(|L|, |R|)`) sufficient for `DSP-005`, or should `CompressorConfig` also include an opt-in `DetectorMode::Rms`?
-2. **Manifest JSON Schema:** Should optional `"eq"` and `"compressor"` objects be parsed in `instrument_manifest.cpp` (`schema_version = 1`), or should `DSP-005` be API-only via `BusMixerConfig` / `OfflineRenderConfig` first?
-3. **Implementation Split:** Implement `DSP-005` in two milestones (`DSP-005a` EQ, then `DSP-005b` Compressor + Master Integration) or as one unified `DSP-005` PR?
+**None.** All three previously open design questions (Compressor detector mode, API-only vs. manifest JSON configuration, and two-stage implementation split) have been resolved by formal user design decisions recorded in §13 (Decisions 5–7).
+
+*Deferred future items (explicitly outside `DSP-005` scope):*
+- Optional `"eq"` and `"compressor"` manifest JSON parsing (`instrument_manifest.cpp`) — deferred to a separate future milestone.
+- Live-host parameter smoothing/crossfading — deferred to future live-host control milestones (`DSP-005` targets block-boundary / render-start immutable configuration).
 
 ---
 
 ## 15. Proposed Implementation Milestones & Acceptance Gates
 
-- **Milestone 1 (`DSP-005a` — Parametric EQ):** `dsp_eq.hpp/.cpp`, `EQ-01`–`EQ-12`, standalone header checks, MSVC/GCC/Clang Release CTest.
-- **Milestone 2 (`DSP-005b` — Compressor & Bus/Master Integration):** `dsp_compressor.hpp/.cpp`, `CMP-01`–`CMP-13`, `BusMixer` + `OfflineRenderer` wiring, `INT-01`–`INT-09`, golden hash preservation, standalone benchmark (incl. max config), and `LC-1`–`LC-5` listening fixtures.
+### Stage 1: `DSP-005a` — Parametric EQ (Bus EQ + Master EQ)
+- **Scope:**
+  - `include/kestrel/dsp_eq.hpp` and `src/dsp_eq.cpp` (4-band stereo parametric EQ with `DF2T` biquad topology, Audio EQ Cookbook coefficients, coupled shelf validity, and off-RT coefficient generation).
+  - API-only configuration fields on `BusDefinition` (Bus EQ) and `OfflineRenderConfig` (Master EQ), with no manifest JSON changes.
+  - Bus EQ integration (`SVF -> EQ -> Gain -> Pan`) and Master EQ integration (`Master Sum -> Master EQ`), including 3-tier atomic validation, bounded non-finite pre-scan, `BusMixerConfig::enabled == false` + enabled Master EQ `InvalidConfig` guard, and tail detection.
+- **Dependencies & Sequencing:**
+  - Builds directly on merged `DSP-004` (`main`). Must be completed, verified, and merged before `DSP-005b` begins.
+- **Verification & Acceptance Gates:**
+  - `EQ-01`–`EQ-12` unit and boundary tests (bypass bit-exactness, bell/shelf frequency responses, coupled shelf `gain_db`/`slope` validation, non-finite rejection, zero-allocation RT check).
+  - EQ bus/master integration, tail-ringing, and atomic no-mutation tests.
+  - Standalone header compilation checks (`dsp_eq.hpp`, `bus_mixer.hpp`, `offline_renderer.hpp`).
+  - Clean MSVC, GCC, and Clang Release builds and full CTest pass.
+  - Existing KSE-005 golden WAV SHA-256 hash preservation (`972BB8234068145467753852DA158278AEFCBF9BE286DAACEFB275AFF0E0A721`).
+  - EQ listening fixtures (`LC-1` Bus EQ, `LC-2` Master EQ).
+
+### Stage 2: `DSP-005b` — Dynamics Compressor (Bus Compressor + Master Compressor)
+- **Scope:**
+  - `include/kestrel/dsp_compressor.hpp` and `src/dsp_compressor.cpp` (peak-only stereo-linked `max(|L|, |R|)` detector, decoupled attack/release envelope, soft-knee gain computer, degree-6 Chebyshev `fast_log2`/`fast_exp2` kernels, and off-RT parameter validation; no RMS mode or state).
+  - API-only configuration fields on `BusDefinition` (Bus Compressor) and `OfflineRenderConfig` (Master Compressor), completing the full `DSP-005` signal chain: `SVF -> EQ -> Compressor -> Gain -> Pan` per bus, and `Master EQ -> Master Compressor` on master.
+  - Full compressor preflight validation, bounded non-finite pre-scan, and release-tail detection.
+- **Dependencies & Sequencing:**
+  - Depends on merged `DSP-005a` (`Parametric EQ`) and `DSP-004` bus/master infrastructure.
+- **Verification & Acceptance Gates:**
+  - `CMP-01`–`CMP-13` unit and accuracy tests (bypass bit-exactness, threshold/ratio/knee static curves, attack/release ballistics, stereo-linked peak detection, `fast_log2`/`fast_exp2` `< 1e-4 dB` accuracy, zero-allocation RT check).
+  - Full `INT-01`–`INT-09` combined EQ + Compressor bus/master integration, ordering, tail, and atomic no-mutation tests.
+  - Standalone header compilation checks (`dsp_compressor.hpp`, `bus_mixer.hpp`, `offline_renderer.hpp`).
+  - Clean MSVC, GCC, and Clang Release builds and full CTest pass.
+  - Existing KSE-005 golden WAV SHA-256 hash preservation (`972BB8234068145467753852DA158278AEFCBF9BE286DAACEFB275AFF0E0A721`).
+  - Standalone Release benchmark (including max-configuration EQ + Compressor sweep).
+  - Full `LC-1`–`LC-5` listening fixtures (completing `LC-3` Bus Compressor, `LC-4` Master Compressor, and `LC-5` Combined EQ + Compressor).
