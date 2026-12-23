@@ -895,6 +895,13 @@ bool has_pending_mixer_tail(
         return true;
     }
 
+    for (std::size_t a = 0U; a < plan.aux_bus_count; ++a) {
+        const ResolvedBusConfig& aux = plan.aux_buses[a];
+        if (aux.muted) continue;
+        if (aux.filter.enabled && is_non_zero_stereo_state(state.aux_states[a])) return true;
+        if (aux.eq.enabled && is_non_zero_stereo_eq_state(state.aux_eq_states[a], aux.eq)) return true;
+    }
+
     return false;
 }
 
@@ -913,8 +920,6 @@ BusMixerErrorCode mix_and_process_buses(
     if (preflight != BusMixerErrorCode::None) {
         return preflight;
     }
-    if (plan.requires_aux_processing) return BusMixerErrorCode::AuxProcessingUnavailable;
-
     // Tier 3 bounded input-buffer finiteness preflight before clearing outputs or mutating state.
     if (plan.any_group_filter_enabled) {
         for (std::size_t g = 0U; g < plan.group_count; ++g) {
@@ -942,6 +947,8 @@ BusMixerErrorCode mix_and_process_buses(
 
     std::fill_n(out_left.data(), frame_count, 0.0F);
     std::fill_n(out_right.data(), frame_count, 0.0F);
+    std::fill(state.aux_left.begin(), state.aux_left.end(), 0.0F);
+    std::fill(state.aux_right.begin(), state.aux_right.end(), 0.0F);
 
     if (plan.any_group_filter_enabled) {
         for (std::size_t g = 0U; g < plan.group_count; ++g) {
@@ -1007,11 +1014,63 @@ BusMixerErrorCode mix_and_process_buses(
 
             const float scaled_l = bl * bus.linear_gain * bus.pan_gain_l;
             const float scaled_r = br * bus.linear_gain * bus.pan_gain_r;
+
+            // Sends copy post-insert audio. Iterate declaration order inside the
+            // ascending source-bus loop to make accumulation reproducible.
+            for (std::size_t send_index = 0U; send_index < plan.sends.size(); ++send_index) {
+                const ResolvedAuxSend& send = plan.sends[send_index];
+                if (!send.enabled || static_cast<std::size_t>(send.source_bus_index) != b) continue;
+                const std::size_t aux_offset = static_cast<std::size_t>(send.aux_bus_index) * state.block_size;
+                const float tap_l = send.tap_point == SendTapPoint::PreFader ? bl : scaled_l;
+                const float tap_r = send.tap_point == SendTapPoint::PreFader ? br : scaled_r;
+                const float send_l = tap_l * send.linear_gain;
+                const float send_r = tap_r * send.linear_gain;
+                const float aux_sum_l = state.aux_left[aux_offset + f] + send_l;
+                const float aux_sum_r = state.aux_right[aux_offset + f] + send_r;
+                if (!std::isfinite(send_l) || !std::isfinite(send_r) ||
+                    !std::isfinite(aux_sum_l) || !std::isfinite(aux_sum_r)) {
+                    return BusMixerErrorCode::NonFiniteOutput;
+                }
+                state.aux_left[aux_offset + f] = aux_sum_l;
+                state.aux_right[aux_offset + f] = aux_sum_r;
+            }
+
             const float sum_l = out_left[f] + scaled_l;
             const float sum_r = out_right[f] + scaled_r;
             if (!std::isfinite(sum_l) || !std::isfinite(sum_r)) {
                 return BusMixerErrorCode::NonFiniteOutput;
             }
+            out_left[f] = sum_l;
+            out_right[f] = sum_r;
+        }
+    }
+
+    // Process and add returns in declaration order after all direct source sums.
+    for (std::size_t a = 0U; a < plan.aux_bus_count; ++a) {
+        const ResolvedBusConfig& aux = plan.aux_buses[a];
+        if (aux.muted) continue; // Static mute: exact silence and frozen DSP state.
+        const std::size_t aux_offset = a * state.block_size;
+        for (std::size_t f = 0U; f < frame_count; ++f) {
+            float al = state.aux_left[aux_offset + f];
+            float ar = state.aux_right[aux_offset + f];
+            if (!std::isfinite(al) || !std::isfinite(ar)) return BusMixerErrorCode::NonFiniteOutput;
+            if (aux.filter.enabled) {
+                const BusMixerErrorCode svf_err = process_stereo_static_svf_frame(al, ar, state.aux_states[a], aux.filter);
+                if (svf_err != BusMixerErrorCode::None) return svf_err;
+            }
+            if (aux.eq.enabled && process_stereo_eq_frame(al, ar, state.aux_eq_states[a], aux.eq) != EqErrorCode::None) {
+                return BusMixerErrorCode::NonFiniteOutput;
+            }
+            if (aux.compressor.enabled &&
+                process_stereo_compressor_frame(al, ar, state.aux_comp_states[a], aux.compressor) != CompressorErrorCode::None) {
+                return BusMixerErrorCode::NonFiniteOutput;
+            }
+            const float returned_l = al * aux.linear_gain * aux.pan_gain_l;
+            const float returned_r = ar * aux.linear_gain * aux.pan_gain_r;
+            const float sum_l = out_left[f] + returned_l;
+            const float sum_r = out_right[f] + returned_r;
+            if (!std::isfinite(returned_l) || !std::isfinite(returned_r) ||
+                !std::isfinite(sum_l) || !std::isfinite(sum_r)) return BusMixerErrorCode::NonFiniteOutput;
             out_left[f] = sum_l;
             out_right[f] = sum_r;
         }

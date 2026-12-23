@@ -56,6 +56,7 @@
 - [x] DSP-005b — Per-bus and master peak-only Dynamics Compressor (merged and accepted via PR #29).
 - [ ] DSP-006 IMP-001 — Auxiliary routing API, resolved plan representation, and off-RT validation (implemented; pending independent review; aux audio execution deferred to subsequent IMP tasks).
 - [ ] DSP-006 IMP-002 — Auxiliary scratch/state allocation, 16 MiB accounting, candidate-state commit, and RT preflight (implemented; pending independent review; send accumulation and aux processing remain deferred).
+- [ ] DSP-006 IMP-003 — Deterministic pre/post-fader send accumulation, auxiliary return DSP, master integration, and aux tail handling (implemented; pending independent review; no convolution/reverb or live plan publication).
 - Convolution implementation with isolated tests (pending).
 
 ## KSE-007 — Live Windows Host and MIDI
