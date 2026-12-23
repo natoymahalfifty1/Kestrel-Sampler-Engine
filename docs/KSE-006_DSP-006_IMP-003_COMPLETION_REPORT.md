@@ -22,7 +22,7 @@
 
 ## Real-time and failure behavior
 
-The complete plan/state preflight remains before output clearing, aux scratch clearing, or DSP state mutation. It checks routing counts, all send indices and uniqueness, `requires_aux_processing`, stage flags, exact scratch/state lengths, resolved DSP parameters, and active DSP state finiteness. A malformed later send therefore rejects before any valid earlier send is accumulated. Processing uses only bounded bus/send loops and preallocated vectors; no strings, locks, atomics, graph traversal, or allocation were added to RT.
+The complete plan/state preflight remains before output clearing, aux scratch clearing, or DSP state mutation. It checks routing counts, all send indices and uniqueness, `requires_aux_processing`, stage flags, exact scratch/state lengths, resolved DSP parameters, and active DSP state finiteness. `render_active_voices_routed()` invokes that validation before clearing source/group scratch or advancing voice envelopes. The independent-review follow-up adds an active-voice test that runs a valid plan with multiple sends and returns through rendering and mixing, then corrupts a later send and verifies the voice snapshot/envelope, cursors, routing state, voice filter state, scratch buffers, and envelope output remain unchanged. Offline invalid-route propagation is also checked to leave both output and report absent. Processing uses only bounded bus/send loops and preallocated vectors; no strings, locks, atomics, graph traversal, or allocation were added to RT.
 
 Once sample processing begins, non-finite samples or arithmetic can fail after earlier frames/stages have changed state. This is the established processing-time failure boundary; no rollback is promised. Offline render reports failure rather than successful output. Live callback policy and live routing publication remain out of scope.
 
@@ -31,6 +31,7 @@ Once sample processing begins, non-finite samples or arithmetic can fail after e
 - Pre/post tap placement, source insert tap timing, source mute, direct-path once-only behavior, multiple sources/returns, deterministic accumulation order, stereo isolation, and repeated bitwise render.
 - Aux SVF/EQ/compressor, return gain/pan, master EQ/compressor order, active-path scale-aware comparison, zero allocation, and block partition invariance.
 - Muted return exact silence and DSP state freeze; aux SVF/EQ tail detection, compressor exclusion, muted tail exclusion, and offline `max_tail_frames` cap.
+- Active-voice valid auxiliary render plus mix; malformed later-send preflight with complete engine/cursor/filter/routing/scratch/output no-mutation assertions; offline invalid-route error propagation without output/report success.
 - Existing DSP-004/005, golden, offline, EQ, compressor, and IMP-002 allocation/preflight regression tests.
 
 ## Verification
@@ -47,7 +48,7 @@ cmake --build build-imp002-clang-clean --parallel 4
 ctest --test-dir build-imp002-clang-clean --output-on-failure # 21/21 passed
 ```
 
-GCC 15.2.0 and Clang 21.1.8 Release builds completed successfully, and each CTest run passed **21/21**. Windows MSVC was not available in the environment. GitHub Actions **Kestrel CI run #130** for pull request commit `0710485a2219fd973b011cc6d6c34cab1f258c5c` completed with `success`; no `push` event run was returned.
+GCC 15.2.0 and Clang 21.1.8 Release builds completed successfully after the review-follow-up tests, and each full CTest run passed **21/21**. Windows MSVC was not available in the environment. The follow-up commit and its hosted CI result will be recorded after push.
 
 ## Remaining limitations
 

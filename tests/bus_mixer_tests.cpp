@@ -1473,6 +1473,14 @@ void test_dsp006_imp003_send_and_aux_processing() {
     require(render_offline(tail_manifest, tail_bank, tail_sequence, offline_cfg, muted_tail_output, muted_tail_report).code ==
                 kestrel::RenderErrorCode::None && muted_tail_report.tail_frames == 0U,
             "IMP-003 muted aux return must not extend offline tail");
+
+    auto invalid_offline_cfg = offline_cfg;
+    invalid_offline_cfg.bus_config.aux_sends[0].destination_aux_id = "missing-return";
+    const auto failed_offline = kestrel::render_midi_to_buffer(
+        tail_manifest, tail_bank, tail_sequence, invalid_offline_cfg);
+    require(failed_offline.error.code != kestrel::RenderErrorCode::None &&
+            !failed_offline.buffer.has_value() && !failed_offline.report.has_value(),
+            "IMP-003 offline renderer must propagate routing errors without successful output");
 }
 
 void test_bus20_legacy_v1_compat() {
@@ -1741,6 +1749,81 @@ void test_bus34_routed_preflight_validation() {
                 engine, bank, cursors, env, valid_plan, st, 16U,
                 kestrel::InterpolationMode::Linear, nullptr, {}, vfs, vfc) == kestrel::PlaybackErrorCode::None,
             "BUS-34 prime failed");
+
+    // Active auxiliary routes must pass render preflight and the complete mixer
+    // pipeline. Corrupting a later send must reject before touching any engine,
+    // cursor, voice routing/filter state, scratch, or envelope output.
+    auto active_aux_cfg = cfg;
+    active_aux_cfg.aux_buses = {
+        kestrel::AuxBusDefinition{kestrel::BusDefinition{"aux_a"}},
+        kestrel::AuxBusDefinition{kestrel::BusDefinition{"aux_b"}},
+    };
+    active_aux_cfg.aux_sends = {
+        {"send-a0", "bus_1", "aux_a", 0.0F, kestrel::SendTapPoint::PreFader, true},
+        {"send-a1", "bus_1", "aux_b", -3.0F, kestrel::SendTapPoint::PostFader, true},
+        {"send-b0", "bus_2", "aux_a", -6.0F, kestrel::SendTapPoint::PreFader, true},
+    };
+    const auto active_aux_plan_result = kestrel::build_bus_routing_plan(m, active_aux_cfg);
+    require(active_aux_plan_result.ok(), "BUS-34 active aux plan failed");
+    const kestrel::BusRoutingPlan active_aux_plan = *active_aux_plan_result.plan;
+    kestrel::BusMixerState active_aux_state{};
+    require(kestrel::allocate_bus_mixer_state(active_aux_plan, 2U, 16U, active_aux_state).code ==
+                kestrel::BusMixerErrorCode::None,
+            "BUS-34 active aux allocation failed");
+    std::vector<kestrel::SampleCursor> active_aux_cursors(2U);
+    std::vector<kestrel::VoiceFilterState> active_aux_filters(2U);
+    std::vector<float> active_aux_env(16U, -9.0F);
+    require(kestrel::render_active_voices_routed(
+                engine, bank, active_aux_cursors, active_aux_env, active_aux_plan, active_aux_state, 16U,
+                kestrel::InterpolationMode::Linear, nullptr, {}, active_aux_filters, vfc) ==
+                kestrel::PlaybackErrorCode::None,
+            "BUS-34 valid active aux render preflight failed");
+    std::array<float, 16U> active_aux_left{}, active_aux_right{};
+    require(kestrel::mix_and_process_buses(
+                active_aux_plan, active_aux_state, active_aux_left, active_aux_right) ==
+                kestrel::BusMixerErrorCode::None,
+            "BUS-34 valid active aux mixer failed");
+    require(std::any_of(active_aux_state.aux_left.begin(), active_aux_state.aux_left.end(),
+                        [](const float x) { return x != 0.0F; }) &&
+            std::any_of(active_aux_state.aux_right.begin(), active_aux_state.aux_right.end(),
+                        [](const float x) { return x != 0.0F; }),
+            "BUS-34 active sends to multiple returns produced no stereo return signal");
+
+    const auto active_voice_before = engine.voice_snapshot_at_slot(0U);
+    require(active_voice_before.has_value(), "BUS-34 active voice snapshot missing");
+    const auto active_cursor_before = snapshot_bytes(std::span<const kestrel::SampleCursor>(active_aux_cursors));
+    const auto active_routing_before = snapshot_bytes(std::span<const kestrel::VoiceRoutingState>(active_aux_state.voice_routing));
+    const auto active_filter_before = snapshot_bytes(std::span<const kestrel::VoiceFilterState>(active_aux_filters));
+    const auto active_bus_left_before = snapshot_bytes(std::span<const float>(active_aux_state.bus_left));
+    const auto active_bus_right_before = snapshot_bytes(std::span<const float>(active_aux_state.bus_right));
+    const auto active_group_left_before = snapshot_bytes(std::span<const float>(active_aux_state.group_left));
+    const auto active_group_right_before = snapshot_bytes(std::span<const float>(active_aux_state.group_right));
+    const auto active_aux_left_before = snapshot_bytes(std::span<const float>(active_aux_state.aux_left));
+    const auto active_aux_right_before = snapshot_bytes(std::span<const float>(active_aux_state.aux_right));
+    const auto active_env_before = snapshot_bytes(std::span<const float>(active_aux_env));
+    auto active_bad_plan = active_aux_plan;
+    active_bad_plan.sends.back().aux_bus_index = 7U;
+    require(kestrel::render_active_voices_routed(
+                engine, bank, active_aux_cursors, active_aux_env, active_bad_plan, active_aux_state, 16U,
+                kestrel::InterpolationMode::Linear, nullptr, {}, active_aux_filters, vfc) ==
+                kestrel::PlaybackErrorCode::InvalidBufferSize,
+            "BUS-34 malformed later aux send must fail active-voice preflight");
+    const auto active_voice_after = engine.voice_snapshot_at_slot(0U);
+    require(active_voice_after.has_value() &&
+            active_voice_before->voice_id == active_voice_after->voice_id &&
+            active_voice_before->stage == active_voice_after->stage &&
+            active_voice_before->envelope_level == active_voice_after->envelope_level &&
+            bytes_equal(std::span<const kestrel::SampleCursor>(active_aux_cursors), active_cursor_before) &&
+            bytes_equal(std::span<const kestrel::VoiceRoutingState>(active_aux_state.voice_routing), active_routing_before) &&
+            bytes_equal(std::span<const kestrel::VoiceFilterState>(active_aux_filters), active_filter_before) &&
+            bytes_equal(std::span<const float>(active_aux_state.bus_left), active_bus_left_before) &&
+            bytes_equal(std::span<const float>(active_aux_state.bus_right), active_bus_right_before) &&
+            bytes_equal(std::span<const float>(active_aux_state.group_left), active_group_left_before) &&
+            bytes_equal(std::span<const float>(active_aux_state.group_right), active_group_right_before) &&
+            bytes_equal(std::span<const float>(active_aux_state.aux_left), active_aux_left_before) &&
+            bytes_equal(std::span<const float>(active_aux_state.aux_right), active_aux_right_before) &&
+            bytes_equal(std::span<const float>(active_aux_env), active_env_before),
+            "BUS-34 rejected active aux preflight mutated engine or render state");
 
     st.bus_left[0] = 0.75F;
     st.group_left[0] = 0.35F;
