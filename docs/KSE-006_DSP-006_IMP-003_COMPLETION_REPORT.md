@@ -47,7 +47,7 @@ cmake --build build-imp002-clang-clean --parallel 4
 ctest --test-dir build-imp002-clang-clean --output-on-failure # 21/21 passed
 ```
 
-GCC 15.2.0 and Clang 21.1.8 Release builds completed successfully, and each CTest run passed **21/21**. Windows MSVC was not available in the environment. GitHub Actions workflow lookup for commit `3d71169026941b65ebffcaf51e2297d707cefeda` returned no workflow runs for either `push` or `pull_request`; no hosted CI result is claimed.
+GCC 15.2.0 and Clang 21.1.8 Release builds completed successfully, and each CTest run passed **21/21**. Windows MSVC was not available in the environment. GitHub Actions **Kestrel CI run #130** for pull request commit `0710485a2219fd973b011cc6d6c34cab1f258c5c` completed with `success`; no `push` event run was returned.
 
 ## Remaining limitations
 
