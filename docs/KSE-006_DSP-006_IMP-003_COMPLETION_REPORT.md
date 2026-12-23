@@ -2,7 +2,15 @@
 
 **Status:** Implemented, pending independent review. DSP-006 remains in progress.
 **Base:** IMP-002 commit `5238edfd32eba8896fa19905abd2b5cc34e49172`
+**Implementation commit:** `3d71169026941b65ebffcaf51e2297d707cefeda`
 **Scope:** Send sample accumulation, auxiliary return processing, master integration, and aux tail participation. No convolution/reverb or live plan publication.
+
+## Changed files
+
+- `src/bus_mixer.cpp` — deterministic send copies, aux return DSP/gain/pan, master summation integration, and aux SVF/EQ tail detection.
+- `tests/bus_mixer_tests.cpp` — signal-flow, determinism, mute/freeze, tail, zero-allocation, partition, preflight, and DSP regression coverage.
+- `docs/ROADMAP.md` — records IMP-003 as implemented, pending independent review.
+- `docs/KSE-006_DSP-006_IMP-003_COMPLETION_REPORT.md` — this report.
 
 ## Signal flow
 
@@ -39,7 +47,7 @@ cmake --build build-imp002-clang-clean --parallel 4
 ctest --test-dir build-imp002-clang-clean --output-on-failure # 21/21 passed
 ```
 
-GCC 15.2.0 and Clang 21.1.8 Release builds completed successfully, and each CTest run passed **21/21**. Windows MSVC was not available in the environment. GitHub CI status will be reported after the feature branch push.
+GCC 15.2.0 and Clang 21.1.8 Release builds completed successfully, and each CTest run passed **21/21**. Windows MSVC was not available in the environment. GitHub Actions workflow lookup for commit `3d71169026941b65ebffcaf51e2297d707cefeda` returned no workflow runs for either `push` or `pull_request`; no hosted CI result is claimed.
 
 ## Remaining limitations
 
