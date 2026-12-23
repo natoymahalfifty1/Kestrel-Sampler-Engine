@@ -48,7 +48,7 @@ cmake --build build-imp002-clang-clean --parallel 4
 ctest --test-dir build-imp002-clang-clean --output-on-failure # 21/21 passed
 ```
 
-GCC 15.2.0 and Clang 21.1.8 Release builds completed successfully after the review-follow-up tests, and each full CTest run passed **21/21**. Windows MSVC was not available in the environment. The follow-up commit and its hosted CI result will be recorded after push.
+GCC 15.2.0 and Clang 21.1.8 Release builds completed successfully after the review-follow-up tests, and each full CTest run passed **21/21**. Windows MSVC was not available in the environment. GitHub Actions **Kestrel CI run #132** for pull-request commit `8c460aa750626e718abae8a7ba87e9ffce9ad999` completed successfully, including build, test, golden-reference artifact, and extended-listening artifact steps.
 
 ## Remaining limitations
 
