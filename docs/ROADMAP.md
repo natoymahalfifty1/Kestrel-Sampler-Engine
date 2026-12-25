@@ -46,6 +46,7 @@
 - [x] IMP-009 — Integrated offline MIDI-to-WAV renderer (accepted; PR #18 merged to `main`, merge commit `4775fdbc42345276485b8734891dfc077e074753`).
 - [x] IMP-010 — Deterministic audio analysis and FFT report (accepted; PR #20 merged to `main`, merge commit `c890aa417c2905eed9a17a2ca6bc8d5abb787854`).
 - [ ] IMP-011 — Controlled golden reference renders and matched-loudness listening tests (implemented; pending independent review and user listening).
+- [ ] LST-001 — DSP-006 auxiliary sends listening evidence pack (implementation in progress; human listening acceptance pending; artifacts generated under `golden-artifacts/listening_dsp006_aux/`).
 
 ## KSE-006 — Playback Quality and DSP
 - [x] DSP-001a / DSP-001b — Linear, CubicHermite4, and WindowedSinc32 resampling (merged).

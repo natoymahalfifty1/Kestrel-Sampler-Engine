@@ -1,0 +1,42 @@
+# KSE-006 DSP-006 — LST-001 Completion Report
+
+- **Branch:** `feature/kse-006-dsp-006-imp001-routing-api`
+- **PR:** `#30` (`https://github.com/natoymahalfifty1/Kestrel-Sampler-Engine/pull/30`, OPEN, Draft)
+- **Status:** **Implementation & Automated Verification Complete; Human Listening Acceptance Pending**
+
+## 1. Scope & Implementation Summary
+`LST-001` adds a deterministic, production-rendered auxiliary sends listening evidence pack (`tests/dsp006_aux_listening_tests.cpp`, CTest target `kestrel_dsp006_aux_listening_tests`) covering all eight DSP-006 scenarios (**A–H**) without modifying production DSP code (`src/bus_mixer.cpp`, `src/sample_cursor.cpp`, or DSP headers).
+
+- **CMake:** Added `kestrel_dsp006_aux_listening_tests` (`cxx_std_20`, `/W4 /WX /permissive-` on MSVC, `-Wall -Wextra -Wpedantic -Werror` on GCC/Clang) and registered it in CTest (`22` total CTest targets).
+- **CI (`.github/workflows/ci.yml`):** Added `Generate DSP-006 Auxiliary Sends Listening Pack` (`KESTREL_DSP006_AUX_LISTENING_DIR=${{ github.workspace }}/golden-artifacts/listening_dsp006_aux`) and `Upload DSP-006 Auxiliary Sends Listening Artifact` (`kse-006-dsp-006-aux-listening-${{ github.run_number }}`), preserving existing KSE-005 golden and extended listening uploads.
+
+## 2. Eight Listening Scenarios & Exact Generated Files (`48 kHz`, Stereo, IEEE Float32)
+All `22` recordings (`16` native + `6` matched-loudness for B, C, D) are written to `golden-artifacts/listening_dsp006_aux/` alongside `dsp006_aux_listening_manifest.json` (`KSE-DSP006-LST001-v1`), `LISTENING_INSTRUCTIONS.md`, and `DSP006_AUX_LISTENING_RESPONSE_TEMPLATE.md`:
+
+| Scenario | Pair | Native Files (`10.0 s` / `480,000` frames; H_b `12.0 s` / `576,000` frames) | Matched Files (`10.0 s`) |
+|---|---|---|---|
+| **LST-001-A** | `A-tap` | `A_prefader_postfader_a_native.wav` (`-20.784 dBFS`), `_b_native.wav` (`-21.437 dBFS`) | — |
+| **LST-001-B** | `B-svf` | `B_aux_svf_a_native.wav` (`-18.279 dBFS`), `_b_native.wav` (`-18.369 dBFS`) | `_a_matched.wav` (`-20.000 dBFS`, `-1.72 dB`), `_b_matched.wav` (`-20.000 dBFS`, `-1.63 dB`) |
+| **LST-001-C** | `C-eq` | `C_aux_eq_a_native.wav` (`-18.279 dBFS`), `_b_native.wav` (`-18.092 dBFS`) | `_a_matched.wav` (`-20.000 dBFS`, `-1.72 dB`), `_b_matched.wav` (`-20.000 dBFS`, `-1.91 dB`) |
+| **LST-001-D** | `D-comp` | `D_aux_compressor_a_native.wav` (`-18.279 dBFS`), `_b_native.wav` (`-19.405 dBFS`) | `_a_matched.wav` (`-20.000 dBFS`, `-1.72 dB`), `_b_matched.wav` (`-20.000 dBFS`, `-0.59 dB`) |
+| **LST-001-E** | `E-returns` | `E_single_multiple_returns_a_native.wav` (`-18.279 dBFS`), `_b_native.wav` (`-18.365 dBFS`) | — |
+| **LST-001-F** | `F-mute` | `F_return_unmuted_muted_a_native.wav` (`-18.279 dBFS`), `_b_native.wav` (`-21.652 dBFS`) | — |
+| **LST-001-G** | `G-pan` | `G_return_center_panned_a_native.wav` (`-18.279 dBFS`), `_b_native.wav` (`-19.472 dBFS`) | — |
+| **LST-001-H** | `H-tail` | `H_resonant_tail_a_native.wav` (`-22.959 dBFS`, `tail=0`), `_b_native.wav` (`-23.749 dBFS`, `tail=96000`) | — |
+
+## 3. Validation, Loudness Matching, Peak & Determinism
+- **Test Architecture:** Renders deterministic dual-source harmonic fixtures (`source_a.wav` 220 Hz, `source_b.wav` 329.6276 Hz) through `kestrel::render_midi_to_buffer()`, validates `delta > 1e-4` for every pair, re-renders every clip to assert bitwise `std::bit_cast` equality, decodes every written WAV via `kestrel::decode_wav_file()` to verify metadata and sample metrics, and verifies manifest regeneration determinism.
+- **Loudness Matching:** Uniform post-render gain only on B/C/D matched pairs (`|dRMS| = 0.000000 dB <= 0.1 dB`), peak ceiling `<= -1.0 dBFS` (measured `-9.894` to `-10.199 dBFS`). Native files have `applied_gain_db == 0.0` (peak `-8.263` to `-11.206 dBFS`, `0` over-range samples).
+- **Determinism & SHA-256:** Independent Python audit verified `22/22` WAV headers, SHA-256 hashes, RMS/peak values, and `23/23` byte-identical SHA-256 match between `golden-artifacts/listening_dsp006_aux/` and clean re-generation in `listening_dsp006_aux_review/`.
+- **Tail Verification (`LST-001-H`):** `report.tail_frames == 96000` (`<= kTailCap`), `window_rms` post-EOT (`[480000, 492000)`) `> 1e-10`, final `24,000` frames `< 1e-8`.
+
+## 4. Cross-Platform Verification & `git diff --check`
+- **GCC `15.2.0` (Release, `build-lst001-gcc`):** **22/22 CTest PASSED (100%)**; `kestrel_dsp006_aux_listening_tests` **PASS**.
+- **Clang `21.1.8` (Release, `build-lst001-clang`):** **22/22 CTest PASSED (100%)**; `kestrel_dsp006_aux_listening_tests` **PASS**.
+- **MSVC `19.51.36256.0` (Release, isolated build):** **22/22 CTest PASSED (100%, 9.14 s)**; `kestrel_dsp006_aux_listening_tests` **PASS** (`6.15 s`).
+- **`git diff --check`:** **PASS** (0 whitespace/conflict issues).
+- **CI Evidence:** Recorded on PR #30 after push (`build-and-test` run and `kse-006-dsp-006-aux-listening-<run_number>` artifact).
+
+## 5. Known Limitations & Pending Acceptance
+- `LST-001-H` compares a dry control (`aux_sends` cleared, `tail_frames=0`) against active resonant band-pass aux return (`55 Hz, Q=10`, `tail_frames=96000`).
+- Automated tests establish determinism and signal properties only; **human listening acceptance remains pending**.
