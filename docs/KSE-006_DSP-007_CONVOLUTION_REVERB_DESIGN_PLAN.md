@@ -316,9 +316,9 @@ The user formally accepted the DSP-007 design and the following five decisions o
 
 ## 14. Phase-Specific Implementation Authorization Addendum (2026-12-25)
 
-- **Authorized Phase:** **DSP-007a only** (authorized by the user on **2026-12-25**).
-- **Authorized Scope:** `kestrel::detail::RealFft`, `kestrel::detail::TwiddleTable` (`src/dsp_fft.hpp`, `src/dsp_fft.cpp`), `tests/dsp_fft_tests.cpp` (`kestrel_dsp_fft_tests`), and necessary `CMakeLists.txt` registration. `src/audio_analysis.cpp` and `include/kestrel/audio_analysis.hpp` remain untouched.
-- **Unauthorized Phases:** **DSP-007b, DSP-007c, DSP-007d, and DSP-007e remain unauthorized** until separately approved by the user.
+- **Authorized Phases:** **DSP-007a** (merged into `main` at `77223155fef0c9b91a9466b2915ef10fed9498d1`) and **DSP-007b** (authorized by the user on **2026-12-25**).
+- **DSP-007b Authorized Scope:** `ConvolutionIrRegistry`, `RegistryState`, `ReservationToken`, `PreparedImpulseResponse`, `prepare_impulse_response()`, bounded WAV loading with Pass 1/Pass 2 revalidation, off-RT `WindowedSinc32` resampling, `RealFft` partition spectrum preparation, `kestrel_convolution_ir_tests`, and necessary `CMakeLists.txt` registration. `src/audio_analysis.cpp` and `include/kestrel/audio_analysis.hpp` remain untouched.
+- **Unauthorized Phases:** **DSP-007c, DSP-007d, and DSP-007e remain unauthorized** until separately approved by the user.
 - **Accepted Architecture Preserved:** The five accepted DSP-007 architecture decisions in Section 13 remain unchanged.
 
 
