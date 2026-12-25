@@ -49,3 +49,31 @@ Required constraints:
 - Keep DSP-007d and DSP-007e out of scope.
 
 DSP-007d and DSP-007e remain unauthorized and require separate explicit user authorization.
+
+
+## DSP-007c Formal Implementation Acceptance
+
+The user formally accepted DSP-007c on **2026-12-25**, following independent review and correction of two findings.
+
+**Accepted phase:** DSP-007c — UPOLS Convolution Core  
+**PR:** #34  
+**Accepted head commit:** `8b1e1acdee353c9c4bf471bc4ee7097da92f7d3b`
+
+Acceptance evidence:
+- Independent source review of the UPOLS core, FDL indexing, Mono/Stereo/TrueStereo4 path mapping, FIFO/overlap behavior, fixed latency, and logical state-memory accounting.
+- Direct-convolution reference tolerances restored to the accepted strict `< 2.0e-5F` gate for short and multi-partition cases. The corrected `multipart_1800_truestereo` maximum error was reported as `8.34465e-07`.
+- Deterministic test signal corrected to bipolar zero-mean values; complex MAC intermediate arithmetic widened to double precision.
+- Tail-offset matrix covers offsets `{0, frame_count/2, frame_count-1}`, frame counts `{1,17,511,512,4096}`, IR lengths `{1,700}`, and split processing across hop boundaries, with per-call remaining-tail verification and exact final-frame checks.
+- Reported clean Release CTest: 25/25 on MSVC 19.51, GCC 15.2, and Clang 21.1.8.
+- GitHub Actions PR run #156 (run ID `51754526881`) completed successfully.
+- DSP-007c real-time performance is not claimed; hop-boundary benchmark evidence remains in DSP-007e.
+
+The acceptance is limited to DSP-007c and its implemented core. The accepted DSP-007 architecture decisions and DSP-006 contracts remain authoritative.
+
+## DSP-007d Implementation Authorization
+
+On **2026-12-25**, after formally accepting DSP-007c, the user authorized implementation to proceed thereafter on **DSP-007d only**.
+
+DSP-007d must implement the next integration phase exactly as specified in the accepted DSP-007 design plan, preserving the accepted DSP-007a/b/c interfaces and DSP-006 contracts. The implementation must remain reviewable, test-driven, and limited to the accepted design scope.
+
+DSP-007e remains unauthorized and must not be started without separate explicit user authorization.
