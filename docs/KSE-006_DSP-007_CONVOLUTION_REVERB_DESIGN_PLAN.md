@@ -320,3 +320,47 @@ The user formally accepted the DSP-007 design and the following five decisions o
 - **Authorized Scope:** `kestrel::detail::RealFft`, `kestrel::detail::TwiddleTable` (`src/dsp_fft.hpp`, `src/dsp_fft.cpp`), `tests/dsp_fft_tests.cpp` (`kestrel_dsp_fft_tests`), and necessary `CMakeLists.txt` registration. `src/audio_analysis.cpp` and `include/kestrel/audio_analysis.hpp` remain untouched.
 - **Unauthorized Phases:** **DSP-007b, DSP-007c, DSP-007d, and DSP-007e remain unauthorized** until separately approved by the user.
 - **Accepted Architecture Preserved:** The five accepted DSP-007 architecture decisions in Section 13 remain unchanged.
+
+
+---
+
+## 15. DSP-007a Formal Implementation Acceptance and DSP-007b Authorization (2026-12-25)
+
+### DSP-007a Completion Acceptance
+
+The user formally accepted DSP-007a — Internal Real FFT and TwiddleTable — on **2026-12-25**, following independent implementation review.
+
+Accepted evidence:
+- `TwiddleTable` is exactly 5,120 bytes and is not copy-assignable or move-assignable.
+- `RealFft` implements 1024-point real-to-complex and complex-to-real transforms through the packed 512-point radix-2 FFT, with unnormalized forward and (1/1024)-normalized inverse scaling.
+- The dedicated tests use an independent double-precision direct DFT/IDFT reference, cover impulses, DC, Nyquist, bin-centered and mixed-frequency signals, verify deterministic repeated transforms, and check zero dynamic allocations.
+- Reported maximum normalized DFT error: (2.92572\times10^{-8}).
+- Reported maximum round-trip error: (4.17233\times10^{-7}).
+- Reported allocation count: zero across 32 repeated forward/inverse iterations.
+- Reported local Release CTest: 23/23 on MSVC, GCC, and Clang.
+- GitHub Actions PR CI run #147 completed successfully.
+
+Acceptance is limited to DSP-007a. It does not imply acceptance of any later implementation phase.
+
+### DSP-007b Implementation Authorization
+
+The user explicitly authorized continuation into **DSP-007b only** on **2026-12-25**.
+
+Authorized scope:
+- `ConvolutionIrRegistry` and its shared engine-level `RegistryState`.
+- `ReservationToken` and exactly-once IR budget release.
+- `PreparedImpulseResponse` immutable prepared-data representation.
+- `prepare_impulse_response()`, including bounded pre-decode WAV validation, bounded decode, optional off-RT WindowedSinc32 resampling, sample validation, FFT spectrum preparation, and safe publication.
+- Dedicated DSP-007b tests and necessary CMake registration.
+- Necessary documentation of this phase's implementation status.
+
+All implementation must preserve the five accepted DSP-007 architecture decisions in Section 13 and use the already accepted DSP-007a `RealFft` API.
+
+Explicit exclusions:
+- No UPOLS runtime convolution or `AuxConvolverState` implementation (DSP-007c).
+- No `BusMixerState`, `BusRoutingPlan`, mixer preflight, or offline-renderer tail changes (DSP-007d).
+- No benchmark suite, synthetic listening pack, or roadmap completion update (DSP-007e).
+- No changes to Manifest Schema v1 or its JSON parser.
+- No proprietary IR, Synthage/Kontakt assets, third-party FFT dependency, or unrelated DSP-006 changes.
+
+DSP-007c, DSP-007d, and DSP-007e remain unauthorized and require separate user authorization.
