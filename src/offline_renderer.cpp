@@ -345,7 +345,9 @@ template <typename EmitFn>
             const std::uint64_t tail_done = current_frame - schedule.eot_frame;
             const bool mixer_tail = !routing_plan.use_legacy_fast_path &&
                 has_pending_mixer_tail(routing_plan, mixer_state);
-            if ((engine.active_voice_count() == 0U && !mixer_tail) || tail_done >= tail_budget) {
+            const bool pending = (engine.active_voice_count() > 0U || mixer_tail);
+            if (!pending || tail_done >= tail_budget) {
+                report.tail_budget_exhausted = pending && (tail_done >= tail_budget);
                 report.tail_frames = tail_done;
                 report.rendered_frames = current_frame;
                 return RenderError{};
@@ -367,6 +369,13 @@ template <typename EmitFn>
             chunk_u64 = std::min<std::uint64_t>(
                 static_cast<std::uint64_t>(config.block_size),
                 remaining_tail);
+            if (!routing_plan.use_legacy_fast_path && engine.active_voice_count() == 0U) {
+                const std::uint64_t conv_tail =
+                    max_pending_convolution_tail_frames(routing_plan, mixer_state);
+                if (conv_tail > 0U) {
+                    chunk_u64 = std::min<std::uint64_t>(chunk_u64, conv_tail);
+                }
+            }
         }
 
         const std::size_t chunk = static_cast<std::size_t>(chunk_u64);

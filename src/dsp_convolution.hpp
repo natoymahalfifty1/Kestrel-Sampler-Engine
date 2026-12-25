@@ -11,45 +11,6 @@
 
 namespace kestrel {
 
-struct AuxConvolverMetadata final {
-    std::uint64_t remaining_tail_frames{0U};
-    std::size_t fifo_pos{0U};
-    std::size_t fdl_head{0U};
-    std::size_t partition_count{0U};
-    std::size_t ir_frames{0U};
-    float wet_trim_linear{1.0F};
-    IrChannelLayout layout{IrChannelLayout::Stereo};
-};
-
-static_assert(
-    sizeof(std::size_t) != 8U || sizeof(AuxConvolverMetadata) == 48U,
-    "AuxConvolverMetadata must be exactly 48 bytes on 64-bit targets");
-
-/// Per-instance runtime state for Uniform Partitioned Overlap-Save (UPOLS)
-/// convolution (B = 512, N = 1024, K = 513).
-struct AuxConvolverState final {
-    AuxConvolverMetadata metadata{};
-    std::vector<float> fdl_re;              // 2 * partition_count * 513
-    std::vector<float> fdl_im;              // 2 * partition_count * 513
-    std::vector<float> input_fifo_l;        // 512
-    std::vector<float> input_fifo_r;        // 512
-    std::vector<float> prev_input_l;        // 512
-    std::vector<float> prev_input_r;        // 512
-    std::vector<float> output_fifo_l;       // 512 (pre-zeroed for B-frame latency)
-    std::vector<float> output_fifo_r;       // 512 (pre-zeroed for B-frame latency)
-    std::vector<float> fft_time_work;       // 1024
-    std::vector<float> fft_complex_work_re; // 512
-    std::vector<float> fft_complex_work_im; // 512
-    std::vector<float> accum_spec_l_re;     // 513
-    std::vector<float> accum_spec_l_im;     // 513
-    std::vector<float> accum_spec_r_re;     // 513
-    std::vector<float> accum_spec_r_im;     // 513
-
-    void swap(AuxConvolverState& other) noexcept;
-};
-
-static_assert(noexcept(std::declval<AuxConvolverState&>().swap(std::declval<AuxConvolverState&>())));
-
 namespace detail {
 
 enum class ConvolverProcessStatus : std::uint8_t {

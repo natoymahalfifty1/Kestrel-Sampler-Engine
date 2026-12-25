@@ -384,10 +384,12 @@ ConvolverProcessStatus process_aux_convolver_block(
         }
     }
 
-    // Step 2: Process sample-by-sample through FIFOs and B-frame UPOLS hops.
+    // Step 2: Process sample-by-sample through FIFOs and B-frame UPOLS hops (in-place safe).
     const float trim = state.metadata.wet_trim_linear;
     for (std::size_t f = 0U; f < frame_count; ++f) {
         const std::size_t pos = state.metadata.fifo_pos;
+        const float in_l_val = in_left[f];
+        const float in_r_val = in_right[f];
         const float ol = state.output_fifo_l[pos] * trim;
         const float or_s = state.output_fifo_r[pos] * trim;
         if (!std::isfinite(ol) || !std::isfinite(or_s)) {
@@ -396,8 +398,8 @@ ConvolverProcessStatus process_aux_convolver_block(
         out_left[f] = ol;
         out_right[f] = or_s;
 
-        state.input_fifo_l[pos] = in_left[f];
-        state.input_fifo_r[pos] = in_right[f];
+        state.input_fifo_l[pos] = in_l_val;
+        state.input_fifo_r[pos] = in_r_val;
         state.metadata.fifo_pos = pos + 1U;
 
         if (state.metadata.fifo_pos == kConvolutionPartitionSize) {

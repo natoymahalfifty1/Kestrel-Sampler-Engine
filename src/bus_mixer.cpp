@@ -1,4 +1,6 @@
 #include "kestrel/bus_mixer.hpp"
+#include "convolution_ir_internal.hpp"
+#include "dsp_convolution.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -25,6 +27,45 @@ namespace {
         return false;
     }
     out = a + b;
+    return true;
+}
+
+inline constexpr float kMinAuxWetTrimLinear = 0.06309573F;
+
+[[nodiscard]] bool is_valid_prepared_ir(const PreparedImpulseResponse& ir) noexcept {
+    if (ir.metadata.ir_frames == 0U || ir.metadata.ir_frames > kMaxIrFrames ||
+        ir.metadata.partition_count == 0U ||
+        ir.metadata.sample_rate != kConvolutionSampleRate) {
+        return false;
+    }
+    const std::size_t expected_partitions =
+        (ir.metadata.ir_frames + kConvolutionPartitionSize - 1U) / kConvolutionPartitionSize;
+    if (ir.metadata.partition_count != expected_partitions) {
+        return false;
+    }
+    std::uint8_t expected_paths = 0U;
+    switch (ir.metadata.layout) {
+        case IrChannelLayout::Mono: expected_paths = 1U; break;
+        case IrChannelLayout::Stereo: expected_paths = 2U; break;
+        case IrChannelLayout::TrueStereo4: expected_paths = 4U; break;
+        default: return false;
+    }
+    if (ir.metadata.path_count != expected_paths) {
+        return false;
+    }
+    std::size_t expected_spec_elems = 0U;
+    if (!detail::checked_mul_size(static_cast<std::size_t>(expected_paths), ir.metadata.partition_count, expected_spec_elems) ||
+        !detail::checked_mul_size(expected_spec_elems, kConvolutionComplexBins, expected_spec_elems) ||
+        ir.spectra_re.size() != expected_spec_elems ||
+        ir.spectra_im.size() != expected_spec_elems) {
+        return false;
+    }
+    std::size_t expected_logical_bytes = 0U;
+    if (!detail::compute_persistent_ir_bytes(expected_paths, ir.metadata.partition_count, expected_logical_bytes) ||
+        ir.metadata.logical_bytes != expected_logical_bytes ||
+        ir.metadata.logical_bytes > kMaxConvolutionIrBytes) {
+        return false;
+    }
     return true;
 }
 
@@ -453,7 +494,8 @@ BusRoutingPlanResult build_bus_routing_plan(
     std::unordered_map<std::string, std::size_t> aux_id_to_index;
     aux_id_to_index.reserve(plan.aux_bus_count);
     for (std::size_t a = 0U; a < plan.aux_bus_count; ++a) {
-        const BusDefinition& src = config.aux_buses[a].processing;
+        const AuxBusDefinition& aux_def = config.aux_buses[a];
+        const BusDefinition& src = aux_def.processing;
         if (src.id.empty()) {
             return make_plan_error(BusMixerErrorCode::InvalidConfig, "aux bus id must not be empty");
         }
@@ -480,10 +522,38 @@ BusRoutingPlanResult build_bus_routing_plan(
         resolved.pan_gain_r = std::min(1.0F, 1.0F + src.pan);
         resolved.muted = src.muted;
         resolved.filter = src.filter;
+        if (!std::isfinite(aux_def.convolution.wet_trim_db) ||
+            aux_def.convolution.wet_trim_db < -kMaxAuxConvolutionWetTrimDb ||
+            aux_def.convolution.wet_trim_db > kMaxAuxConvolutionWetTrimDb) {
+            return make_plan_error(
+                BusMixerErrorCode::InvalidConfig,
+                "auxiliary convolution wet_trim_db must be finite and in [-24.0, 24.0]");
+        }
+        if (aux_def.convolution.enabled) {
+            if (aux_def.convolution.ir == nullptr || !is_valid_prepared_ir(*aux_def.convolution.ir)) {
+                return make_plan_error(
+                    BusMixerErrorCode::InvalidConfig,
+                    "enabled auxiliary convolution requires a valid prepared IR");
+            }
+            const float wet_trim_linear = static_cast<float>(
+                std::pow(10.0, static_cast<double>(aux_def.convolution.wet_trim_db) / 20.0));
+            if (!std::isfinite(wet_trim_linear) ||
+                wet_trim_linear < kMinAuxWetTrimLinear ||
+                wet_trim_linear > kMaxBusLinearGain) {
+                return make_plan_error(
+                    BusMixerErrorCode::InvalidConfig,
+                    "resolved auxiliary convolution wet trim out of range");
+            }
+            resolved.convolution_enabled = true;
+            resolved.convolution_ir = aux_def.convolution.ir;
+            resolved.convolution_wet_trim_linear = wet_trim_linear;
+        }
         plan.any_aux_filter_enabled = plan.any_aux_filter_enabled || resolved.filter.enabled;
         plan.any_aux_eq_enabled = plan.any_aux_eq_enabled || resolved.eq.enabled;
         plan.any_aux_comp_enabled = plan.any_aux_comp_enabled || resolved.compressor.enabled;
+        plan.any_aux_convolution_enabled = plan.any_aux_convolution_enabled || resolved.convolution_enabled;
         if (resolved.filter.enabled || resolved.eq.enabled || resolved.compressor.enabled ||
+            resolved.convolution_enabled ||
             resolved.linear_gain != 1.0F || resolved.pan_gain_l != 1.0F || resolved.pan_gain_r != 1.0F || resolved.muted) {
             plan.requires_aux_processing = true;
         }
@@ -646,6 +716,28 @@ BusMixerError allocate_bus_mixer_state(
         return BusMixerError{BusMixerErrorCode::MemoryBudgetExceeded, "mixer scratch allocation exceeds kMaxMixerScratchBytes"};
     }
 
+    std::size_t conv_state_bytes = 0U;
+    if (!plan.use_legacy_fast_path && plan.any_aux_convolution_enabled) {
+        for (std::size_t a = 0U; a < runtime_aux_count; ++a) {
+            const ResolvedBusConfig& aux = plan.aux_buses[a];
+            if (!aux.convolution_enabled) {
+                continue;
+            }
+            if (aux.convolution_ir == nullptr || !is_valid_prepared_ir(*aux.convolution_ir)) {
+                return BusMixerError{BusMixerErrorCode::InvalidConfig, "invalid prepared IR in BusRoutingPlan"};
+            }
+            std::size_t aux_conv_bytes = 0U;
+            if (!detail::compute_aux_convolver_state_bytes(
+                    aux.convolution_ir->metadata.partition_count, aux_conv_bytes) ||
+                !checked_add(conv_state_bytes, aux_conv_bytes, conv_state_bytes) ||
+                conv_state_bytes > kMaxConvolutionStateBytes) {
+                return BusMixerError{
+                    BusMixerErrorCode::MemoryBudgetExceeded,
+                    "convolution state allocation exceeds kMaxConvolutionStateBytes"};
+            }
+        }
+    }
+
     BusMixerState candidate{};
     try {
         if (!plan.use_legacy_fast_path) {
@@ -668,6 +760,21 @@ BusMixerError allocate_bus_mixer_state(
             if (plan.any_aux_filter_enabled) candidate.aux_states.assign(runtime_aux_count, StereoFilterState{});
             if (plan.any_aux_eq_enabled) candidate.aux_eq_states.assign(runtime_aux_count, StereoEqState{});
             if (plan.any_aux_comp_enabled) candidate.aux_comp_states.assign(runtime_aux_count, CompressorState{});
+            if (plan.any_aux_convolution_enabled) {
+                candidate.aux_convolver_states.resize(runtime_aux_count);
+                for (std::size_t a = 0U; a < runtime_aux_count; ++a) {
+                    const ResolvedBusConfig& aux = plan.aux_buses[a];
+                    if (!aux.convolution_enabled) {
+                        continue;
+                    }
+                    if (!detail::allocate_aux_convolver_state(
+                            *aux.convolution_ir,
+                            aux.convolution_wet_trim_linear,
+                            candidate.aux_convolver_states[a])) {
+                        return BusMixerError{BusMixerErrorCode::AllocationFailed, {}};
+                    }
+                }
+            }
         }
     } catch (const std::bad_alloc&) {
         return BusMixerError{BusMixerErrorCode::AllocationFailed, {}};
@@ -700,6 +807,7 @@ BusMixerErrorCode validate_enabled_mixer_filter_states(
     bool computed_aux_filter = false;
     bool computed_aux_eq = false;
     bool computed_aux_comp = false;
+    bool computed_aux_conv = false;
     for (const ResolvedBusConfig& aux : plan.aux_buses) {
         if (validate_static_filter_config(aux.filter) != FilterErrorCode::None ||
             validate_resolved_eq(aux.eq) != EqErrorCode::None ||
@@ -711,12 +819,23 @@ BusMixerErrorCode validate_enabled_mixer_filter_states(
             std::max(aux.pan_gain_l, aux.pan_gain_r) != 1.0F) {
             return BusMixerErrorCode::InvalidBufferSize;
         }
+        if (aux.convolution_enabled) {
+            if (aux.convolution_ir == nullptr || !is_valid_prepared_ir(*aux.convolution_ir) ||
+                !std::isfinite(aux.convolution_wet_trim_linear) ||
+                aux.convolution_wet_trim_linear < kMinAuxWetTrimLinear ||
+                aux.convolution_wet_trim_linear > kMaxBusLinearGain) {
+                return BusMixerErrorCode::InvalidBufferSize;
+            }
+        } else if (aux.convolution_ir != nullptr) {
+            return BusMixerErrorCode::InvalidBufferSize;
+        }
         expected_aux_processing = expected_aux_processing || aux.filter.enabled || aux.eq.enabled ||
-                                  aux.compressor.enabled || aux.muted || aux.linear_gain != 1.0F ||
-                                  aux.pan_gain_l != 1.0F || aux.pan_gain_r != 1.0F;
+                                  aux.compressor.enabled || aux.convolution_enabled || aux.muted ||
+                                  aux.linear_gain != 1.0F || aux.pan_gain_l != 1.0F || aux.pan_gain_r != 1.0F;
         computed_aux_filter = computed_aux_filter || aux.filter.enabled;
         computed_aux_eq = computed_aux_eq || aux.eq.enabled;
         computed_aux_comp = computed_aux_comp || aux.compressor.enabled;
+        computed_aux_conv = computed_aux_conv || aux.convolution_enabled;
     }
     for (std::size_t i = 0U; i < plan.sends.size(); ++i) {
         const ResolvedAuxSend& send = plan.sends[i];
@@ -741,7 +860,8 @@ BusMixerErrorCode validate_enabled_mixer_filter_states(
     }
     if (plan.any_aux_filter_enabled != computed_aux_filter ||
         plan.any_aux_eq_enabled != computed_aux_eq ||
-        plan.any_aux_comp_enabled != computed_aux_comp) return BusMixerErrorCode::InvalidBufferSize;
+        plan.any_aux_comp_enabled != computed_aux_comp ||
+        plan.any_aux_convolution_enabled != computed_aux_conv) return BusMixerErrorCode::InvalidBufferSize;
 
     bool computed_any_group = false;
     for (std::size_t g = 0U; g < plan.group_count; ++g) {
@@ -837,10 +957,15 @@ BusMixerErrorCode validate_enabled_mixer_filter_states(
         state.aux_right.size() != expected_aux_samples ||
         state.aux_states.size() != (plan.any_aux_filter_enabled ? runtime_aux_count : 0U) ||
         state.aux_eq_states.size() != (plan.any_aux_eq_enabled ? runtime_aux_count : 0U) ||
-        state.aux_comp_states.size() != (plan.any_aux_comp_enabled ? runtime_aux_count : 0U)) {
+        state.aux_comp_states.size() != (plan.any_aux_comp_enabled ? runtime_aux_count : 0U) ||
+        state.aux_convolver_states.size() != (plan.any_aux_convolution_enabled ? runtime_aux_count : 0U)) {
         return BusMixerErrorCode::InvalidBufferSize;
     }
     for (std::size_t a = 0U; a < runtime_aux_count; ++a) {
+        if (plan.any_aux_convolution_enabled && plan.aux_buses[a].convolution_enabled &&
+            !detail::validate_aux_convolver_state(*plan.aux_buses[a].convolution_ir, state.aux_convolver_states[a])) {
+            return BusMixerErrorCode::InvalidBufferSize;
+        }
         if (plan.any_aux_filter_enabled && !plan.aux_buses[a].muted &&
             plan.aux_buses[a].filter.enabled && !is_finite_stereo_state(state.aux_states[a])) return BusMixerErrorCode::NonFiniteOutput;
         if (plan.any_aux_eq_enabled && !plan.aux_buses[a].muted &&
@@ -898,11 +1023,32 @@ bool has_pending_mixer_tail(
     for (std::size_t a = 0U; a < plan.aux_bus_count; ++a) {
         const ResolvedBusConfig& aux = plan.aux_buses[a];
         if (aux.muted) continue;
+        if (aux.convolution_enabled && state.aux_convolver_states[a].metadata.remaining_tail_frames > 0U) return true;
         if (aux.filter.enabled && is_non_zero_stereo_state(state.aux_states[a])) return true;
         if (aux.eq.enabled && is_non_zero_stereo_eq_state(state.aux_eq_states[a], aux.eq)) return true;
     }
 
     return false;
+}
+
+std::uint64_t max_pending_convolution_tail_frames(
+    const BusRoutingPlan& plan,
+    const BusMixerState& state) noexcept {
+    if (detail::validate_bus_routing_plan_and_state(plan, state, false) != BusMixerErrorCode::None) {
+        return 0U;
+    }
+    if (plan.use_legacy_fast_path || !plan.any_aux_convolution_enabled) {
+        return 0U;
+    }
+    std::uint64_t max_tail = 0U;
+    for (std::size_t a = 0U; a < plan.aux_bus_count; ++a) {
+        const ResolvedBusConfig& aux = plan.aux_buses[a];
+        if (aux.muted || !aux.convolution_enabled) {
+            continue;
+        }
+        max_tail = std::max(max_tail, state.aux_convolver_states[a].metadata.remaining_tail_frames);
+    }
+    return max_tail;
 }
 
 BusMixerErrorCode mix_and_process_buses(
@@ -1050,6 +1196,23 @@ BusMixerErrorCode mix_and_process_buses(
         const ResolvedBusConfig& aux = plan.aux_buses[a];
         if (aux.muted) continue; // Static mute: exact silence and frozen DSP state.
         const std::size_t aux_offset = a * state.block_size;
+        if (aux.convolution_enabled) {
+            const std::span<float> aux_l_span(state.aux_left.data() + aux_offset, frame_count);
+            const std::span<float> aux_r_span(state.aux_right.data() + aux_offset, frame_count);
+            const detail::ConvolverProcessStatus conv_status = detail::process_aux_convolver_block(
+                *aux.convolution_ir,
+                state.aux_convolver_states[a],
+                aux_l_span,
+                aux_r_span,
+                aux_l_span,
+                aux_r_span);
+            if (conv_status == detail::ConvolverProcessStatus::InvalidState) {
+                return BusMixerErrorCode::InvalidBufferSize;
+            }
+            if (conv_status != detail::ConvolverProcessStatus::Ok) {
+                return BusMixerErrorCode::NonFiniteOutput;
+            }
+        }
         for (std::size_t f = 0U; f < frame_count; ++f) {
             float al = state.aux_left[aux_offset + f];
             float ar = state.aux_right[aux_offset + f];
