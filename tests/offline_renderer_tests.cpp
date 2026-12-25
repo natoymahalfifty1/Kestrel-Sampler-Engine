@@ -810,6 +810,140 @@ void test_dsp007d_offline_renderer_convolution_tail_and_budget(const std::filesy
                 "multi-return render must clamp to exact longer non-muted return tail (frame 1216) with 0 trailing silence");
         require(std::fabs(multi_res.buffer->channel_data(0U)[1215U]) > 0.05F,
                 "exact final frame 1215 of longer return must be non-zero");
+
+        // Isolate aux_short only -> final nonzero frame 4 + 512 + 1 - 1 = 516 -> 517 frames
+        kestrel::OfflineRenderConfig short_cfg = mcfg;
+        short_cfg.bus_config.aux_buses = {a0};
+        short_cfg.bus_config.aux_sends = {s0};
+        const auto short_res = kestrel::render_midi_to_buffer(m, *bank.bank, split_midi, short_cfg);
+        require(short_res.ok() && short_res.report->rendered_frames == 517U &&
+                    std::fabs(short_res.buffer->channel_data(0U)[516U]) > 0.05F,
+                "isolated short return must end at exact frame 516 (517 frames)");
+
+        // Isolate aux_long only -> final nonzero frame 1215 -> 1216 frames
+        kestrel::OfflineRenderConfig long_cfg = mcfg;
+        long_cfg.bus_config.aux_buses = {a1};
+        long_cfg.bus_config.aux_sends = {s1};
+        const auto long_res = kestrel::render_midi_to_buffer(m, *bank.bank, split_midi, long_cfg);
+        require(long_res.ok() && long_res.report->rendered_frames == 1216U &&
+                    std::fabs(long_res.buffer->channel_data(0U)[1215U]) > 0.05F,
+                "isolated long return must end at exact frame 1215 (1216 frames)");
+
+        // Case E: Longest enabled return is muted -> shorter enabled return determines rendered length (517 frames)
+        kestrel::OfflineRenderConfig muted_long_cfg = mcfg;
+        muted_long_cfg.bus_config.aux_buses[1].processing.muted = true; // mute aux_long
+        const auto muted_long_res = kestrel::render_midi_to_buffer(m, *bank.bank, split_midi, muted_long_cfg);
+        require(muted_long_res.ok() && !muted_long_res.report->tail_budget_exhausted &&
+                    muted_long_res.report->rendered_frames == 517U,
+                "when longest return is muted, shorter active return must determine rendered length (517 frames)");
+    }
+}
+
+void test_dsp007d_tail_budget_boundaries(const std::filesystem::path& root) {
+    const std::filesystem::path wav_path = root / "budget_imp.wav";
+    write_float32_wav(wav_path, 48000U, 1U, {1.0F});
+    kestrel::ZoneDefinition z{};
+    z.id = "z_b";
+    z.group_id = "g";
+    z.sample_path = "budget_imp.wav";
+    z.key_low = 0U;
+    z.key_high = 127U;
+    z.root_key = 60U;
+    z.loop.enabled = false;
+    kestrel::InstrumentManifest m = make_manifest("dsp007d_budget", {make_group("g")}, {z});
+    m.buses.push_back(kestrel::BusDefinition{"bus_1", 0.0F, 0.0F, false, {}});
+    const auto bank = kestrel::load_sample_bank(m, root);
+    require(bank.ok(), "budget test bank failed");
+
+    const auto midi = make_midi(
+        480U, 1U, {note_on(0U, 0U, 60U, 127U, 0U), note_off(1U, 0U, 60U, 0U)}, 500000U);
+
+    kestrel::ConvolutionIrRegistry reg;
+    kestrel::ConvolutionIrSource ir_src{};
+    ir_src.interleaved_samples = {1.0F};
+    ir_src.sample_rate = 48000U;
+    ir_src.channel_count = 1U;
+    ir_src.layout = kestrel::IrChannelLayout::Mono;
+    const auto ir_res = kestrel::prepare_impulse_response(ir_src, reg);
+    require(ir_res.ok(), "budget IR prep failed");
+
+    // 1. No active voices and no mixer tail at budget boundary (max_tail_frames = 0) -> tail_budget_exhausted == false
+    {
+        kestrel::OfflineRenderConfig cfg{};
+        cfg.block_size = 128U;
+        cfg.max_tail_frames = 0U;
+        cfg.voice_config.sample_rate = 48000.0;
+        cfg.voice_config.max_voices = 1U;
+        cfg.voice_config.default_envelope = {0.0F, 0.0F, 1.0F, 0.0F};
+        const auto res = kestrel::render_midi_to_buffer(m, *bank.bank, midi, cfg);
+        require(res.ok() && !res.report->tail_budget_exhausted,
+                "budget=0 with no active voices and no mixer tail must keep tail_budget_exhausted == false");
+    }
+
+    // 2. Active voices remain when budget is exhausted (long-release looped voice, no mixer tail) -> true
+    {
+        const std::filesystem::path loop_wav = root / "budget_loop.wav";
+        write_float32_wav(loop_wav, 48000U, 1U, std::vector<float>(64U, 0.5F));
+        kestrel::ZoneDefinition zl = z;
+        zl.sample_path = "budget_loop.wav";
+        zl.loop.enabled = true;
+        zl.loop.start_frame = 0U;
+        zl.loop.end_frame = 64U;
+        kestrel::InstrumentManifest ml = make_manifest("dsp007d_budget_v", {make_group("g")}, {zl});
+        const auto bank_l = kestrel::load_sample_bank(ml, root);
+        require(bank_l.ok(), "loop bank failed");
+
+        kestrel::OfflineRenderConfig cfg{};
+        cfg.block_size = 128U;
+        cfg.max_tail_frames = 10U;
+        cfg.voice_config.sample_rate = 48000.0;
+        cfg.voice_config.max_voices = 1U;
+        cfg.voice_config.default_envelope = {0.0F, 0.0F, 1.0F, 500.0F};
+        const auto res = kestrel::render_midi_to_buffer(ml, *bank_l.bank, midi, cfg);
+        require(res.ok() && res.report->tail_budget_exhausted,
+                "active voices remaining at budget exhaustion must set tail_budget_exhausted == true");
+
+        // 4. Both active voices and mixer tail remain when budget is exhausted -> true
+        ml.buses.push_back(kestrel::BusDefinition{"bus_1", 0.0F, 0.0F, false, {}});
+        cfg.bus_config.enabled = true;
+        kestrel::AuxBusDefinition aux{};
+        aux.processing.id = "aux0";
+        aux.convolution.enabled = true;
+        aux.convolution.ir = ir_res.ir;
+        cfg.bus_config.aux_buses = {aux};
+        cfg.bus_config.aux_sends = {{"s0", "bus_1", "aux0", 0.0F, kestrel::SendTapPoint::PreFader, true}};
+        const auto res_both = kestrel::render_midi_to_buffer(ml, *bank_l.bank, midi, cfg);
+        require(res_both.ok() && res_both.report->tail_budget_exhausted,
+                "active voices + convolution tail remaining at budget exhaustion must set tail_budget_exhausted == true");
+    }
+
+    // 3 & 5. Convolution tail remains when budget is exhausted -> true; exact completion on budget -> false
+    {
+        kestrel::OfflineRenderConfig cfg{};
+        cfg.block_size = 128U;
+        cfg.max_tail_frames = 10U;
+        cfg.voice_config.sample_rate = 48000.0;
+        cfg.voice_config.max_voices = 1U;
+        cfg.voice_config.default_envelope = {0.0F, 0.0F, 1.0F, 0.0F};
+        cfg.bus_config.enabled = true;
+        kestrel::AuxBusDefinition aux{};
+        aux.processing.id = "aux0";
+        aux.convolution.enabled = true;
+        aux.convolution.ir = ir_res.ir;
+        cfg.bus_config.aux_buses = {aux};
+        cfg.bus_config.aux_sends = {{"s0", "bus_1", "aux0", 0.0F, kestrel::SendTapPoint::PreFader, true}};
+
+        const auto res_trunc = kestrel::render_midi_to_buffer(m, *bank.bank, midi, cfg);
+        require(res_trunc.ok() && res_trunc.report->tail_budget_exhausted,
+                "convolution tail remaining at budget exhaustion must set tail_budget_exhausted == true");
+
+        cfg.max_tail_frames = 5000U;
+        const auto res_full = kestrel::render_midi_to_buffer(m, *bank.bank, midi, cfg);
+        require(res_full.ok(), "full conv render failed");
+        cfg.max_tail_frames = res_full.report->tail_frames;
+        const auto res_exact = kestrel::render_midi_to_buffer(m, *bank.bank, midi, cfg);
+        require(res_exact.ok() && !res_exact.report->tail_budget_exhausted,
+                "exact completion on budget boundary must keep tail_budget_exhausted == false");
     }
 }
 
@@ -826,6 +960,7 @@ int main() {
         test_interpolation_mode_config_forwarding_and_validation(tmp.path);
         test_velocity_curve_config_forwarding_and_validation(tmp.path);
         test_dsp007d_offline_renderer_convolution_tail_and_budget(tmp.path);
+        test_dsp007d_tail_budget_boundaries(tmp.path);
         std::cout << "kestrel_offline_renderer_tests: all tests passed\n";
         return 0;
     } catch (const std::exception& ex) {

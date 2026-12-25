@@ -112,6 +112,8 @@ struct AuxConvolutionConfig final {
 };
 
 struct AuxConvolverMetadata final {
+    /// Timeline-derived pending duration (in frames) from the last nonzero input
+    /// and IR length; not an output-sample scan and does not guarantee nonzero final float samples.
     std::uint64_t remaining_tail_frames{0U};
     std::size_t fifo_pos{0U};
     std::size_t fdl_head{0U};

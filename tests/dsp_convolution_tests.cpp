@@ -635,41 +635,56 @@ void test_dsp007d_tail_accounting_regression() {
         require(std::fabs(out_l[expected_last_out]) > 1e-3F, "exact final output frame must be non-zero");
     }
 
-    // 2. Shorter second response must NOT shorten an already-pending longer tail,
-    //    and longer second response must extend a shorter pending tail.
+    // 2. Long IR response followed by a shorter IR response (using separate convolver states
+    //    driven by actual processed audio, no manually seeded tail counters) + consecutive nonzero blocks.
     {
         ConvolutionIrSource short_src{};
-        short_src.interleaved_samples = {1.0F, 1.0F};
+        short_src.interleaved_samples = {
+            1.0F, 0.5F, 0.5F, 0.25F, 0.25F, 0.125F, 0.125F, 0.0625F, 0.0625F, 0.03125F,
+            0.03125F, 0.015625F, 0.015625F, 0.0078125F, 0.0078125F, 0.00390625F, 0.00390625F, 0.001953125F, 0.001953125F, 0.001F};
         short_src.sample_rate = 48000U;
         short_src.channel_count = 2U;
         short_src.layout = IrChannelLayout::Stereo;
         const auto short_prep = prepare_impulse_response(short_src, reg);
         require(short_prep.ok(), "short IR prep failed");
 
-        AuxConvolverState state{};
-        require(detail::allocate_aux_convolver_state(*short_prep.ir, 1.0F, state), "short state alloc failed");
-        state.metadata.remaining_tail_frames = 2000ULL;
-
-        std::array<float, 128> in_l{}, in_r{}, out_l{}, out_r{};
-        in_l[0] = 0.5F;
-        require(detail::process_aux_convolver_block(*short_prep.ir, state, in_l, in_r, out_l, out_r) ==
-                    detail::ConvolverProcessStatus::Ok,
-                "short IR block failed");
-        // decayed_prev = 2000 - 128 = 1872; new_tail = (512 + 1 - 1) - 127 = 385 -> max = 1872
-        require(state.metadata.remaining_tail_frames == 1872ULL,
-                "shorter IR impulse must not shorten an already pending longer tail");
-
-        // Longer IR extending a shorter pending tail
         AuxConvolverState long_state{};
+        AuxConvolverState short_state{};
         require(detail::allocate_aux_convolver_state(*prep.ir, 1.0F, long_state), "long state alloc failed");
-        long_state.metadata.remaining_tail_frames = 200ULL;
-        require(detail::process_aux_convolver_block(*prep.ir, long_state, in_l, in_r, out_l, out_r) ==
-                    detail::ConvolverProcessStatus::Ok,
-                "long IR block failed");
-        // decayed_prev = 200 - 128 = 72; new_tail = (512 + 1000 - 1) - 127 = 1384 -> max = 1384
-        // longer IR impulse must extend a shorter pending tail
-        require(long_state.metadata.remaining_tail_frames == 1384ULL,
-                "longer IR impulse must extend a shorter pending tail");
+        require(detail::allocate_aux_convolver_state(*short_prep.ir, 1.0F, short_state), "short state alloc failed");
+
+        // Block 0 (128 frames): impulse at frame 0 on long_state only
+        std::array<float, 128U> in_l0{}, in_r0{}, ol0{}, or0{};
+        std::array<float, 128U> z128{}, sol0{}, sor0{};
+        in_l0[0] = 0.75F;
+        require(detail::process_aux_convolver_block(*prep.ir, long_state, in_l0, in_r0, ol0, or0) ==
+                    detail::ConvolverProcessStatus::Ok, "long block 0 failed");
+        require(detail::process_aux_convolver_block(*short_prep.ir, short_state, z128, z128, sol0, sor0) ==
+                    detail::ConvolverProcessStatus::Ok, "short block 0 failed");
+        require(long_state.metadata.remaining_tail_frames == 1384ULL, "long_state tail after block 0 must be 1384");
+        require(short_state.metadata.remaining_tail_frames == 0ULL, "short_state tail after block 0 must be 0");
+
+        // Block 1 (64 frames): consecutive nonzero on long_state at frame 10, AND new shorter impulse on short_state at frame 10
+        std::array<float, 64U> in_l1{}, in_r1{}, ol1{}, or1{};
+        std::array<float, 64U> sol1{}, sor1{};
+        in_l1[10] = 0.5F;
+        require(detail::process_aux_convolver_block(*prep.ir, long_state, in_l1, in_r1, ol1, or1) ==
+                    detail::ConvolverProcessStatus::Ok, "long block 1 failed");
+        require(detail::process_aux_convolver_block(*short_prep.ir, short_state, in_l1, in_r1, sol1, sor1) ==
+                    detail::ConvolverProcessStatus::Ok, "short block 1 failed");
+        require(long_state.metadata.remaining_tail_frames == 1458ULL, "long_state tail after block 1 must be 1458");
+        require(short_state.metadata.remaining_tail_frames == 468ULL, "short_state tail after block 1 must be 468");
+
+        // Block 2 (128 frames): zero input on long_state, new impulse at frame 0 on short_state
+        std::array<float, 128U> ol2{}, or2{}, sol2{}, sor2{};
+        require(detail::process_aux_convolver_block(*prep.ir, long_state, z128, z128, ol2, or2) ==
+                    detail::ConvolverProcessStatus::Ok, "long block 2 failed");
+        require(detail::process_aux_convolver_block(*short_prep.ir, short_state, in_l0, in_r0, sol2, sor2) ==
+                    detail::ConvolverProcessStatus::Ok, "short block 2 failed");
+        require(long_state.metadata.remaining_tail_frames == 1330ULL, "long_state tail after block 2 must be 1330");
+        require(short_state.metadata.remaining_tail_frames == 394ULL, "short_state tail after block 2 must be 394");
+        require(std::max(long_state.metadata.remaining_tail_frames, short_state.metadata.remaining_tail_frames) == 1330ULL,
+                "shorter IR response must not shorten combined pending tail");
     }
 }
 

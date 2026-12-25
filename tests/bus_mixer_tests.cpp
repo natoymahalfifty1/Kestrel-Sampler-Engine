@@ -3064,8 +3064,12 @@ void test_dsp007d_plan_and_state_validation() {
                 "DSP-007d O(aux_bus_count) preflight must not scan FDL");
     }
 
-    // 8. 32 MiB kMaxConvolutionStateBytes budget (separate from 16 MiB scratch)
+    // 8. Separate convolution-state budget (kMaxConvolutionStateBytes vs kMaxMixerScratchBytes)
     {
+        // Note: With kMaxBuses=8 (aux<=7) and kMaxIrFrames=240000 (469 partitions), worst-case
+        // valid BusRoutingPlan uses 7 * 3,878,288 = 27,148,016 bytes (< 32 MiB kMaxConvolutionStateBytes).
+        // First verify 7 max-length 5s IR returns succeed under public allocate_bus_mixer_state()
+        // even though 27.1 MB > 16 MB kMaxMixerScratchBytes.
         kestrel::ConvolutionIrRegistry big_reg;
         kestrel::ConvolutionIrSource big_src{};
         big_src.interleaved_samples.assign(240000U, 0.0F);
@@ -3091,6 +3095,44 @@ void test_dsp007d_plan_and_state_validation() {
         require(kestrel::allocate_bus_mixer_state(*big_plan.plan, 1U, 128U, big_state).code ==
                     kestrel::BusMixerErrorCode::None,
                 "DSP-007d 27.1 MB conv state must succeed separately from 16 MB scratch budget");
+
+        // Now test the exact convolution-state budget enforcement directly using
+        // detail::allocate_bus_mixer_state_with_budget() with a 2-enabled + 1-disabled return plan.
+        // Single 1-partition AuxConvolverState logical bytes = 2 * 1 * 513 * 2 * 4 + 28,736 = 36,944 B.
+        constexpr std::size_t kSinglePartStateBytes = 36944U;
+        kestrel::BusMixerConfig b_cfg{};
+        b_cfg.enabled = true;
+        kestrel::AuxBusDefinition e0{}, e1{}, d0{};
+        e0.processing.id = "e0";
+        e0.convolution.enabled = true;
+        e0.convolution.ir = prep.ir;
+        e1.processing.id = "e1";
+        e1.convolution.enabled = true;
+        e1.convolution.ir = prep.ir;
+        d0.processing.id = "d0";
+        d0.convolution.enabled = false;
+        b_cfg.aux_buses = {e0, e1, d0};
+        const auto b_plan = kestrel::build_bus_routing_plan(m, b_cfg);
+        require(b_plan.ok(), "DSP-007d budget test plan failed");
+
+        // Below/at exact 2-return budget succeeds (disabled return adds 0 bytes)
+        kestrel::BusMixerState exact_budget_st{};
+        require(kestrel::detail::allocate_bus_mixer_state_with_budget(
+                    *b_plan.plan, 1U, 128U, kestrel::kMaxMixerScratchBytes,
+                    2U * kSinglePartStateBytes, exact_budget_st).code ==
+                    kestrel::BusMixerErrorCode::None,
+                "DSP-007d exact convolution state budget must succeed");
+
+        // 1 byte below 2-return budget fails with MemoryBudgetExceeded and preserves pre-existing state
+        kestrel::BusMixerState guard_st{};
+        guard_st.block_size = 99U;
+        require(kestrel::detail::allocate_bus_mixer_state_with_budget(
+                    *b_plan.plan, 1U, 128U, kestrel::kMaxMixerScratchBytes,
+                    2U * kSinglePartStateBytes - 1U, guard_st).code ==
+                    kestrel::BusMixerErrorCode::MemoryBudgetExceeded,
+                "DSP-007d exceeding convolution state budget must return MemoryBudgetExceeded");
+        require(guard_st.block_size == 99U,
+                "DSP-007d MemoryBudgetExceeded must leave pre-existing BusMixerState unchanged");
     }
 }
 
@@ -3231,6 +3273,53 @@ void test_dsp007d_processing_chain_mute_tail_and_no_alloc() {
                 "Muted aux return must not report pending mixer tail");
         require(kestrel::max_pending_convolution_tail_frames(*plan_res.plan, state) == 0U,
                 "Muted aux return must report 0 pending convolution tail");
+    }
+
+    // Direct max_pending_convolution_tail_frames() across multiple enabled returns + muted return
+    {
+        const auto long_ir = prep_ir(std::vector<float>(700U, 0.1F), 1U, kestrel::IrChannelLayout::Mono);
+        const auto muted_ir = prep_ir(std::vector<float>(2000U, 0.1F), 1U, kestrel::IrChannelLayout::Mono);
+
+        kestrel::BusMixerConfig cfg{};
+        cfg.enabled = true;
+        kestrel::AuxBusDefinition a0{}, a1{}, a2{};
+        a0.processing.id = "aux_short";
+        a0.convolution.enabled = true;
+        a0.convolution.ir = mono_ir; // L_IR = 1
+        a1.processing.id = "aux_long";
+        a1.convolution.enabled = true;
+        a1.convolution.ir = long_ir; // L_IR = 700
+        a2.processing.id = "aux_muted";
+        a2.processing.muted = true;
+        a2.convolution.enabled = true;
+        a2.convolution.ir = muted_ir; // L_IR = 2000 (muted)
+        cfg.aux_buses = {a0, a1, a2};
+        cfg.aux_sends = {
+            {"s0", "bus_1", "aux_short", 0.0F, kestrel::SendTapPoint::PreFader, true},
+            {"s1", "bus_1", "aux_long", 0.0F, kestrel::SendTapPoint::PreFader, true},
+            {"s2", "bus_1", "aux_muted", 0.0F, kestrel::SendTapPoint::PreFader, true},
+        };
+        kestrel::InstrumentManifest m2 = m;
+        m2.buses[0].id = "bus_1";
+        m2.groups[0].output_bus = "bus_1";
+        const auto plan_res = kestrel::build_bus_routing_plan(m2, cfg);
+        require(plan_res.ok(), "DSP-007d multi-return direct tail plan failed");
+        kestrel::BusMixerState st{};
+        require(kestrel::allocate_bus_mixer_state(*plan_res.plan, 1U, 128U, st).code ==
+                    kestrel::BusMixerErrorCode::None, "DSP-007d multi-return alloc failed");
+        st.bus_left[0] = 1.0F;
+        std::vector<float> ol(128U, 0.0F), or_s(128U, 0.0F);
+        require(kestrel::mix_and_process_buses(*plan_res.plan, st, ol, or_s) ==
+                    kestrel::BusMixerErrorCode::None, "DSP-007d multi-return mix failed");
+        // aux_short tail = (512 + 1 - 1) - 127 = 385; aux_long tail = (512 + 700 - 1) - 127 = 1084; aux_muted = ignored
+        require(st.aux_convolver_states[0].metadata.remaining_tail_frames == 385ULL,
+                "short return must have shorter pending tail (385)");
+        require(st.aux_convolver_states[1].metadata.remaining_tail_frames == 1084ULL,
+                "long return must have longer pending tail (1084)");
+        require(st.aux_convolver_states[2].metadata.remaining_tail_frames == 0ULL,
+                "muted return must remain frozen at 0");
+        require(kestrel::max_pending_convolution_tail_frames(*plan_res.plan, st) == 1084ULL,
+                "max_pending_convolution_tail_frames must return max across non-muted enabled returns (1084)");
     }
 }
 

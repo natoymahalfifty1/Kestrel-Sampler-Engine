@@ -273,6 +273,135 @@ BusMixerErrorCode validate_bus_routing_plan_and_state(
     return validate_enabled_mixer_filter_states(plan, state);
 }
 
+BusMixerError allocate_bus_mixer_state_with_budget(
+    const BusRoutingPlan& plan,
+    const std::size_t max_voices,
+    const std::size_t block_size,
+    const std::size_t max_scratch_bytes,
+    const std::size_t max_convolution_state_bytes,
+    BusMixerState& out_state) {
+    if (plan.use_legacy_fast_path) {
+        BusMixerState candidate{};
+        out_state.swap(candidate);
+        return BusMixerError{BusMixerErrorCode::None, {}};
+    }
+    if (plan.source_bus_count == 0U || plan.source_bus_count > kMaxBuses ||
+        plan.aux_bus_count > kMaxBuses - plan.source_bus_count ||
+        plan.aux_buses.size() != plan.aux_bus_count || plan.sends.size() > kMaxAuxSendDefinitions) {
+        return BusMixerError{BusMixerErrorCode::InvalidConfig, "invalid source/aux routing plan dimensions"};
+    }
+    if (!plan.use_legacy_fast_path && (block_size == 0U ||
+        plan.group_count > kMaxMixerGroups ||
+        plan.group_to_bus.size() != plan.group_count ||
+        plan.group_filters.size() != plan.group_count ||
+        plan.source_buses.size() != plan.source_bus_count)) {
+        return BusMixerError{BusMixerErrorCode::InvalidConfig, "invalid BusRoutingPlan or zero block_size"};
+    }
+    std::size_t voice_routing_bytes = 0U, bus_samples = 0U, group_samples = 0U, aux_samples = 0U;
+    std::size_t source_buffer_bytes = 0U, group_buffer_bytes = 0U, aux_buffer_bytes = 0U;
+    std::size_t group_state_bytes = 0U, bus_state_bytes = 0U, bus_eq_bytes = 0U, bus_comp_bytes = 0U;
+    std::size_t aux_state_bytes = 0U, aux_eq_bytes = 0U, aux_comp_bytes = 0U, total_bytes = 0U;
+    const std::size_t runtime_aux_count = plan.use_legacy_fast_path ? 0U : plan.aux_bus_count;
+    auto add_payload = [&total_bytes](const std::size_t bytes) noexcept {
+        return checked_add(total_bytes, bytes, total_bytes);
+    };
+    if (!detail::checked_mul(max_voices, sizeof(VoiceRoutingState), voice_routing_bytes) ||
+        !detail::checked_mul(plan.source_bus_count, block_size, bus_samples) ||
+        !detail::checked_mul(bus_samples, 2U * sizeof(float), source_buffer_bytes) ||
+        (plan.any_group_filter_enabled &&
+         (!detail::checked_mul(plan.group_count, block_size, group_samples) ||
+          !detail::checked_mul(group_samples, 2U * sizeof(float), group_buffer_bytes) ||
+          !detail::checked_mul(plan.group_count, sizeof(StereoFilterState), group_state_bytes))) ||
+        !detail::checked_mul(runtime_aux_count, block_size, aux_samples) ||
+        !detail::checked_mul(aux_samples, 2U * sizeof(float), aux_buffer_bytes) ||
+        (plan.any_bus_filter_enabled && !detail::checked_mul(plan.source_bus_count, sizeof(StereoFilterState), bus_state_bytes)) ||
+        (plan.any_bus_eq_enabled && !detail::checked_mul(plan.source_bus_count, sizeof(StereoEqState), bus_eq_bytes)) ||
+        (plan.any_bus_comp_enabled && !detail::checked_mul(plan.source_bus_count, sizeof(CompressorState), bus_comp_bytes)) ||
+        (plan.any_aux_filter_enabled && !detail::checked_mul(runtime_aux_count, sizeof(StereoFilterState), aux_state_bytes)) ||
+        (plan.any_aux_eq_enabled && !detail::checked_mul(runtime_aux_count, sizeof(StereoEqState), aux_eq_bytes)) ||
+        (plan.any_aux_comp_enabled && !detail::checked_mul(runtime_aux_count, sizeof(CompressorState), aux_comp_bytes))) {
+        return BusMixerError{BusMixerErrorCode::MemoryBudgetExceeded, "mixer scratch size overflow"};
+    }
+    const std::size_t master_eq_bytes = plan.master_eq.enabled ? sizeof(StereoEqState) : 0U;
+    const std::size_t master_comp_bytes = plan.master_compressor.enabled ? sizeof(CompressorState) : 0U;
+    if (!add_payload(voice_routing_bytes) || !add_payload(source_buffer_bytes) ||
+        !add_payload(group_buffer_bytes) || !add_payload(aux_buffer_bytes) ||
+        !add_payload(group_state_bytes) || !add_payload(bus_state_bytes) || !add_payload(bus_eq_bytes) ||
+        !add_payload(bus_comp_bytes) || !add_payload(master_eq_bytes) || !add_payload(master_comp_bytes) ||
+        !add_payload(aux_state_bytes) || !add_payload(aux_eq_bytes) || !add_payload(aux_comp_bytes) ||
+        total_bytes > max_scratch_bytes) {
+        return BusMixerError{BusMixerErrorCode::MemoryBudgetExceeded, "mixer scratch allocation exceeds kMaxMixerScratchBytes"};
+    }
+
+    std::size_t conv_state_bytes = 0U;
+    if (!plan.use_legacy_fast_path && plan.any_aux_convolution_enabled) {
+        for (std::size_t a = 0U; a < runtime_aux_count; ++a) {
+            const ResolvedBusConfig& aux = plan.aux_buses[a];
+            if (!aux.convolution_enabled) {
+                continue;
+            }
+            if (aux.convolution_ir == nullptr || !is_valid_prepared_ir(*aux.convolution_ir)) {
+                return BusMixerError{BusMixerErrorCode::InvalidConfig, "invalid prepared IR in BusRoutingPlan"};
+            }
+            std::size_t aux_conv_bytes = 0U;
+            if (!detail::compute_aux_convolver_state_bytes(
+                    aux.convolution_ir->metadata.partition_count, aux_conv_bytes) ||
+                !checked_add(conv_state_bytes, aux_conv_bytes, conv_state_bytes) ||
+                conv_state_bytes > max_convolution_state_bytes) {
+                return BusMixerError{
+                    BusMixerErrorCode::MemoryBudgetExceeded,
+                    "convolution state allocation exceeds kMaxConvolutionStateBytes"};
+            }
+        }
+    }
+
+    BusMixerState candidate{};
+    try {
+        if (!plan.use_legacy_fast_path) {
+            candidate.block_size = block_size;
+            candidate.voice_routing.assign(max_voices, VoiceRoutingState{});
+            candidate.bus_left.assign(bus_samples, 0.0F);
+            candidate.bus_right.assign(bus_samples, 0.0F);
+            candidate.aux_left.assign(aux_samples, 0.0F);
+            candidate.aux_right.assign(aux_samples, 0.0F);
+            if (plan.any_group_filter_enabled) {
+                candidate.group_left.assign(group_samples, 0.0F);
+                candidate.group_right.assign(group_samples, 0.0F);
+                candidate.group_states.assign(plan.group_count, StereoFilterState{});
+            }
+            if (plan.any_bus_filter_enabled) candidate.bus_states.assign(plan.source_bus_count, StereoFilterState{});
+            if (plan.any_bus_eq_enabled) candidate.bus_eq_states.assign(plan.source_bus_count, StereoEqState{});
+            if (plan.master_eq.enabled) candidate.master_eq_state.assign(1U, StereoEqState{});
+            if (plan.any_bus_comp_enabled) candidate.bus_comp_states.assign(plan.source_bus_count, CompressorState{});
+            if (plan.master_compressor.enabled) candidate.master_comp_state.assign(1U, CompressorState{});
+            if (plan.any_aux_filter_enabled) candidate.aux_states.assign(runtime_aux_count, StereoFilterState{});
+            if (plan.any_aux_eq_enabled) candidate.aux_eq_states.assign(runtime_aux_count, StereoEqState{});
+            if (plan.any_aux_comp_enabled) candidate.aux_comp_states.assign(runtime_aux_count, CompressorState{});
+            if (plan.any_aux_convolution_enabled) {
+                candidate.aux_convolver_states.resize(runtime_aux_count);
+                for (std::size_t a = 0U; a < runtime_aux_count; ++a) {
+                    const ResolvedBusConfig& aux = plan.aux_buses[a];
+                    if (!aux.convolution_enabled) {
+                        continue;
+                    }
+                    if (!detail::allocate_aux_convolver_state(
+                            *aux.convolution_ir,
+                            aux.convolution_wet_trim_linear,
+                            candidate.aux_convolver_states[a])) {
+                        return BusMixerError{BusMixerErrorCode::AllocationFailed, {}};
+                    }
+                }
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        return BusMixerError{BusMixerErrorCode::AllocationFailed, {}};
+    } catch (const std::length_error&) {
+        return BusMixerError{BusMixerErrorCode::MemoryBudgetExceeded, {}};
+    }
+    out_state.swap(candidate);
+    return BusMixerError{BusMixerErrorCode::None, {}};
+}
+
 } // namespace detail
 
 BusRoutingPlanResult build_bus_routing_plan(
@@ -663,126 +792,8 @@ BusMixerError allocate_bus_mixer_state(
     const std::size_t max_voices,
     const std::size_t block_size,
     BusMixerState& out_state) {
-    if (plan.use_legacy_fast_path) {
-        BusMixerState candidate{};
-        out_state.swap(candidate);
-        return BusMixerError{BusMixerErrorCode::None, {}};
-    }
-    if (plan.source_bus_count == 0U || plan.source_bus_count > kMaxBuses ||
-        plan.aux_bus_count > kMaxBuses - plan.source_bus_count ||
-        plan.aux_buses.size() != plan.aux_bus_count || plan.sends.size() > kMaxAuxSendDefinitions) {
-        return BusMixerError{BusMixerErrorCode::InvalidConfig, "invalid source/aux routing plan dimensions"};
-    }
-    if (!plan.use_legacy_fast_path && (block_size == 0U ||
-        plan.group_count > kMaxMixerGroups ||
-        plan.group_to_bus.size() != plan.group_count ||
-        plan.group_filters.size() != plan.group_count ||
-        plan.source_buses.size() != plan.source_bus_count)) {
-        return BusMixerError{BusMixerErrorCode::InvalidConfig, "invalid BusRoutingPlan or zero block_size"};
-    }
-    std::size_t voice_routing_bytes = 0U, bus_samples = 0U, group_samples = 0U, aux_samples = 0U;
-    std::size_t source_buffer_bytes = 0U, group_buffer_bytes = 0U, aux_buffer_bytes = 0U;
-    std::size_t group_state_bytes = 0U, bus_state_bytes = 0U, bus_eq_bytes = 0U, bus_comp_bytes = 0U;
-    std::size_t aux_state_bytes = 0U, aux_eq_bytes = 0U, aux_comp_bytes = 0U, total_bytes = 0U;
-    const std::size_t runtime_aux_count = plan.use_legacy_fast_path ? 0U : plan.aux_bus_count;
-    auto add_payload = [&total_bytes](const std::size_t bytes) noexcept {
-        return checked_add(total_bytes, bytes, total_bytes);
-    };
-    if (!detail::checked_mul(max_voices, sizeof(VoiceRoutingState), voice_routing_bytes) ||
-        !detail::checked_mul(plan.source_bus_count, block_size, bus_samples) ||
-        !detail::checked_mul(bus_samples, 2U * sizeof(float), source_buffer_bytes) ||
-        (plan.any_group_filter_enabled &&
-         (!detail::checked_mul(plan.group_count, block_size, group_samples) ||
-          !detail::checked_mul(group_samples, 2U * sizeof(float), group_buffer_bytes) ||
-          !detail::checked_mul(plan.group_count, sizeof(StereoFilterState), group_state_bytes))) ||
-        !detail::checked_mul(runtime_aux_count, block_size, aux_samples) ||
-        !detail::checked_mul(aux_samples, 2U * sizeof(float), aux_buffer_bytes) ||
-        (plan.any_bus_filter_enabled && !detail::checked_mul(plan.source_bus_count, sizeof(StereoFilterState), bus_state_bytes)) ||
-        (plan.any_bus_eq_enabled && !detail::checked_mul(plan.source_bus_count, sizeof(StereoEqState), bus_eq_bytes)) ||
-        (plan.any_bus_comp_enabled && !detail::checked_mul(plan.source_bus_count, sizeof(CompressorState), bus_comp_bytes)) ||
-        (plan.any_aux_filter_enabled && !detail::checked_mul(runtime_aux_count, sizeof(StereoFilterState), aux_state_bytes)) ||
-        (plan.any_aux_eq_enabled && !detail::checked_mul(runtime_aux_count, sizeof(StereoEqState), aux_eq_bytes)) ||
-        (plan.any_aux_comp_enabled && !detail::checked_mul(runtime_aux_count, sizeof(CompressorState), aux_comp_bytes))) {
-        return BusMixerError{BusMixerErrorCode::MemoryBudgetExceeded, "mixer scratch size overflow"};
-    }
-    const std::size_t master_eq_bytes = plan.master_eq.enabled ? sizeof(StereoEqState) : 0U;
-    const std::size_t master_comp_bytes = plan.master_compressor.enabled ? sizeof(CompressorState) : 0U;
-    if (!add_payload(voice_routing_bytes) || !add_payload(source_buffer_bytes) ||
-        !add_payload(group_buffer_bytes) || !add_payload(aux_buffer_bytes) ||
-        !add_payload(group_state_bytes) || !add_payload(bus_state_bytes) || !add_payload(bus_eq_bytes) ||
-        !add_payload(bus_comp_bytes) || !add_payload(master_eq_bytes) || !add_payload(master_comp_bytes) ||
-        !add_payload(aux_state_bytes) || !add_payload(aux_eq_bytes) || !add_payload(aux_comp_bytes) ||
-        total_bytes > kMaxMixerScratchBytes) {
-        return BusMixerError{BusMixerErrorCode::MemoryBudgetExceeded, "mixer scratch allocation exceeds kMaxMixerScratchBytes"};
-    }
-
-    std::size_t conv_state_bytes = 0U;
-    if (!plan.use_legacy_fast_path && plan.any_aux_convolution_enabled) {
-        for (std::size_t a = 0U; a < runtime_aux_count; ++a) {
-            const ResolvedBusConfig& aux = plan.aux_buses[a];
-            if (!aux.convolution_enabled) {
-                continue;
-            }
-            if (aux.convolution_ir == nullptr || !is_valid_prepared_ir(*aux.convolution_ir)) {
-                return BusMixerError{BusMixerErrorCode::InvalidConfig, "invalid prepared IR in BusRoutingPlan"};
-            }
-            std::size_t aux_conv_bytes = 0U;
-            if (!detail::compute_aux_convolver_state_bytes(
-                    aux.convolution_ir->metadata.partition_count, aux_conv_bytes) ||
-                !checked_add(conv_state_bytes, aux_conv_bytes, conv_state_bytes) ||
-                conv_state_bytes > kMaxConvolutionStateBytes) {
-                return BusMixerError{
-                    BusMixerErrorCode::MemoryBudgetExceeded,
-                    "convolution state allocation exceeds kMaxConvolutionStateBytes"};
-            }
-        }
-    }
-
-    BusMixerState candidate{};
-    try {
-        if (!plan.use_legacy_fast_path) {
-            candidate.block_size = block_size;
-            candidate.voice_routing.assign(max_voices, VoiceRoutingState{});
-            candidate.bus_left.assign(bus_samples, 0.0F);
-            candidate.bus_right.assign(bus_samples, 0.0F);
-            candidate.aux_left.assign(aux_samples, 0.0F);
-            candidate.aux_right.assign(aux_samples, 0.0F);
-            if (plan.any_group_filter_enabled) {
-                candidate.group_left.assign(group_samples, 0.0F);
-                candidate.group_right.assign(group_samples, 0.0F);
-                candidate.group_states.assign(plan.group_count, StereoFilterState{});
-            }
-            if (plan.any_bus_filter_enabled) candidate.bus_states.assign(plan.source_bus_count, StereoFilterState{});
-            if (plan.any_bus_eq_enabled) candidate.bus_eq_states.assign(plan.source_bus_count, StereoEqState{});
-            if (plan.master_eq.enabled) candidate.master_eq_state.assign(1U, StereoEqState{});
-            if (plan.any_bus_comp_enabled) candidate.bus_comp_states.assign(plan.source_bus_count, CompressorState{});
-            if (plan.master_compressor.enabled) candidate.master_comp_state.assign(1U, CompressorState{});
-            if (plan.any_aux_filter_enabled) candidate.aux_states.assign(runtime_aux_count, StereoFilterState{});
-            if (plan.any_aux_eq_enabled) candidate.aux_eq_states.assign(runtime_aux_count, StereoEqState{});
-            if (plan.any_aux_comp_enabled) candidate.aux_comp_states.assign(runtime_aux_count, CompressorState{});
-            if (plan.any_aux_convolution_enabled) {
-                candidate.aux_convolver_states.resize(runtime_aux_count);
-                for (std::size_t a = 0U; a < runtime_aux_count; ++a) {
-                    const ResolvedBusConfig& aux = plan.aux_buses[a];
-                    if (!aux.convolution_enabled) {
-                        continue;
-                    }
-                    if (!detail::allocate_aux_convolver_state(
-                            *aux.convolution_ir,
-                            aux.convolution_wet_trim_linear,
-                            candidate.aux_convolver_states[a])) {
-                        return BusMixerError{BusMixerErrorCode::AllocationFailed, {}};
-                    }
-                }
-            }
-        }
-    } catch (const std::bad_alloc&) {
-        return BusMixerError{BusMixerErrorCode::AllocationFailed, {}};
-    } catch (const std::length_error&) {
-        return BusMixerError{BusMixerErrorCode::MemoryBudgetExceeded, {}};
-    }
-    out_state.swap(candidate);
-    return BusMixerError{BusMixerErrorCode::None, {}};
+    return detail::allocate_bus_mixer_state_with_budget(
+        plan, max_voices, block_size, kMaxMixerScratchBytes, kMaxConvolutionStateBytes, out_state);
 }
 
 BusMixerErrorCode validate_enabled_mixer_filter_states(
