@@ -102,3 +102,24 @@ Acceptance evidence:
 The acceptance is limited to DSP-007d and its implemented integration scope. All accepted DSP-006 and DSP-007a/b/c contracts remain authoritative.
 
 **DSP-007e remains unauthorized.** No DSP-007e implementation work may begin without separate explicit user authorization.
+
+
+## DSP-007e Implementation Authorization
+
+The user explicitly authorized implementation of **DSP-007e — Benchmark Suite, Synthetic Listening Evidence Pack, and ROADMAP completion update** on **2026-12-25**, following formal acceptance and merge of DSP-007d.
+
+**Authorized branch:** `feature/kse-006-dsp-007e-benchmarks-listening-pack`  
+**Base:** `main` at `647ee230a0dcff3d26a33217d90859d00eb6d94f`
+
+Authorized scope is limited to the DSP-007e exit gate in the accepted DSP-007 R4 design plan:
+- A separate benchmark executable/suite measuring average, worst-case single-call, hop-boundary, non-hop, and MIDI-split chunk timings.
+- Coverage across return counts `{1, 4, 7}`, IR layouts `{Mono, Stereo, TrueStereo4}`, IR durations `{1.0 s, 2.5 s, 5.0 s}`, and block sizes `{1, 17, 64, 128, 512, 4096}`.
+- Record CPU model, clock, affinity, warm/cold cache conditions, compiler/build mode, and raw results. Do not claim real-time safety or a real-time factor unless measured evidence supports it.
+- A synthetic-only listening evidence pack covering Dirac, short/long room, exponential decay, stereo separation, true-stereo crossfeed, multi-return, tail continuation, and matched loudness (`-20.0 dBFS`, `|dRMS| <= 0.1 dB`).
+- Update `ROADMAP.md` only to reflect DSP-007 completion when all accepted exit gates are met.
+
+Preserve all accepted DSP-006 and DSP-007a/b/c/d contracts. Use synthetic IRs only; do not include proprietary IRs, Synthage/Kontakt assets, or third-party FFT dependencies. Do not change Manifest Schema v1 or its JSON parser. Do not perform unrelated refactoring.
+
+The benchmark suite and listening pack must not make unsupported claims about callback real-time safety. Report worst-case hop-boundary timing transparently across MSVC, GCC, and Clang Release. Listening artifacts must include reproducible generation parameters and matched-loudness verification; if actual human listening review is required, do not represent automated signal analysis as subjective listening.
+
+This authorization permits DSP-007e implementation only. It does not authorize future DSP-008 work.

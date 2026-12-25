@@ -363,4 +363,19 @@ if(KESTREL_BUILD_TESTS)
         target_compile_options(kestrel_dsp_convolution_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
     add_test(NAME kestrel_dsp_convolution_tests COMMAND kestrel_dsp_convolution_tests)
+
+    add_executable(kestrel_dsp007_convolution_listening_tests
+        tests/dsp007_convolution_listening_tests.cpp
+    )
+    target_link_libraries(kestrel_dsp007_convolution_listening_tests PRIVATE kestrel_core)
+    target_compile_definitions(kestrel_dsp007_convolution_listening_tests PRIVATE
+        KESTREL_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+    target_compile_features(kestrel_dsp007_convolution_listening_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(kestrel_dsp007_convolution_listening_tests PRIVATE /W4 /WX /permissive-)
+    else()
+        target_compile_options(kestrel_dsp007_convolution_listening_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME kestrel_dsp007_convolution_listening_tests COMMAND kestrel_dsp007_convolution_listening_tests)
 endif()

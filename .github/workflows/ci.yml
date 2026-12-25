@@ -29,6 +29,10 @@ jobs:
         env:
           KESTREL_DSP006_AUX_LISTENING_DIR: ${{ github.workspace }}/golden-artifacts/listening_dsp006_aux
         run: ./build/kestrel_dsp006_aux_listening_tests
+      - name: Generate DSP-007 Convolution Listening Pack
+        env:
+          KESTREL_DSP007_LISTENING_DIR: ${{ github.workspace }}/golden-artifacts/listening_dsp007_convolution
+        run: ./build/kestrel_dsp007_convolution_listening_tests
       - name: Upload Golden Reference Audio Artifact
         uses: actions/upload-artifact@v4
         with:
@@ -41,5 +45,12 @@ jobs:
         with:
           name: kse-006-dsp-006-aux-listening-${{ github.run_number }}
           path: golden-artifacts/listening_dsp006_aux/
+          retention-days: 30
+          if-no-files-found: error
+      - name: Upload DSP-007 Convolution Listening Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kse-006-dsp-007-convolution-listening-${{ github.run_number }}
+          path: golden-artifacts/listening_dsp007_convolution/
           retention-days: 30
           if-no-files-found: error
