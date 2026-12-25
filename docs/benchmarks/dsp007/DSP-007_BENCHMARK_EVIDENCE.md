@@ -48,6 +48,6 @@
 | Clang | 7 | TrueStereo4 | 5.0 | 4096 | 64 (512) | 391248.129 | 416703.666 | NA | NA | 416703.666 | 49737.991 | 49802.277 | 399479.655 (8) |
 
 ## 4. Performance Interpretation & Real-Time Deadline Disclosure
-- Non-hop calls perform only FIFO ingress/egress and downstream aux DSP (`2.8–335.7 µs` observed max).
+- Non-hop calls execute the full `mix_and_process_buses()` path—including structural and input-finiteness preflight, output and auxiliary scratch clearing, source-bus processing and direct-output summing, auxiliary send accumulation, and auxiliary FIFO ingress/egress plus return processing—skipping only the `512`-frame hop-boundary FFT/FDL convolution work for that call (`2.8–335.7 µs` observed max).
 - Hop-boundary calls (`512`-frame FDL/FFT work) dominate observed maxima. For `1` Mono `1.0 s` return at `block_size=128`, observed single-hop maxima are `969.0–1209.1 µs` (`0.97–1.21 ms`, within `2.67 ms` @ `128` frames).
 - For **`7` concurrent `5.0 s` TrueStereo4 returns** (`469` partitions × `7` = `3,283` partition-returns, `~6.74M` complex multiplies per hop), **observed single-hop maxima are `43.8–385.4 ms`** (and `366.4–649.7 ms` at `block_size=4096` across 8 hops), which **exceeds real-time audio buffer deadlines** (`10.67 ms` for 512 frames). Uniform-partition (`B=512`) convolution at that maximum poly-return scale is suitable for offline rendering or must be bounded in live host presets; non-uniform partitioned convolution is deferred beyond DSP-007.
