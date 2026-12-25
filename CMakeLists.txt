@@ -14,6 +14,7 @@ add_library(kestrel_core
     src/bus_mixer.cpp
     src/dsp_compressor.cpp
     src/dsp_eq.cpp
+    src/dsp_fft.cpp
     src/filter_svf.cpp
     src/instrument_manifest.cpp
     src/json_parser.cpp
@@ -315,4 +316,19 @@ if(KESTREL_BUILD_TESTS)
         target_compile_options(kestrel_dsp006_aux_listening_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
     add_test(NAME kestrel_dsp006_aux_listening_tests COMMAND kestrel_dsp006_aux_listening_tests)
+
+    add_executable(kestrel_dsp_fft_tests
+        tests/dsp_fft_tests.cpp
+    )
+    target_link_libraries(kestrel_dsp_fft_tests PRIVATE kestrel_core)
+    target_include_directories(kestrel_dsp_fft_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_compile_features(kestrel_dsp_fft_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(kestrel_dsp_fft_tests PRIVATE /W4 /WX /permissive-)
+    else()
+        target_compile_options(kestrel_dsp_fft_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME kestrel_dsp_fft_tests COMMAND kestrel_dsp_fft_tests)
 endif()

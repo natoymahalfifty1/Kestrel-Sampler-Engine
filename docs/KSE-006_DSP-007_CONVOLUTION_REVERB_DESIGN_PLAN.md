@@ -311,3 +311,12 @@ The user formally accepted the DSP-007 design and the following five decisions o
 - DSP-007 implementation has **not started** and remains unauthorized until the user gives a separate, explicit implementation authorization.
 - All real-time performance claims remain subject to the benchmark and verification gates in Section 11; real-time safety is not yet established.
 - The five accepted decisions above supersede the earlier unresolved alternatives. Other implementation-level details must conform to this accepted document and be reviewed through the planned milestone gates.
+
+---
+
+## 14. Phase-Specific Implementation Authorization Addendum (2026-12-25)
+
+- **Authorized Phase:** **DSP-007a only** (authorized by the user on **2026-12-25**).
+- **Authorized Scope:** `kestrel::detail::RealFft`, `kestrel::detail::TwiddleTable` (`src/dsp_fft.hpp`, `src/dsp_fft.cpp`), `tests/dsp_fft_tests.cpp` (`kestrel_dsp_fft_tests`), and necessary `CMakeLists.txt` registration. `src/audio_analysis.cpp` and `include/kestrel/audio_analysis.hpp` remain untouched.
+- **Unauthorized Phases:** **DSP-007b, DSP-007c, DSP-007d, and DSP-007e remain unauthorized** until separately approved by the user.
+- **Accepted Architecture Preserved:** The five accepted DSP-007 architecture decisions in Section 13 remain unchanged.
