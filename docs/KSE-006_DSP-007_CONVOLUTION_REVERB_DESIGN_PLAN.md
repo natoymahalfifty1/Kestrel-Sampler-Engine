@@ -1,7 +1,7 @@
 # KSE-006 DSP-007 — Partitioned Convolution Reverb Design & Architecture Plan
 
 **Revision:** `R4` (Final Tail Boundary and Preparation Safety Clarification)
-**Status:** `DESIGN ONLY — Proposed for Independent Review and Formal User Acceptance`
+**Status:** `FORMALLY ACCEPTED — DESIGN/ARCHITECTURE ONLY (2026-12-25); IMPLEMENTATION NOT AUTHORIZED`
 **Repository:** `natoymahalfifty1/Kestrel-Sampler-Engine`
 **Base Branch / Commit:** `main` @ `57c8bd8dc5fc9475504a35a57303890dba3e4faa` (Merged PR `#30`, KSE-006 DSP-006)
 **Design Branch:** `design/kse-006-dsp-007-convolution-reverb`
@@ -24,7 +24,7 @@ DSP-006 (`IMP-001`–`IMP-003` + `LST-001`) established deterministic pre/post-f
 - **O(1) Structural RT Preflight & Hop-Boundary Risk:** RT preflight checks structural invariants in `O(aux_bus_count)` without scanning FDL buffers; data finiteness is checked at point-of-use. Full FDL MAC work (`962,388` complex multiplies per return) executes at each `512`-frame hop boundary, so real-time safety is **not claimed** until worst-case hop-boundary timing is measured.
 
 > [!NOTE]
-> **Accepted Contracts vs. Proposed Decisions:** `[ACCEPTED]` marks existing KSE-005/DSP-006 contracts verified in `main` (`57c8bd8dc5fc9475504a35a57303890dba3e4faa`); `[PROPOSED]` marks new DSP-007 design choices awaiting formal user acceptance.
+> **Acceptance Legend:** `[ACCEPTED]` marks existing KSE-005/DSP-006 contracts verified in `main` (`57c8bd8dc5fc9475504a35a57303890dba3e4faa`). The DSP-007 architecture and five design decisions in Section 13 were formally accepted by the user on **2026-12-25**. This is design/architecture acceptance only; implementation remains unauthorized.
 
 ---
 
@@ -294,10 +294,20 @@ UPOLS (`B = 512`, `N = 1024`, `K = 513`, `10.67 ms` latency) is selected over UP
 
 ---
 
-## 13. Unresolved Design Decisions (Requiring Formal User Acceptance)
+## 13. Formal Design Acceptance Record (2026-12-25)
 
-1. **Maximum IR Duration (`5.0 s` vs. `10.0 s` at `48 kHz`).**
-2. **Partition Size (`B = 512` / `10.67 ms` vs. `B = 256` / `5.33 ms`).**
-3. **API-Only Configuration vs. Manifest Schema v2.**
-4. **Off-RT `WindowedSinc32` Resampling for Non-48 kHz IRs.**
-5. **Convolution Placement Before Auxiliary `SVF -> EQ -> Compressor`.**
+The user formally accepted the DSP-007 design and the following five decisions on **2026-12-25**. These decisions are the accepted architecture baseline for future implementation planning:
+
+1. **Maximum IR Duration — ACCEPTED: 5.0 seconds** at 48 kHz (`240,000` frames). The 10.0-second alternative is not part of the accepted DSP-007 scope.
+2. **Partition Size — ACCEPTED: B = 512** (`N = 1024`, fixed algorithmic latency of approximately `10.67 ms`). The B = 256 alternative is not part of the accepted DSP-007 scope.
+3. **Configuration — ACCEPTED: API-only.** Keep Manifest Schema v1 and its JSON parser unchanged; Manifest Schema v2 is deferred.
+4. **IR Resampling — ACCEPTED: allow off-RT WindowedSinc32 resampling** for supported non-48 kHz sources, using the bounded preparation and exact output-frame rules in Section 6.
+5. **Auxiliary Chain Placement — ACCEPTED: convolution before Aux SVF -> EQ -> Compressor**, followed by Aux Gain and Pan.
+
+### Acceptance Boundary
+
+- This is **formal design/architecture acceptance only**. It approves the documented contracts and decisions as the DSP-007 design baseline.
+- It does **not** authorize C++ implementation, test implementation, CMake/CI changes, or any runtime modification.
+- DSP-007 implementation has **not started** and remains unauthorized until the user gives a separate, explicit implementation authorization.
+- All real-time performance claims remain subject to the benchmark and verification gates in Section 11; real-time safety is not yet established.
+- The five accepted decisions above supersede the earlier unresolved alternatives. Other implementation-level details must conform to this accepted document and be reviewed through the planned milestone gates.
