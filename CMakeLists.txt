@@ -305,6 +305,9 @@ if(KESTREL_BUILD_TESTS)
         tests/dsp006_aux_listening_tests.cpp
     )
     target_link_libraries(kestrel_dsp006_aux_listening_tests PRIVATE kestrel_core)
+    target_compile_definitions(kestrel_dsp006_aux_listening_tests PRIVATE
+        KESTREL_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+    )
     target_compile_features(kestrel_dsp006_aux_listening_tests PRIVATE cxx_std_20)
     if(MSVC)
         target_compile_options(kestrel_dsp006_aux_listening_tests PRIVATE /W4 /WX /permissive-)

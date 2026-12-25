@@ -7,7 +7,8 @@
 ## 1. Scope & Implementation Summary
 `LST-001` adds a deterministic, production-rendered auxiliary sends listening evidence pack (`tests/dsp006_aux_listening_tests.cpp`, CTest target `kestrel_dsp006_aux_listening_tests`) covering all eight DSP-006 scenarios (**A–H**) without modifying production DSP code (`src/bus_mixer.cpp`, `src/sample_cursor.cpp`, or DSP headers).
 
-- **CMake:** Added `kestrel_dsp006_aux_listening_tests` (`cxx_std_20`, `/W4 /WX /permissive-` on MSVC, `-Wall -Wextra -Wpedantic -Werror` on GCC/Clang) and registered it in CTest (`22` total CTest targets).
+- **CMake:** Added `kestrel_dsp006_aux_listening_tests` (`cxx_std_20`, `/W4 /WX /permissive-` on MSVC, `-Wall -Wextra -Wpedantic -Werror` on GCC/Clang, `KESTREL_SOURCE_DIR` compile definition) and registered it in CTest (`22` total CTest targets).
+- **CI Packaging Fix (`fix(dsp-006)`):** Added canonical tracked documentation under `docs/` (`KSE-006_DSP-006_LST-001_LISTENING_INSTRUCTIONS.md` and `KSE-006_DSP-006_LST-001_RESPONSE_TEMPLATE.md`) and updated `kestrel_dsp006_aux_listening_tests` to copy and validate both files in the configured output directory on every run so the CI artifact `kse-006-dsp-006-aux-listening-<run_number>` contains all **25** expected files (`22` WAVs + `dsp006_aux_listening_manifest.json` + `LISTENING_INSTRUCTIONS.md` + `DSP006_AUX_LISTENING_RESPONSE_TEMPLATE.md`).
 - **CI (`.github/workflows/ci.yml`):** Added `Generate DSP-006 Auxiliary Sends Listening Pack` (`KESTREL_DSP006_AUX_LISTENING_DIR=${{ github.workspace }}/golden-artifacts/listening_dsp006_aux`) and `Upload DSP-006 Auxiliary Sends Listening Artifact` (`kse-006-dsp-006-aux-listening-${{ github.run_number }}`), preserving existing KSE-005 golden and extended listening uploads.
 
 ## 2. Eight Listening Scenarios & Exact Generated Files (`48 kHz`, Stereo, IEEE Float32)

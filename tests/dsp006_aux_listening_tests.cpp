@@ -303,6 +303,48 @@ void run() {
         require(manifest_text.find(e.file)!=std::string::npos&&manifest_text.find(e.hash)!=std::string::npos,"manifest entry missing filename or SHA-256");
     }
     write_manifest(out,es);require(read_bytes(manifest_path)==manifest_bytes,"manifest regeneration is not deterministic");
+
+    const std::filesystem::path docs_dir = std::filesystem::path(KESTREL_SOURCE_DIR) / "docs";
+    const std::filesystem::path inst_src = docs_dir / "KSE-006_DSP-006_LST-001_LISTENING_INSTRUCTIONS.md";
+    const std::filesystem::path tmpl_src = docs_dir / "KSE-006_DSP-006_LST-001_RESPONSE_TEMPLATE.md";
+    const std::filesystem::path inst_dst = out / "LISTENING_INSTRUCTIONS.md";
+    const std::filesystem::path tmpl_dst = out / "DSP006_AUX_LISTENING_RESPONSE_TEMPLATE.md";
+    require(std::filesystem::exists(inst_src) && std::filesystem::exists(tmpl_src),
+            "canonical listening markdown source files missing under docs/");
+    std::filesystem::copy_file(inst_src, inst_dst, std::filesystem::copy_options::overwrite_existing);
+    std::filesystem::copy_file(tmpl_src, tmpl_dst, std::filesystem::copy_options::overwrite_existing);
+
+    const auto inst_bytes = read_bytes(inst_dst);
+    const auto tmpl_bytes = read_bytes(tmpl_dst);
+    require(!inst_bytes.empty() && !tmpl_bytes.empty(), "packaged listening markdown files must be non-empty");
+    const std::string inst_text(inst_bytes.begin(), inst_bytes.end());
+    const std::string tmpl_text(tmpl_bytes.begin(), tmpl_bytes.end());
+    for (const char* sc : {"LST-001-A", "LST-001-B", "LST-001-C", "LST-001-D",
+                           "LST-001-E", "LST-001-F", "LST-001-G", "LST-001-H"}) {
+        require(inst_text.find(sc) != std::string::npos, "LISTENING_INSTRUCTIONS.md missing scenario");
+        require(tmpl_text.find(sc) != std::string::npos, "RESPONSE_TEMPLATE.md missing scenario");
+    }
+    for (const char* field : {"Difference heard:", "Clear difference:", "Clicks, pops, or distortion:",
+                              "Unexpected pumping or level changes:", "Stereo behavior correct:",
+                              "Tail behavior natural:", "Preferred version:", "Human listening acceptance: Pending"}) {
+        require(tmpl_text.find(field) != std::string::npos, "RESPONSE_TEMPLATE.md missing required field");
+    }
+
+    std::size_t wav_count = 0U;
+    std::size_t total_package_files = 0U;
+    for (const auto& entry_it : std::filesystem::directory_iterator(out)) {
+        if (entry_it.is_regular_file()) {
+            ++total_package_files;
+            if (entry_it.path().extension() == ".wav") {
+                ++wav_count;
+            }
+        }
+    }
+    require(wav_count == 22U, "expected 22 WAV files in listening package");
+    require(std::filesystem::exists(manifest_path) && std::filesystem::exists(inst_dst) && std::filesystem::exists(tmpl_dst),
+            "expected manifest and both markdown files in listening package");
+    require(total_package_files >= 25U, "listening package missing expected 25 files");
+
     std::error_code ec;std::filesystem::remove_all(temp,ec);
     std::cout<<"[PASS] LST-001 generated and validated "<<es.size()<<" production-rendered WAV recordings in "<<out.string()<<"\n";
 }
