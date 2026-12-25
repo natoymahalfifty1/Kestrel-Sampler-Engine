@@ -2,7 +2,7 @@
 
 - **Branch:** `feature/kse-006-dsp-006-imp001-routing-api`
 - **PR:** `#30` (`https://github.com/natoymahalfifty1/Kestrel-Sampler-Engine/pull/30`, OPEN, Draft)
-- **Status:** **Implementation & Automated Verification Complete; Human Listening Acceptance Pending**
+- **Status:** **Accepted by the user on 2026-12-25 following delegated objective engineering and signal-quality review. Manual headphone listening was explicitly waived; no subjective headphone-listening claim is made.**
 
 ## 1. Scope & Implementation Summary
 `LST-001` adds a deterministic, production-rendered auxiliary sends listening evidence pack (`tests/dsp006_aux_listening_tests.cpp`, CTest target `kestrel_dsp006_aux_listening_tests`) covering all eight DSP-006 scenarios (**A–H**) without modifying production DSP code (`src/bus_mixer.cpp`, `src/sample_cursor.cpp`, or DSP headers).
@@ -38,6 +38,6 @@ All `22` recordings (`16` native + `6` matched-loudness for B, C, D) are written
 - **`git diff --check`:** **PASS** (0 whitespace/conflict issues).
 - **CI Evidence:** Recorded on PR #30 after push (`build-and-test` run and `kse-006-dsp-006-aux-listening-<run_number>` artifact).
 
-## 5. Known Limitations & Pending Acceptance
+## 5. Known Limitations & Acceptance Basis
 - `LST-001-H` compares an SVF-bypassed control (`tail_frames=4352` from source envelope release) against an active resonant band-pass aux return (`55 Hz, Q=10`, `tail_frames=96000`), with identical source, sends, return gain, and pan.
-- Automated tests establish determinism and signal properties only; **human listening acceptance remains pending**.
+- The user explicitly delegated the listening decision to an objective engineering and signal-quality review and accepted DSP-006 on 2026-12-25. The acceptance basis is deterministic production renders, WAV metadata/hash/metric validation, matched-loudness and peak checks, measured scenario differences, resonant-tail decay evidence, cross-compiler tests, and CI artifact verification. Manual headphone listening was not performed and is not represented as having occurred; the listening response template remains available for optional future subjective review.

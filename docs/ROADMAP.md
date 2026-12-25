@@ -46,7 +46,6 @@
 - [x] IMP-009 — Integrated offline MIDI-to-WAV renderer (accepted; PR #18 merged to `main`, merge commit `4775fdbc42345276485b8734891dfc077e074753`).
 - [x] IMP-010 — Deterministic audio analysis and FFT report (accepted; PR #20 merged to `main`, merge commit `c890aa417c2905eed9a17a2ca6bc8d5abb787854`).
 - [ ] IMP-011 — Controlled golden reference renders and matched-loudness listening tests (implemented; pending independent review and user listening).
-- [ ] LST-001 — DSP-006 auxiliary sends listening evidence pack (implementation in progress; human listening acceptance pending; artifacts generated under `golden-artifacts/listening_dsp006_aux/`).
 
 ## KSE-006 — Playback Quality and DSP
 - [x] DSP-001a / DSP-001b — Linear, CubicHermite4, and WindowedSinc32 resampling (merged).
@@ -55,9 +54,10 @@
 - [x] DSP-004 — Group/bus routing and per-group/per-bus SVF (merged).
 - [x] DSP-005a — Per-bus and master 4-band Parametric EQ (merged via PR #28).
 - [x] DSP-005b — Per-bus and master peak-only Dynamics Compressor (merged and accepted via PR #29).
-- [ ] DSP-006 IMP-001 — Auxiliary routing API, resolved plan representation, and off-RT validation (implemented; pending independent review; aux audio execution deferred to subsequent IMP tasks).
-- [ ] DSP-006 IMP-002 — Auxiliary scratch/state allocation, 16 MiB accounting, candidate-state commit, and RT preflight (implemented; pending independent review; send accumulation and aux processing remain deferred).
-- [ ] DSP-006 IMP-003 — Deterministic pre/post-fader send accumulation, auxiliary return DSP, master integration, and aux tail handling (implemented; pending independent review; no convolution/reverb or live plan publication).
+- [x] DSP-006 IMP-001 — Auxiliary routing API, resolved plan representation, and off-RT validation (accepted as part of DSP-006 formal acceptance on 2026-12-25).
+- [x] DSP-006 IMP-002 — Auxiliary scratch/state allocation, 16 MiB accounting, candidate-state commit, and RT preflight (accepted as part of DSP-006 formal acceptance on 2026-12-25).
+- [x] DSP-006 IMP-003 — Deterministic pre/post-fader send accumulation, auxiliary return DSP, master integration, and aux tail handling (accepted as part of DSP-006 formal acceptance on 2026-12-25; no convolution/reverb or live plan publication).
+- [x] LST-001 — DSP-006 auxiliary sends listening evidence pack (accepted via user-authorized objective signal-quality review on 2026-12-25; GCC/Clang/MSVC and CI verified).
 - Convolution implementation with isolated tests (pending).
 
 ## KSE-007 — Live Windows Host and MIDI

@@ -1,6 +1,6 @@
 # KSE-006 DSP-006 IMP-003 — Completion Report
 
-**Status:** Implemented, pending independent review. DSP-006 remains in progress.
+**Status:** Accepted by the user as part of formal DSP-006 acceptance on 2026-12-25.
 **Base:** IMP-002 commit `5238edfd32eba8896fa19905abd2b5cc34e49172`
 **Implementation commit:** `3d71169026941b65ebffcaf51e2297d707cefeda`
 **Scope:** Send sample accumulation, auxiliary return processing, master integration, and aux tail participation. No convolution/reverb or live plan publication.
@@ -52,4 +52,4 @@ GCC 15.2.0 and Clang 21.1.8 Release builds completed successfully after the revi
 
 ## Remaining limitations
 
-Convolution/reverb, live plan publication, live callback non-finite recovery policy, benchmarks, listening fixtures, and human sound-quality acceptance are not part of IMP-003.
+Convolution/reverb, live plan publication, live callback non-finite recovery policy, and benchmarks remain outside DSP-006 IMP-003. The separate LST-001 listening evidence milestone is complete and accepted; manual headphone listening was explicitly waived by the user in favor of the delegated objective signal-quality review.

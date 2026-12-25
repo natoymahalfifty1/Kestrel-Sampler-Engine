@@ -1,6 +1,6 @@
 # KSE-006 DSP-006 IMP-002 — Completion Report
 
-**Status:** Implemented, pending independent review. DSP-006 remains in progress.
+**Status:** Accepted by the user as part of formal DSP-006 acceptance on 2026-12-25.
 **Base:** IMP-001 commit `582f9561266beef7509a789f17145f9ea43b058e`
 **Scope:** Auxiliary accumulator and DSP state allocation, memory accounting, atomic state replacement, and allocation-free preflight. Send accumulation and auxiliary audio processing are not implemented.
 

@@ -1,6 +1,6 @@
 # KSE-006 DSP-006 IMP-001 — Completion Report
 
-**Status:** Implemented, pending independent review. DSP-006 remains in progress.
+**Status:** Accepted by the user as part of formal DSP-006 acceptance on 2026-12-25.
 **Base:** `3d9f0779a946ace3a18f83751c0d9f425f718479`
 **Branch:** `feature/kse-006-dsp-006-imp001-routing-api`
 **Worktree:** `D:\projects\Kestrel-Sampler-Engine-DSP006`
