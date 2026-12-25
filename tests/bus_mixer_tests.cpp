@@ -2898,7 +2898,12 @@ void test_dsp007d_plan_and_state_validation() {
     require(prep.ok(), "DSP-007d prep IR failed");
 
     // 1. Unconditional wet_trim_db validation (even when convolution is disabled)
-    for (const float bad_trim : {std::numeric_limits<float>::quiet_NaN(), -24.1F, 24.1F}) {
+    for (const float bad_trim : {
+             std::numeric_limits<float>::quiet_NaN(),
+             std::numeric_limits<float>::infinity(),
+             -std::numeric_limits<float>::infinity(),
+             -24.1F,
+             24.1F}) {
         kestrel::BusMixerConfig cfg{};
         cfg.enabled = true;
         kestrel::AuxBusDefinition aux{};
@@ -3001,11 +3006,55 @@ void test_dsp007d_plan_and_state_validation() {
                     kestrel::BusMixerErrorCode::InvalidBufferSize,
                 "DSP-007d mismatched aux_convolver_states size must fail preflight");
 
+        bad_sz = state;
+        bad_sz.aux_convolver_states.clear();
+        require(kestrel::validate_enabled_mixer_filter_states(*plan_res.plan, bad_sz) ==
+                    kestrel::BusMixerErrorCode::InvalidBufferSize,
+                "DSP-007d empty aux_convolver_states must fail preflight");
+
+        bad_sz = state;
+        bad_sz.aux_convolver_states.push_back(kestrel::AuxConvolverState{});
+        require(kestrel::validate_enabled_mixer_filter_states(*plan_res.plan, bad_sz) ==
+                    kestrel::BusMixerErrorCode::InvalidBufferSize,
+                "DSP-007d oversized aux_convolver_states must fail preflight");
+
         kestrel::BusMixerState bad_meta = state;
         bad_meta.aux_convolver_states[0].metadata.partition_count = 99U;
         require(kestrel::validate_enabled_mixer_filter_states(*plan_res.plan, bad_meta) ==
                     kestrel::BusMixerErrorCode::InvalidBufferSize,
                 "DSP-007d corrupted convolver metadata must fail preflight");
+
+        // Invalid state indices (fdl_head, fifo_pos) and malformed state dimensions
+        kestrel::BusMixerState bad_idx = state;
+        bad_idx.aux_convolver_states[0].metadata.fdl_head =
+            bad_idx.aux_convolver_states[0].metadata.partition_count;
+        require(kestrel::validate_enabled_mixer_filter_states(*plan_res.plan, bad_idx) ==
+                    kestrel::BusMixerErrorCode::InvalidBufferSize,
+                "DSP-007d out-of-range fdl_head must fail preflight");
+
+        bad_idx = state;
+        bad_idx.aux_convolver_states[0].metadata.fifo_pos = kestrel::kConvolutionPartitionSize;
+        require(kestrel::validate_enabled_mixer_filter_states(*plan_res.plan, bad_idx) ==
+                    kestrel::BusMixerErrorCode::InvalidBufferSize,
+                "DSP-007d out-of-range fifo_pos must fail preflight");
+
+        kestrel::BusMixerState bad_dim = state;
+        bad_dim.aux_convolver_states[0].fdl_re.resize(1U);
+        require(kestrel::validate_enabled_mixer_filter_states(*plan_res.plan, bad_dim) ==
+                    kestrel::BusMixerErrorCode::InvalidBufferSize,
+                "DSP-007d malformed fdl_re dimension must fail preflight");
+
+        bad_dim = state;
+        bad_dim.aux_convolver_states[0].output_fifo_l.resize(1U);
+        require(kestrel::validate_enabled_mixer_filter_states(*plan_res.plan, bad_dim) ==
+                    kestrel::BusMixerErrorCode::InvalidBufferSize,
+                "DSP-007d malformed output_fifo_l dimension must fail preflight");
+
+        // Scratch memory budget exhaustion with convolution enabled
+        kestrel::BusMixerState scratch_oom{};
+        require(kestrel::allocate_bus_mixer_state(*plan_res.plan, 1U, 2000000U, scratch_oom).code ==
+                    kestrel::BusMixerErrorCode::MemoryBudgetExceeded,
+                "DSP-007d mixer scratch budget exhaustion must return MemoryBudgetExceeded");
 
         // O(1) preflight must NOT scan FDL samples (put NaN in FDL, preflight still returns None)
         kestrel::BusMixerState nan_fdl = state;
@@ -3158,6 +3207,12 @@ void test_dsp007d_processing_chain_mute_tail_and_no_alloc() {
                 "DSP-007d mute alloc failed");
         state.aux_convolver_states[0].metadata.remaining_tail_frames = 42U;
         state.aux_convolver_states[0].metadata.fifo_pos = 7U;
+        state.aux_convolver_states[0].input_fifo_l[0] = 0.25F;
+        state.aux_convolver_states[0].output_fifo_l[0] = -0.125F;
+        state.aux_convolver_states[0].fdl_re[0] = 0.5F;
+        const auto snap_fdl_re = snapshot_bytes(std::span<const float>(state.aux_convolver_states[0].fdl_re));
+        const auto snap_in_fifo = snapshot_bytes(std::span<const float>(state.aux_convolver_states[0].input_fifo_l));
+        const auto snap_out_fifo = snapshot_bytes(std::span<const float>(state.aux_convolver_states[0].output_fifo_l));
         state.bus_left[0] = 1.0F;
         state.bus_right[0] = 1.0F;
         std::vector<float> out_l(128U, 0.0F);
@@ -3167,8 +3222,11 @@ void test_dsp007d_processing_chain_mute_tail_and_no_alloc() {
                 "DSP-007d mute mix failed");
         require(out_l[0] == 1.0F && out_r[0] == 1.0F, "Muted aux return must emit exact silence");
         require(state.aux_convolver_states[0].metadata.remaining_tail_frames == 42U &&
-                    state.aux_convolver_states[0].metadata.fifo_pos == 7U,
-                "Muted aux return must freeze AuxConvolverState");
+                    state.aux_convolver_states[0].metadata.fifo_pos == 7U &&
+                    bytes_equal(std::span<const float>(state.aux_convolver_states[0].fdl_re), snap_fdl_re) &&
+                    bytes_equal(std::span<const float>(state.aux_convolver_states[0].input_fifo_l), snap_in_fifo) &&
+                    bytes_equal(std::span<const float>(state.aux_convolver_states[0].output_fifo_l), snap_out_fifo),
+                "Muted aux return must freeze entire AuxConvolverState (FIFO, FDL, tail counter)");
         require(!kestrel::has_pending_mixer_tail(*plan_res.plan, state),
                 "Muted aux return must not report pending mixer tail");
         require(kestrel::max_pending_convolution_tail_frames(*plan_res.plan, state) == 0U,

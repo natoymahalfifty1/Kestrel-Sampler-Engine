@@ -1,3 +1,4 @@
+#include "kestrel/bus_mixer.hpp"
 #include "kestrel/convolution_ir.hpp"
 #include "convolution_ir_internal.hpp"
 #include "dsp_convolution.hpp"
@@ -508,6 +509,233 @@ void test_silence_reset_tail_and_errors() {
     }
 }
 
+void test_dsp007d_tail_accounting_regression() {
+    // Independent time-domain stereo convolution reference (with B=512 latency).
+    auto time_domain_convolve = [](const std::vector<float>& in_l,
+                                   const std::vector<float>& in_r,
+                                   const std::vector<float>& ir_l,
+                                   const std::vector<float>& ir_r,
+                                   std::vector<float>& ref_l,
+                                   std::vector<float>& ref_r) {
+        const std::size_t n = in_l.size();
+        ref_l.assign(n, 0.0F);
+        ref_r.assign(n, 0.0F);
+        for (std::size_t t = 0U; t < n; ++t) {
+            if (t < kConvolutionPartitionSize) {
+                continue;
+            }
+            const std::size_t src_t = t - kConvolutionPartitionSize;
+            double acc_l = 0.0;
+            double acc_r = 0.0;
+            const std::size_t k_max = std::min(src_t + 1U, ir_l.size());
+            for (std::size_t k = 0U; k < k_max; ++k) {
+                acc_l += static_cast<double>(in_l[src_t - k]) * static_cast<double>(ir_l[k]);
+                acc_r += static_cast<double>(in_r[src_t - k]) * static_cast<double>(ir_r[k]);
+            }
+            ref_l[t] = static_cast<float>(acc_l);
+            ref_r[t] = static_cast<float>(acc_r);
+        }
+    };
+
+    ConvolutionIrRegistry reg;
+    const std::size_t ir_len = 1000U;
+    std::vector<float> ir_samples(ir_len * 2U, 0.0F);
+    std::vector<float> ir_l(ir_len, 0.0F);
+    std::vector<float> ir_r(ir_len, 0.0F);
+    for (std::size_t i = 0U; i < ir_len; ++i) {
+        const float v_l = 0.5F * std::exp(-0.004F * static_cast<float>(i)) * std::cos(0.11F * static_cast<float>(i));
+        const float v_r = 0.4F * std::exp(-0.003F * static_cast<float>(i)) * std::sin(0.07F * static_cast<float>(i) + 0.3F);
+        ir_l[i] = v_l;
+        ir_r[i] = v_r;
+        ir_samples[i * 2U] = v_l;
+        ir_samples[i * 2U + 1U] = v_r;
+    }
+    // Ensure final tap is non-zero
+    ir_l[ir_len - 1U] = 0.05F;
+    ir_r[ir_len - 1U] = -0.04F;
+    ir_samples[(ir_len - 1U) * 2U] = 0.05F;
+    ir_samples[(ir_len - 1U) * 2U + 1U] = -0.04F;
+
+    ConvolutionIrSource ir_src{};
+    ir_src.interleaved_samples = ir_samples;
+    ir_src.sample_rate = 48000U;
+    ir_src.channel_count = 2U;
+    ir_src.layout = IrChannelLayout::Stereo;
+    const auto prep = prepare_impulse_response(ir_src, reg);
+    require(prep.ok(), "DSP-007d tail test IR prep failed");
+
+    // 1. Two impulses separated by < IR duration, different amplitudes/positions, partial blocks,
+    //    consecutive nonzero blocks, and zero-input countdown to exact final frame.
+    {
+        AuxConvolverState state{};
+        require(detail::allocate_aux_convolver_state(*prep.ir, 1.0F, state), "state alloc failed");
+
+        const std::size_t total_frames = kConvolutionPartitionSize + ir_len + 300U + 64U;
+        std::vector<float> in_l(total_frames, 0.0F);
+        std::vector<float> in_r(total_frames, 0.0F);
+        in_l[10U] = 0.8F;
+        in_r[10U] = -0.6F;
+        in_l[250U] = -0.35F;
+        in_r[250U] = 0.5F;
+        // Consecutive nonzero input in next partial block
+        in_l[300U] = 0.25F;
+        in_r[300U] = 0.15F;
+
+        const std::size_t expected_last_out = 300U + kConvolutionPartitionSize + ir_len - 1U;
+        std::vector<float> ref_l, ref_r;
+        time_domain_convolve(in_l, in_r, ir_l, ir_r, ref_l, ref_r);
+
+        std::vector<float> out_l(total_frames, 0.0F);
+        std::vector<float> out_r(total_frames, 0.0F);
+        const std::array<std::size_t, 6> chunks{100U, 160U, 64U, 200U, 512U, 300U};
+        std::size_t cursor = 0U;
+        std::size_t chunk_idx = 0U;
+        while (cursor < total_frames) {
+            const std::size_t blk = (chunk_idx < chunks.size())
+                ? std::min(chunks[chunk_idx++], total_frames - cursor)
+                : std::min<std::size_t>(137U, total_frames - cursor);
+            const auto st = detail::process_aux_convolver_block(
+                *prep.ir,
+                state,
+                std::span<const float>(in_l.data() + cursor, blk),
+                std::span<const float>(in_r.data() + cursor, blk),
+                std::span<float>(out_l.data() + cursor, blk),
+                std::span<float>(out_r.data() + cursor, blk));
+            require(st == detail::ConvolverProcessStatus::Ok, "DSP-007d tail block failed");
+            cursor += blk;
+
+            // Exact expected remaining tail after each segment
+            std::uint64_t expected_tail = 0ULL;
+            if (cursor > 300U) {
+                expected_tail = (expected_last_out + 1U > cursor)
+                    ? static_cast<std::uint64_t>((expected_last_out + 1U) - cursor)
+                    : 0ULL;
+            } else if (cursor > 250U) {
+                const std::size_t last_250 = 250U + kConvolutionPartitionSize + ir_len - 1U;
+                expected_tail = static_cast<std::uint64_t>((last_250 + 1U) - cursor);
+            } else if (cursor > 10U) {
+                const std::size_t last_10 = 10U + kConvolutionPartitionSize + ir_len - 1U;
+                expected_tail = static_cast<std::uint64_t>((last_10 + 1U) - cursor);
+            }
+            require(state.metadata.remaining_tail_frames == expected_tail,
+                    "remaining_tail_frames mismatch after segment");
+        }
+
+        double max_err = 0.0;
+        for (std::size_t t = 0U; t < total_frames; ++t) {
+            max_err = std::max(max_err, std::fabs(static_cast<double>(out_l[t]) - static_cast<double>(ref_l[t])));
+            max_err = std::max(max_err, std::fabs(static_cast<double>(out_r[t]) - static_cast<double>(ref_r[t])));
+            if (t > expected_last_out) {
+                require(ref_l[t] == 0.0F && ref_r[t] == 0.0F &&
+                            std::fabs(out_l[t]) < 2e-5F && std::fabs(out_r[t]) < 2e-5F,
+                        "only float32 FFT rounding noise (< 2e-5) allowed after exact final output frame");
+            }
+        }
+        require(max_err < 2e-5, "UPOLS output must match independent time-domain reference within 2e-5");
+        require(std::fabs(out_l[expected_last_out]) > 1e-3F, "exact final output frame must be non-zero");
+    }
+
+    // 2. Shorter second response must NOT shorten an already-pending longer tail,
+    //    and longer second response must extend a shorter pending tail.
+    {
+        ConvolutionIrSource short_src{};
+        short_src.interleaved_samples = {1.0F, 1.0F};
+        short_src.sample_rate = 48000U;
+        short_src.channel_count = 2U;
+        short_src.layout = IrChannelLayout::Stereo;
+        const auto short_prep = prepare_impulse_response(short_src, reg);
+        require(short_prep.ok(), "short IR prep failed");
+
+        AuxConvolverState state{};
+        require(detail::allocate_aux_convolver_state(*short_prep.ir, 1.0F, state), "short state alloc failed");
+        state.metadata.remaining_tail_frames = 2000ULL;
+
+        std::array<float, 128> in_l{}, in_r{}, out_l{}, out_r{};
+        in_l[0] = 0.5F;
+        require(detail::process_aux_convolver_block(*short_prep.ir, state, in_l, in_r, out_l, out_r) ==
+                    detail::ConvolverProcessStatus::Ok,
+                "short IR block failed");
+        // decayed_prev = 2000 - 128 = 1872; new_tail = (512 + 1 - 1) - 127 = 385 -> max = 1872
+        require(state.metadata.remaining_tail_frames == 1872ULL,
+                "shorter IR impulse must not shorten an already pending longer tail");
+
+        // Longer IR extending a shorter pending tail
+        AuxConvolverState long_state{};
+        require(detail::allocate_aux_convolver_state(*prep.ir, 1.0F, long_state), "long state alloc failed");
+        long_state.metadata.remaining_tail_frames = 200ULL;
+        require(detail::process_aux_convolver_block(*prep.ir, long_state, in_l, in_r, out_l, out_r) ==
+                    detail::ConvolverProcessStatus::Ok,
+                "long IR block failed");
+        // decayed_prev = 200 - 128 = 72; new_tail = (512 + 1000 - 1) - 127 = 1384 -> max = 1384
+        // longer IR impulse must extend a shorter pending tail
+        require(long_state.metadata.remaining_tail_frames == 1384ULL,
+                "longer IR impulse must extend a shorter pending tail");
+    }
+}
+
+void test_dsp007d_invalid_ir_metadata_and_layout() {
+    kestrel::InstrumentManifest m{};
+    m.instrument.id = "dsp007d_bad_ir";
+    kestrel::GroupDefinition g0{};
+    g0.id = "g0";
+    g0.output_bus = "bus_1";
+    m.groups.push_back(g0);
+    m.buses.push_back(kestrel::BusDefinition{"bus_1", 0.0F, 0.0F, false, {}});
+
+    ConvolutionIrRegistry reg;
+    ConvolutionIrSource src{};
+    src.interleaved_samples = {1.0F, 0.5F};
+    src.sample_rate = 48000U;
+    src.channel_count = 2U;
+    src.layout = IrChannelLayout::Stereo;
+    const auto prep = prepare_impulse_response(src, reg);
+    require(prep.ok(), "base IR prep failed");
+
+    auto check_rejected = [&](const PreparedImpulseResponse& bad_ir, const char* msg) {
+        auto bad_ptr = std::make_shared<PreparedImpulseResponse>(bad_ir);
+        kestrel::BusMixerConfig cfg{};
+        cfg.enabled = true;
+        kestrel::AuxBusDefinition aux{};
+        aux.processing.id = "aux0";
+        aux.convolution.enabled = true;
+        aux.convolution.ir = bad_ptr;
+        cfg.aux_buses.push_back(aux);
+        const auto res = kestrel::build_bus_routing_plan(m, cfg);
+        require(!res.ok() && res.error.code == kestrel::BusMixerErrorCode::InvalidConfig, msg);
+    };
+
+    // 1. Invalid sample_rate metadata
+    {
+        PreparedImpulseResponse bad = *prep.ir;
+        bad.metadata.sample_rate = 44100U;
+        check_rejected(bad, "invalid IR sample_rate must be rejected");
+    }
+    // 2. Zero ir_frames metadata
+    {
+        PreparedImpulseResponse bad = *prep.ir;
+        bad.metadata.ir_frames = 0U;
+        check_rejected(bad, "zero ir_frames must be rejected");
+    }
+    // 3. Invalid logical_bytes metadata
+    {
+        PreparedImpulseResponse bad = *prep.ir;
+        bad.metadata.logical_bytes += 16U;
+        check_rejected(bad, "mismatched logical_bytes must be rejected");
+    }
+    // 4. Invalid partition_count
+    {
+        PreparedImpulseResponse bad = *prep.ir;
+        bad.metadata.partition_count = 2U;
+        check_rejected(bad, "mismatched partition_count must be rejected");
+    }
+    // 5. Invalid IrChannelLayout
+    {
+        PreparedImpulseResponse bad = *prep.ir;
+        bad.metadata.layout = static_cast<IrChannelLayout>(99U);
+        check_rejected(bad, "invalid IrChannelLayout must be rejected");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -516,6 +744,8 @@ int main() {
         test_block_size_invariance();
         test_channel_layouts_asymmetric();
         test_silence_reset_tail_and_errors();
+        test_dsp007d_tail_accounting_regression();
+        test_dsp007d_invalid_ir_metadata_and_layout();
         std::cout << "[PASS] kestrel_dsp_convolution_tests: direct-ref, partition boundaries, block-size invariance, Mono/Stereo/TrueStereo4, tail, and 0-alloc checks passed\n";
         return 0;
     } catch (const std::exception& ex) {
