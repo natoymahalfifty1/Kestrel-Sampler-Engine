@@ -310,34 +310,187 @@ void test_wav_handling_and_toctou() {
     std::filesystem::remove_all(tmp_dir);
 }
 
+std::vector<float> reference_sinc32_resample(
+    const std::vector<float>& src,
+    const std::uint32_t src_rate,
+    const std::size_t dst_frames,
+    const ResamplerTable& table,
+    const bool reverse_taps = false,
+    const bool skip_rollover = false,
+    const bool zero_edges = false) {
+    std::vector<float> out(dst_frames, 0.0F);
+    const double inc = static_cast<double>(src_rate) / 48000.0;
+    const std::size_t band = ResamplerTable::select_band(inc);
+    const std::size_t max_idx = src.size() - 1U;
+    for (std::size_t f = 0U; f < dst_frames; ++f) {
+        const double pos = static_cast<double>(f) * inc;
+        const double fl = std::floor(pos);
+        const std::size_t raw_i1 = (fl >= 0.0) ? static_cast<std::size_t>(fl) : 0U;
+        const std::size_t base_i1 = std::min(raw_i1, max_idx);
+        const double frac = (raw_i1 <= max_idx) ? std::clamp(pos - fl, 0.0, 1.0) : 0.0;
+        std::size_t phase = static_cast<std::size_t>(std::llround(frac * 256.0));
+        std::size_t eff_i1 = base_i1;
+        if (!skip_rollover && phase >= 256U) {
+            phase = 0U;
+            eff_i1 = (base_i1 < max_idx) ? (base_i1 + 1U) : max_idx;
+        } else if (skip_rollover && phase >= 256U) {
+            phase = 255U;
+        }
+        const auto coeffs = table.phase_coeffs(band, phase);
+        double acc = 0.0;
+        for (std::size_t k = 0U; k < kSincTaps; ++k) {
+            const std::ptrdiff_t rel = reverse_taps ? (15 - static_cast<std::ptrdiff_t>(k))
+                                                    : (static_cast<std::ptrdiff_t>(k) - 15);
+            const std::ptrdiff_t raw_tap = static_cast<std::ptrdiff_t>(eff_i1) + rel;
+            float s = 0.0F;
+            if (raw_tap < 0 || raw_tap > static_cast<std::ptrdiff_t>(max_idx)) {
+                s = zero_edges ? 0.0F : src[(raw_tap < 0) ? 0U : max_idx];
+            } else {
+                s = src[static_cast<std::size_t>(raw_tap)];
+            }
+            acc += static_cast<double>(s) * static_cast<double>(coeffs[k]);
+        }
+        out[f] = static_cast<float>(acc);
+    }
+    return out;
+}
+
+void verify_resampled_ir_against_reference(
+    ConvolutionIrRegistry& reg,
+    const ResamplerTable& ref_table,
+    const std::uint32_t rate,
+    const IrChannelLayout layout,
+    const std::size_t src_frames) {
+    const std::uint16_t ch_count =
+        (layout == IrChannelLayout::Mono) ? 1U : (layout == IrChannelLayout::Stereo) ? 2U : 4U;
+
+    ConvolutionIrSource s;
+    s.sample_rate = rate;
+    s.channel_count = ch_count;
+    s.layout = layout;
+    s.interleaved_samples.resize(src_frames * ch_count, 0.0F);
+
+    std::vector<std::vector<float>> src_planar(ch_count, std::vector<float>(src_frames, 0.0F));
+    for (std::size_t i = 0U; i < src_frames; ++i) {
+        const double t = static_cast<double>(i);
+        for (std::uint16_t ch = 0U; ch < ch_count; ++ch) {
+            // Asymmetric signal with non-zero edge values to expose tap order, phase rollover, and edge clamping.
+            const float val = static_cast<float>(
+                0.35 * std::cos(0.17 * t + 0.4 * static_cast<double>(ch)) +
+                0.20 * std::sin(0.53 * t - 0.25 * static_cast<double>(ch)) +
+                ((i == 0U) ? 0.25 : (i == src_frames - 1U) ? -0.20 : 0.0));
+            src_planar[ch][i] = val;
+            s.interleaved_samples[i * ch_count + ch] = val;
+        }
+    }
+
+    const auto res = prepare_impulse_response(s, reg);
+    std::size_t expected_dst = 0U;
+    require(detail::compute_resampled_frame_count(src_frames, rate, expected_dst), "expected_dst");
+    require(res.ok() && res.ir->metadata.ir_frames == expected_dst, "resampled frame count mismatch");
+
+    // Verify expected cutoff band selection
+    const double inc = static_cast<double>(rate) / 48000.0;
+    const std::size_t expected_band =
+        (inc <= 1.0) ? 0U : (inc <= 1.5) ? 1U : (inc <= 2.0) ? 2U : (inc <= 3.0) ? 3U : 4U;
+    require(ResamplerTable::select_band(inc) == expected_band, "unexpected cutoff band");
+
+    const std::size_t part_count = res.ir->metadata.partition_count;
+    std::array<float, kConvolutionFftSize> time_buf{};
+    std::array<float, detail::kComplexFftSize> wr{}, wi{};
+    std::array<float, kConvolutionComplexBins> sr{}, si{};
+
+    for (std::uint16_t ch = 0U; ch < ch_count; ++ch) {
+        const std::vector<float> ref_pcm = reference_sinc32_resample(src_planar[ch], rate, expected_dst, ref_table);
+        for (std::size_t p = 0U; p < part_count; ++p) {
+            time_buf.fill(0.0F);
+            const std::size_t start = p * kConvolutionPartitionSize;
+            const std::size_t n = std::min(kConvolutionPartitionSize, expected_dst - start);
+            for (std::size_t i = 0U; i < n; ++i) {
+                time_buf[i] = ref_pcm[start + i];
+            }
+            detail::RealFft::forward(res.ir->twiddles, time_buf, sr, si, wr, wi);
+            for (std::size_t b = 0U; b < kConvolutionComplexBins; ++b) {
+                const std::size_t idx = detail::ir_spectrum_index(ch, p, b, part_count);
+                require(std::bit_cast<std::uint32_t>(res.ir->spectra_re[idx]) == std::bit_cast<std::uint32_t>(sr[b]) &&
+                        std::bit_cast<std::uint32_t>(res.ir->spectra_im[idx]) == std::bit_cast<std::uint32_t>(si[b]),
+                        "resampled spectrum mismatch vs independent WindowedSinc32 reference");
+            }
+
+            // Also recover PCM via RealFft::inverse and check < 1e-6F against ref_pcm
+            std::array<float, kConvolutionFftSize> inv_pcm{};
+            std::array<float, kConvolutionComplexBins> act_re{}, act_im{};
+            for (std::size_t b = 0U; b < kConvolutionComplexBins; ++b) {
+                const std::size_t idx = detail::ir_spectrum_index(ch, p, b, part_count);
+                act_re[b] = res.ir->spectra_re[idx];
+                act_im[b] = res.ir->spectra_im[idx];
+            }
+            detail::RealFft::inverse(res.ir->twiddles, act_re, act_im, inv_pcm, wr, wi);
+            for (std::size_t i = 0U; i < n; ++i) {
+                require(std::fabs(inv_pcm[i] - ref_pcm[start + i]) < 1.0e-6F,
+                        "recovered resampled PCM differs from independent reference");
+            }
+        }
+    }
+}
+
 void test_resampling_and_spectra() {
     ConvolutionIrRegistry reg;
+    const auto ref_table = ResamplerTable::create();
+    require(ref_table != nullptr, "failed to create reference ResamplerTable");
 
-    // All awkward sample rates + allow_resample == false
-    for (const std::uint32_t rate : {8000U, 11025U, 44100U, 47999U, 48000U, 88200U, 96000U, 192000U}) {
-        ConvolutionIrSource s;
-        const std::size_t src_frames = 256U;
-        s.interleaved_samples.assign(src_frames * 2U, 0.0F);
-        for (std::size_t i = 0U; i < src_frames; ++i) {
-            s.interleaved_samples[2U * i] = (i == 0U) ? 0.5F : 0.0F;
-            s.interleaved_samples[2U * i + 1U] = 0.25F * std::sin(0.1F * static_cast<float>(i));
+    // Verify mutation sensitivity: reversing taps, skipping rollover, or zero-padding edges must diverge significantly.
+    {
+        std::vector<float> asym_src(64U, 0.0F);
+        for (std::size_t i = 0U; i < asym_src.size(); ++i) {
+            asym_src[i] = 0.4F * std::cos(0.31F * static_cast<float>(i)) + ((i == 0U) ? 0.35F : 0.0F);
         }
-        s.sample_rate = rate;
-        s.channel_count = 2U;
-        s.layout = IrChannelLayout::Stereo;
-
-        if (rate != 48000U) {
-            s.allow_resample = false;
-            require(prepare_impulse_response(s, reg).error == ConvolutionErrorCode::InvalidSampleRate,
-                    "allow_resample=false must reject non-48kHz");
-            s.allow_resample = true;
+        std::size_t dst_44k = 0U;
+        require(detail::compute_resampled_frame_count(64U, 44100U, dst_44k), "dst_44k");
+        const auto good = reference_sinc32_resample(asym_src, 44100U, dst_44k, *ref_table, false, false, false);
+        const auto bad_tap = reference_sinc32_resample(asym_src, 44100U, dst_44k, *ref_table, true, false, false);
+        const auto bad_edge = reference_sinc32_resample(asym_src, 44100U, dst_44k, *ref_table, false, false, true);
+        float max_diff_tap = 0.0F;
+        float max_diff_edge = 0.0F;
+        for (std::size_t i = 0U; i < dst_44k; ++i) {
+            max_diff_tap = std::max(max_diff_tap, std::fabs(good[i] - bad_tap[i]));
+            max_diff_edge = std::max(max_diff_edge, std::fabs(good[i] - bad_edge[i]));
         }
+        require(max_diff_tap > 1.0e-2F && max_diff_edge > 1.0e-2F,
+                "reference fixture must be sensitive to tap order and edge clamping");
 
-        const auto res = prepare_impulse_response(s, reg);
-        std::size_t expected_dst = 0U;
-        require(detail::compute_resampled_frame_count(src_frames, rate, expected_dst), "expected_dst");
-        require(res.ok() && res.ir->metadata.ir_frames == expected_dst, "resampled frame count mismatch");
+        std::size_t dst_47999 = 0U;
+        require(detail::compute_resampled_frame_count(256U, 47999U, dst_47999), "dst_47999");
+        std::vector<float> ramp_src(256U, 0.0F);
+        for (std::size_t i = 0U; i < ramp_src.size(); ++i) {
+            ramp_src[i] = static_cast<float>(i) / 256.0F;
+        }
+        const auto good_r = reference_sinc32_resample(ramp_src, 47999U, dst_47999, *ref_table, false, false, false);
+        const auto bad_roll = reference_sinc32_resample(ramp_src, 47999U, dst_47999, *ref_table, false, true, false);
+        float max_diff_roll = 0.0F;
+        for (std::size_t i = 0U; i < dst_47999; ++i) {
+            max_diff_roll = std::max(max_diff_roll, std::fabs(good_r[i] - bad_roll[i]));
+        }
+        require(max_diff_roll > 1.0e-5F, "47999 Hz ramp must expose phase rollover");
     }
+
+    // All representative rates across Mono, Stereo, and TrueStereo4 + allow_resample == false
+    for (const std::uint32_t rate : {8000U, 11025U, 44100U, 47999U, 88200U, 96000U, 192000U}) {
+        ConvolutionIrSource reject_src;
+        reject_src.interleaved_samples.assign(64U, 0.1F);
+        reject_src.sample_rate = rate;
+        reject_src.channel_count = 1U;
+        reject_src.layout = IrChannelLayout::Mono;
+        reject_src.allow_resample = false;
+        require(prepare_impulse_response(reject_src, reg).error == ConvolutionErrorCode::InvalidSampleRate,
+                "allow_resample=false must reject non-48kHz");
+
+        verify_resampled_ir_against_reference(reg, *ref_table, rate, IrChannelLayout::Mono, 64U);
+        verify_resampled_ir_against_reference(reg, *ref_table, rate, IrChannelLayout::Stereo, 128U);
+    }
+    verify_resampled_ir_against_reference(reg, *ref_table, 44100U, IrChannelLayout::TrueStereo4, 96U);
+    verify_resampled_ir_against_reference(reg, *ref_table, 96000U, IrChannelLayout::TrueStereo4, 128U);
+    verify_resampled_ir_against_reference(reg, *ref_table, 47999U, IrChannelLayout::Mono, 256U);
 
     // Partition counts at 1, 511, 512, 513 frames + independent RealFft::forward reference check
     for (const std::size_t frames : {std::size_t{1U}, std::size_t{511U}, std::size_t{512U}, std::size_t{513U}}) {
