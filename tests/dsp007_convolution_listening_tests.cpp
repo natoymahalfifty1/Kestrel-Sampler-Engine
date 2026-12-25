@@ -355,10 +355,36 @@ void run() {
         return *res.report;
     };
 
-    // 00: Dry control (matched)
+    // 00: Dry control (matched) + 512-frame delayed dry reference for time-aligned Dirac comparison
     {
         kestrel::BusMixerConfig b{};
         render_and_record("00_dry_control", "dry_control", "None", 0U, 0U, phrase_midi, b, false, true);
+
+        // Time-aligned dry control for 01_dirac_native (delayed by B=512 frames = 10.67 ms, scaled -6 dB to match wet_trim_db=-6)
+        kestrel::OfflineRenderConfig cfg{};
+        cfg.block_size = 512U;
+        cfg.max_tail_frames = 200000U;
+        cfg.voice_config.sample_rate = static_cast<double>(kRate);
+        cfg.voice_config.max_voices = 4U;
+        const auto dry_res = kestrel::render_midi_to_buffer(manifest, *bank_res.bank, phrase_midi, cfg);
+        require(dry_res.ok(), "dry reference render failed");
+        const float wet_trim_lin = static_cast<float>(std::pow(10.0, -6.0 / 20.0));
+        kestrel::AudioBuffer delayed(2U, dry_res.buffer->frame_count());
+        for (std::size_t f = 512U; f < delayed.frame_count(); ++f) {
+            delayed.set_sample(0U, f, dry_res.buffer->sample(0U, f - 512U) * wet_trim_lin);
+            delayed.set_sample(1U, f, dry_res.buffer->sample(1U, f - 512U) * wet_trim_lin);
+        }
+        const auto fpath = out_dir / "00_dry_control_delayed_512_native.wav";
+        write_buffer_wav(fpath, delayed);
+        const auto bytes = read_bytes(fpath);
+        const std::string hash = sha256(bytes);
+        const auto dec = kestrel::decode_wav_file(fpath);
+        require(dec.ok() && dec.metadata->frame_count == delayed.frame_count(), "delayed dry WAV readback failed");
+        const Metrics m_del = measure_window(*dec.buffer, 0U, delayed.frame_count());
+        entries.push_back(PackEntry{
+            "00_dry_control_delayed_512_native.wav", "dry_control_delayed_512_for_dirac", "None",
+            0U, 0U, delayed.frame_count(), dry_res.report->eot_frame, 0U,
+            to_dbfs(m_del.rms), to_dbfs(m_del.peak), -6.0, false, hash});
     }
     // 01..06: Single-return scenarios
     auto make_single_cfg = [](const std::shared_ptr<const kestrel::PreparedImpulseResponse>& ir, const float wet_db = -3.0F) {

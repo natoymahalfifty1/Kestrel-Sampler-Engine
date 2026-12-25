@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -12,7 +13,6 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
-#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -60,6 +60,15 @@ const char* layout_name(const kestrel::IrChannelLayout layout) {
     return "Unknown";
 }
 
+std::string fmt_opt_us(const std::size_t count, const double value_us) {
+    if (count == 0U) {
+        return "NA";
+    }
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(3) << value_us;
+    return oss.str();
+}
+
 struct BenchRow final {
     std::size_t returns{0U};
     std::string layout;
@@ -67,17 +76,24 @@ struct BenchRow final {
     std::size_t block_size{0U};
     std::size_t warmup_calls{0U};
     std::size_t measured_calls{0U};
-    std::size_t hop_calls{0U};
     std::size_t non_hop_calls{0U};
+    std::size_t single_hop_calls{0U};
+    std::size_t multi_hop_calls{0U};
+    std::size_t total_hop_events{0U};
     double avg_us{0.0};
-    double worst_us{0.0};
-    double hop_avg_us{0.0};
-    double hop_worst_us{0.0};
+    double obs_max_us{0.0};
     double non_hop_avg_us{0.0};
-    double non_hop_worst_us{0.0};
-    double midi_split_worst_us{0.0};
+    double non_hop_max_us{0.0};
+    double single_hop_avg_us{0.0};
+    double single_hop_max_us{0.0};
+    double multi_hop_avg_us{0.0};
+    double multi_hop_max_us{0.0};
+    double max_split_chunk_us{0.0};
+    double split_seq_total_avg_us{0.0};
+    double split_seq_total_max_us{0.0};
     double cold_hop_us{0.0};
-    double checksum{0.0};
+    double energy_sum{0.0};
+    std::uint64_t output_hash{0U};
 };
 
 } // namespace
@@ -170,7 +186,7 @@ int main(int argc, char** argv) {
                     std::vector<float> out_l(alloc_bs, 0.0F);
                     std::vector<float> out_r(alloc_bs, 0.0F);
 
-                    // 1. Cold-cache hop observation: advance 511 frames, thrash 64 MiB cache, time 1-frame (or bs) hop crossing.
+                    // 1. Cold-cache hop observation: advance 511 frames, thrash 64 MiB cache, time hop-crossing call.
                     const std::size_t pre_hop = 511U;
                     state.bus_left[0] = 0.5F;
                     state.bus_right[0] = -0.25F;
@@ -201,8 +217,8 @@ int main(int argc, char** argv) {
                     const double cold_hop_us = static_cast<double>(
                         std::chrono::duration_cast<std::chrono::nanoseconds>(cold_t1 - cold_t0).count()) / 1000.0;
 
-                    // 2. Warm-up pass (at least 1024 frames)
-                    const std::size_t warmup_calls = std::max<std::size_t>(4U, (1024U + bs - 1U) / bs);
+                    // 2. Warm-up pass (>= 2048 frames, >= 8 calls)
+                    const std::size_t warmup_calls = std::max<std::size_t>(8U, (2048U + bs - 1U) / bs);
                     for (std::size_t w = 0U; w < warmup_calls; ++w) {
                         state.bus_left[0] = 0.25F;
                         state.bus_right[0] = 0.25F;
@@ -214,21 +230,26 @@ int main(int argc, char** argv) {
                         }
                     }
 
-                    // 3. Steady-state warm-cache measurement pass (at least 16 calls and >= 1024 frames -> >= 2 hops)
-                    const std::size_t meas_calls = std::max<std::size_t>(16U, (1024U + bs - 1U) / bs);
+                    // 3. Steady-state warm-cache measurement pass (>= 64 calls and >= 16384 frames -> >= 32 hops)
+                    const std::size_t meas_calls = std::max<std::size_t>(64U, (16384U + bs - 1U) / bs);
                     double total_ns = 0.0;
-                    double worst_ns = 0.0;
-                    double hop_total_ns = 0.0;
-                    double hop_worst_ns = 0.0;
+                    double obs_max_ns = 0.0;
                     double non_hop_total_ns = 0.0;
-                    double non_hop_worst_ns = 0.0;
-                    std::size_t hop_calls = 0U;
+                    double non_hop_max_ns = 0.0;
+                    double single_hop_total_ns = 0.0;
+                    double single_hop_max_ns = 0.0;
+                    double multi_hop_total_ns = 0.0;
+                    double multi_hop_max_ns = 0.0;
                     std::size_t non_hop_calls = 0U;
-                    double checksum = 0.0;
+                    std::size_t single_hop_calls = 0U;
+                    std::size_t multi_hop_calls = 0U;
+                    std::size_t total_hop_events = 0U;
+                    double energy_sum = 0.0;
+                    std::uint64_t output_hash = 14695981039346656037ULL;
 
                     for (std::size_t c = 0U; c < meas_calls; ++c) {
                         const std::size_t fifo_before = state.aux_convolver_states[0].metadata.fifo_pos;
-                        const bool hits_hop = (fifo_before + bs) >= kestrel::kConvolutionPartitionSize;
+                        const std::size_t hops_in_call = (fifo_before + bs) / kestrel::kConvolutionPartitionSize;
                         state.bus_left[0] = 0.2F;
                         state.bus_right[0] = -0.2F;
 
@@ -245,31 +266,61 @@ int main(int argc, char** argv) {
                         const double dt_ns = static_cast<double>(
                             std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
                         total_ns += dt_ns;
-                        worst_ns = std::max(worst_ns, dt_ns);
-                        if (hits_hop) {
-                            ++hop_calls;
-                            hop_total_ns += dt_ns;
-                            hop_worst_ns = std::max(hop_worst_ns, dt_ns);
-                        } else {
+                        obs_max_ns = std::max(obs_max_ns, dt_ns);
+                        total_hop_events += hops_in_call;
+                        if (hops_in_call == 0U) {
                             ++non_hop_calls;
                             non_hop_total_ns += dt_ns;
-                            non_hop_worst_ns = std::max(non_hop_worst_ns, dt_ns);
+                            non_hop_max_ns = std::max(non_hop_max_ns, dt_ns);
+                        } else if (hops_in_call == 1U) {
+                            ++single_hop_calls;
+                            single_hop_total_ns += dt_ns;
+                            single_hop_max_ns = std::max(single_hop_max_ns, dt_ns);
+                        } else {
+                            ++multi_hop_calls;
+                            multi_hop_total_ns += dt_ns;
+                            multi_hop_max_ns = std::max(multi_hop_max_ns, dt_ns);
                         }
-                        checksum += static_cast<double>(out_l[0]) + static_cast<double>(out_r[bs - 1U]);
+
+                        // Deterministic full-buffer output consumption outside timed region
+                        for (std::size_t f = 0U; f < bs; ++f) {
+                            const float l = out_l[f];
+                            const float r = out_r[f];
+                            energy_sum += static_cast<double>(l) * static_cast<double>(l) +
+                                          static_cast<double>(r) * static_cast<double>(r);
+                            output_hash ^= static_cast<std::uint64_t>(std::bit_cast<std::uint32_t>(l));
+                            output_hash *= 1099511628211ULL;
+                            output_hash ^= static_cast<std::uint64_t>(std::bit_cast<std::uint32_t>(r));
+                            output_hash *= 1099511628211ULL;
+                        }
                     }
 
-                    // 4. MIDI-event-split chunk worst-case (align to hop boundary, split into 17 + (512-17) + 31)
-                    const std::size_t rem_to_512 = kestrel::kConvolutionPartitionSize -
-                        state.aux_convolver_states[0].metadata.fifo_pos;
-                    if (rem_to_512 > 0U && rem_to_512 < kestrel::kConvolutionPartitionSize) {
-                        (void)kestrel::mix_and_process_buses(
-                            *plan_res.plan, state,
-                            std::span<float>(out_l.data(), rem_to_512),
-                            std::span<float>(out_r.data(), rem_to_512));
+                    // 4. MIDI-event-split sequence (align to fifo_pos == 0, then 17 + 495 + 31; chunk 495 crosses hop boundary)
+                    const std::size_t rem_to_512 = (kestrel::kConvolutionPartitionSize -
+                        state.aux_convolver_states[0].metadata.fifo_pos) % kestrel::kConvolutionPartitionSize;
+                    if (rem_to_512 > 0U) {
+                        if (kestrel::mix_and_process_buses(
+                                *plan_res.plan, state,
+                                std::span<float>(out_l.data(), rem_to_512),
+                                std::span<float>(out_r.data(), rem_to_512)) != kestrel::BusMixerErrorCode::None) {
+                            return 9;
+                        }
                     }
-                    double midi_split_worst_ns = 0.0;
+                    double max_split_chunk_ns = 0.0;
+                    double split_seq_total_ns = 0.0;
+                    double split_seq_max_ns = 0.0;
+                    constexpr int kSplitReps = 8;
                     const std::array<std::size_t, 3> split_chunks{17U, kestrel::kConvolutionPartitionSize - 17U, 31U};
-                    for (int rep = 0; rep < 3; ++rep) {
+                    for (int rep = 0; rep < kSplitReps; ++rep) {
+                        const std::size_t rem_rep = (kestrel::kConvolutionPartitionSize -
+                            state.aux_convolver_states[0].metadata.fifo_pos) % kestrel::kConvolutionPartitionSize;
+                        if (rem_rep > 0U) {
+                            (void)kestrel::mix_and_process_buses(
+                                *plan_res.plan, state,
+                                std::span<float>(out_l.data(), rem_rep),
+                                std::span<float>(out_r.data(), rem_rep));
+                        }
+                        double seq_ns = 0.0;
                         for (const std::size_t sc : split_chunks) {
                             state.bus_left[0] = 0.15F;
                             const auto t0 = Clock::now();
@@ -277,17 +328,21 @@ int main(int argc, char** argv) {
                                     *plan_res.plan, state,
                                     std::span<float>(out_l.data(), sc),
                                     std::span<float>(out_r.data(), sc)) != kestrel::BusMixerErrorCode::None) {
-                                return 9;
+                                return 10;
                             }
                             const auto t1 = Clock::now();
                             const double dt_ns = static_cast<double>(
                                 std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
-                            midi_split_worst_ns = std::max(midi_split_worst_ns, dt_ns);
+                            max_split_chunk_ns = std::max(max_split_chunk_ns, dt_ns);
+                            seq_ns += dt_ns;
                         }
+                        split_seq_total_ns += seq_ns;
+                        split_seq_max_ns = std::max(split_seq_max_ns, seq_ns);
                     }
 
-                    if (!std::isfinite(checksum)) {
-                        return 10;
+                    if (!std::isfinite(energy_sum) || !(energy_sum > 0.0)) {
+                        std::cerr << "Invalid benchmark output energy for bs=" << bs << "\n";
+                        return 11;
                     }
 
                     BenchRow row{};
@@ -297,17 +352,24 @@ int main(int argc, char** argv) {
                     row.block_size = bs;
                     row.warmup_calls = warmup_calls;
                     row.measured_calls = meas_calls;
-                    row.hop_calls = hop_calls;
                     row.non_hop_calls = non_hop_calls;
+                    row.single_hop_calls = single_hop_calls;
+                    row.multi_hop_calls = multi_hop_calls;
+                    row.total_hop_events = total_hop_events;
                     row.avg_us = (total_ns / static_cast<double>(meas_calls)) / 1000.0;
-                    row.worst_us = worst_ns / 1000.0;
-                    row.hop_avg_us = hop_calls > 0U ? (hop_total_ns / static_cast<double>(hop_calls)) / 1000.0 : 0.0;
-                    row.hop_worst_us = hop_worst_ns / 1000.0;
+                    row.obs_max_us = obs_max_ns / 1000.0;
                     row.non_hop_avg_us = non_hop_calls > 0U ? (non_hop_total_ns / static_cast<double>(non_hop_calls)) / 1000.0 : 0.0;
-                    row.non_hop_worst_us = non_hop_worst_ns / 1000.0;
-                    row.midi_split_worst_us = midi_split_worst_ns / 1000.0;
+                    row.non_hop_max_us = non_hop_max_ns / 1000.0;
+                    row.single_hop_avg_us = single_hop_calls > 0U ? (single_hop_total_ns / static_cast<double>(single_hop_calls)) / 1000.0 : 0.0;
+                    row.single_hop_max_us = single_hop_max_ns / 1000.0;
+                    row.multi_hop_avg_us = multi_hop_calls > 0U ? (multi_hop_total_ns / static_cast<double>(multi_hop_calls)) / 1000.0 : 0.0;
+                    row.multi_hop_max_us = multi_hop_max_ns / 1000.0;
+                    row.max_split_chunk_us = max_split_chunk_ns / 1000.0;
+                    row.split_seq_total_avg_us = (split_seq_total_ns / static_cast<double>(kSplitReps)) / 1000.0;
+                    row.split_seq_total_max_us = split_seq_max_ns / 1000.0;
                     row.cold_hop_us = cold_hop_us;
-                    row.checksum = checksum;
+                    row.energy_sum = energy_sum;
+                    row.output_hash = output_hash;
                     rows.push_back(row);
                 }
             }
@@ -317,18 +379,24 @@ int main(int argc, char** argv) {
     std::ofstream ofs(csv_path, std::ios::trunc);
     if (!ofs.good()) {
         std::cerr << "Cannot write CSV: " << csv_path << "\n";
-        return 11;
+        return 12;
     }
-    ofs << "returns,layout,duration_s,block_size,warmup_calls,measured_calls,hop_calls,non_hop_calls,"
-        << "avg_us,worst_us,hop_avg_us,hop_worst_us,non_hop_avg_us,non_hop_worst_us,"
-        << "midi_split_worst_us,cold_hop_us,checksum\n";
-    ofs << std::fixed << std::setprecision(3);
+    ofs << "returns,layout,duration_s,block_size,warmup_calls,measured_calls,"
+        << "non_hop_calls,single_hop_calls,multi_hop_calls,total_hop_events,"
+        << "avg_us,obs_max_us,non_hop_avg_us,non_hop_max_us,"
+        << "single_hop_avg_us,single_hop_max_us,multi_hop_avg_us,multi_hop_max_us,"
+        << "max_split_chunk_us,split_seq_total_avg_us,split_seq_total_max_us,split_hop_chunk,"
+        << "cold_hop_us,energy_sum,output_hash_hex\n";
     for (const auto& r : rows) {
-        ofs << r.returns << "," << r.layout << "," << r.duration_s << "," << r.block_size << ","
-            << r.warmup_calls << "," << r.measured_calls << "," << r.hop_calls << "," << r.non_hop_calls << ","
-            << r.avg_us << "," << r.worst_us << "," << r.hop_avg_us << "," << r.hop_worst_us << ","
-            << r.non_hop_avg_us << "," << r.non_hop_worst_us << "," << r.midi_split_worst_us << ","
-            << r.cold_hop_us << "," << std::setprecision(6) << r.checksum << std::setprecision(3) << "\n";
+        ofs << r.returns << "," << r.layout << "," << std::fixed << std::setprecision(3) << r.duration_s << ","
+            << r.block_size << "," << r.warmup_calls << "," << r.measured_calls << ","
+            << r.non_hop_calls << "," << r.single_hop_calls << "," << r.multi_hop_calls << "," << r.total_hop_events << ","
+            << r.avg_us << "," << r.obs_max_us << ","
+            << fmt_opt_us(r.non_hop_calls, r.non_hop_avg_us) << "," << fmt_opt_us(r.non_hop_calls, r.non_hop_max_us) << ","
+            << fmt_opt_us(r.single_hop_calls, r.single_hop_avg_us) << "," << fmt_opt_us(r.single_hop_calls, r.single_hop_max_us) << ","
+            << fmt_opt_us(r.multi_hop_calls, r.multi_hop_avg_us) << "," << fmt_opt_us(r.multi_hop_calls, r.multi_hop_max_us) << ","
+            << r.max_split_chunk_us << "," << r.split_seq_total_avg_us << "," << r.split_seq_total_max_us << ",495,"
+            << r.cold_hop_us << "," << std::setprecision(6) << r.energy_sum << ",0x" << std::hex << r.output_hash << std::dec << "\n";
     }
 
     std::cout << "dsp007_bench complete: " << rows.size() << " configs written to " << csv_path
