@@ -384,10 +384,12 @@ ConvolverProcessStatus process_aux_convolver_block(
         }
     }
 
-    // Step 2: Process sample-by-sample through FIFOs and B-frame UPOLS hops.
+    // Step 2: Process sample-by-sample through FIFOs and B-frame UPOLS hops (in-place safe).
     const float trim = state.metadata.wet_trim_linear;
     for (std::size_t f = 0U; f < frame_count; ++f) {
         const std::size_t pos = state.metadata.fifo_pos;
+        const float in_l_val = in_left[f];
+        const float in_r_val = in_right[f];
         const float ol = state.output_fifo_l[pos] * trim;
         const float or_s = state.output_fifo_r[pos] * trim;
         if (!std::isfinite(ol) || !std::isfinite(or_s)) {
@@ -396,8 +398,8 @@ ConvolverProcessStatus process_aux_convolver_block(
         out_left[f] = ol;
         out_right[f] = or_s;
 
-        state.input_fifo_l[pos] = in_left[f];
-        state.input_fifo_r[pos] = in_right[f];
+        state.input_fifo_l[pos] = in_l_val;
+        state.input_fifo_r[pos] = in_r_val;
         state.metadata.fifo_pos = pos + 1U;
 
         if (state.metadata.fifo_pos == kConvolutionPartitionSize) {
@@ -407,20 +409,22 @@ ConvolverProcessStatus process_aux_convolver_block(
         }
     }
 
-    // Step 3: Update remaining_tail_frames exactly once for the elapsed block.
-    const std::uint64_t full_tail =
-        static_cast<std::uint64_t>(kConvolutionPartitionSize) +
-        static_cast<std::uint64_t>(ir.metadata.ir_frames) - 1ULL;
+    // Step 3: Update remaining_tail_frames using exact timeline max(decayed_prev, new_tail).
+    const std::uint64_t fc = static_cast<std::uint64_t>(frame_count);
+    const std::uint64_t decayed_prev =
+        (state.metadata.remaining_tail_frames > fc)
+            ? (state.metadata.remaining_tail_frames - fc)
+            : 0ULL;
     if (has_nonzero) {
+        const std::uint64_t full_tail =
+            static_cast<std::uint64_t>(kConvolutionPartitionSize) +
+            static_cast<std::uint64_t>(ir.metadata.ir_frames) - 1ULL;
         const std::uint64_t elapsed_in_block = static_cast<std::uint64_t>((frame_count - 1U) - f_last);
-        state.metadata.remaining_tail_frames =
+        const std::uint64_t new_tail =
             (full_tail > elapsed_in_block) ? (full_tail - elapsed_in_block) : 0ULL;
+        state.metadata.remaining_tail_frames = std::max(decayed_prev, new_tail);
     } else {
-        const std::uint64_t fc = static_cast<std::uint64_t>(frame_count);
-        state.metadata.remaining_tail_frames =
-            (state.metadata.remaining_tail_frames > fc)
-                ? (state.metadata.remaining_tail_frames - fc)
-                : 0ULL;
+        state.metadata.remaining_tail_frames = decayed_prev;
     }
 
     return ConvolverProcessStatus::Ok;

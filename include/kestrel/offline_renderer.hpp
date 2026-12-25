@@ -67,6 +67,7 @@ struct RenderReport final {
     std::uint64_t no_zone_match_count{0U};
     std::uint64_t ambiguous_zone_count{0U};
     std::uint64_t voice_id_exhausted_count{0U};
+    bool tail_budget_exhausted{false};
 };
 
 struct OfflineRenderResult final {

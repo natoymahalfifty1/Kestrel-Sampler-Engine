@@ -2,6 +2,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -9,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "kestrel/convolution_ir.hpp"
 #include "kestrel/dsp_compressor.hpp"
 #include "kestrel/dsp_eq.hpp"
 #include "kestrel/filter_svf.hpp"
@@ -50,6 +53,7 @@ struct GroupFilterSetting final {
 
 struct AuxBusDefinition final {
     BusDefinition processing{};
+    AuxConvolutionConfig convolution{};
 };
 
 enum class SendTapPoint : std::uint8_t {
@@ -95,6 +99,9 @@ struct ResolvedBusConfig final {
     StaticFilterConfig filter{};
     ResolvedParametricEq eq{};
     ResolvedCompressorConfig compressor{};
+    bool convolution_enabled{false};
+    std::shared_ptr<const PreparedImpulseResponse> convolution_ir{};
+    float convolution_wet_trim_linear{1.0F};
 };
 
 struct ResolvedAuxSend final {
@@ -115,6 +122,7 @@ struct BusRoutingPlan final {
     bool any_aux_filter_enabled{false};
     bool any_aux_eq_enabled{false};
     bool any_aux_comp_enabled{false};
+    bool any_aux_convolution_enabled{false};
     std::size_t group_count{0U};
     std::size_t source_bus_count{0U};
     std::size_t aux_bus_count{0U};
@@ -145,6 +153,7 @@ struct BusMixerState final {
     std::vector<StereoFilterState> aux_states;       // size = any_aux_filter_enabled ? aux_bus_count : 0
     std::vector<StereoEqState> aux_eq_states;        // size = any_aux_eq_enabled ? aux_bus_count : 0
     std::vector<CompressorState> aux_comp_states;    // size = any_aux_comp_enabled ? aux_bus_count : 0
+    std::vector<AuxConvolverState> aux_convolver_states; // size = any_aux_convolution_enabled ? aux_bus_count : 0
 
     void swap(BusMixerState& other) noexcept {
         using std::swap;
@@ -165,6 +174,7 @@ struct BusMixerState final {
         aux_states.swap(other.aux_states);
         aux_eq_states.swap(other.aux_eq_states);
         aux_comp_states.swap(other.aux_comp_states);
+        aux_convolver_states.swap(other.aux_convolver_states);
     }
 };
 
@@ -211,6 +221,12 @@ struct BusRoutingPlanResult final {
 /// group filter (targeting a non-muted bus) or non-muted enabled bus filter has non-zero
 /// integrator state.
 [[nodiscard]] bool has_pending_mixer_tail(
+    const BusRoutingPlan& plan,
+    const BusMixerState& state) noexcept;
+
+/// RT-safe (allocation-free, lock-free, noexcept): returns the maximum remaining
+/// convolution tail frames across all enabled, non-muted aux returns.
+[[nodiscard]] std::uint64_t max_pending_convolution_tail_frames(
     const BusRoutingPlan& plan,
     const BusMixerState& state) noexcept;
 

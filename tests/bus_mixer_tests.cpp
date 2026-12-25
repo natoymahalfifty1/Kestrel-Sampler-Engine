@@ -1,4 +1,5 @@
 #include "kestrel/bus_mixer.hpp"
+#include "kestrel/convolution_ir.hpp"
 #include "kestrel/filter_svf.hpp"
 #include "kestrel/instrument_manifest.hpp"
 #include "kestrel/midi_file.hpp"
@@ -2878,6 +2879,412 @@ void test_bus40_public_validator_standalone() {
     }
 }
 
+void test_dsp007d_plan_and_state_validation() {
+    kestrel::InstrumentManifest m{};
+    m.instrument.id = "dsp007d_plan";
+    kestrel::GroupDefinition g0{};
+    g0.id = "g0";
+    g0.output_bus = "main";
+    m.groups.push_back(g0);
+    m.buses.push_back(kestrel::BusDefinition{"main", 0.0F, 0.0F, false, {}});
+
+    kestrel::ConvolutionIrRegistry reg;
+    kestrel::ConvolutionIrSource src{};
+    src.interleaved_samples = {1.0F, 0.5F};
+    src.sample_rate = 48000U;
+    src.channel_count = 2U;
+    src.layout = kestrel::IrChannelLayout::Stereo;
+    const auto prep = kestrel::prepare_impulse_response(src, reg);
+    require(prep.ok(), "DSP-007d prep IR failed");
+
+    // 1. Unconditional wet_trim_db validation (even when convolution is disabled)
+    for (const float bad_trim : {
+             std::numeric_limits<float>::quiet_NaN(),
+             std::numeric_limits<float>::infinity(),
+             -std::numeric_limits<float>::infinity(),
+             -24.1F,
+             24.1F}) {
+        kestrel::BusMixerConfig cfg{};
+        cfg.enabled = true;
+        kestrel::AuxBusDefinition aux{};
+        aux.processing.id = "aux0";
+        aux.convolution.enabled = false;
+        aux.convolution.wet_trim_db = bad_trim;
+        cfg.aux_buses.push_back(aux);
+        const auto res = kestrel::build_bus_routing_plan(m, cfg);
+        require(!res.ok() && res.error.code == kestrel::BusMixerErrorCode::InvalidConfig,
+                "DSP-007d invalid wet_trim_db must be rejected unconditionally");
+    }
+
+    // 2. Enabled convolution requires non-null prepared IR
+    {
+        kestrel::BusMixerConfig cfg{};
+        cfg.enabled = true;
+        kestrel::AuxBusDefinition aux{};
+        aux.processing.id = "aux0";
+        aux.convolution.enabled = true;
+        aux.convolution.ir = nullptr;
+        cfg.aux_buses.push_back(aux);
+        const auto res = kestrel::build_bus_routing_plan(m, cfg);
+        require(!res.ok() && res.error.code == kestrel::BusMixerErrorCode::InvalidConfig,
+                "DSP-007d enabled convolution with null IR must be rejected");
+    }
+
+    // 3. Disabled convolution with valid wet_trim_db preserves any_aux_convolution_enabled == false
+    {
+        kestrel::BusMixerConfig cfg{};
+        cfg.enabled = true;
+        kestrel::AuxBusDefinition aux{};
+        aux.processing.id = "aux0";
+        aux.convolution.enabled = false;
+        aux.convolution.wet_trim_db = -6.0F;
+        cfg.aux_buses.push_back(aux);
+        const auto res = kestrel::build_bus_routing_plan(m, cfg);
+        require(res.ok(), "DSP-007d disabled convolution with valid wet_trim_db should succeed");
+        require(!res.plan->any_aux_convolution_enabled, "any_aux_convolution_enabled should be false");
+        require(!res.plan->requires_aux_processing, "requires_aux_processing should be false");
+        kestrel::BusMixerState st{};
+        require(kestrel::allocate_bus_mixer_state(*res.plan, 4U, 128U, st).code == kestrel::BusMixerErrorCode::None,
+                "allocate_bus_mixer_state failed for disabled conv");
+        require(st.aux_convolver_states.empty(), "aux_convolver_states must be empty when disabled");
+    }
+
+    // 4. Enabled + disabled aux returns: only enabled return allocates FDL buffers
+    kestrel::BusMixerConfig cfg{};
+    cfg.enabled = true;
+    kestrel::AuxBusDefinition aux0{};
+    aux0.processing.id = "aux_conv";
+    aux0.convolution.enabled = true;
+    aux0.convolution.ir = prep.ir;
+    aux0.convolution.wet_trim_db = -6.0F;
+    kestrel::AuxBusDefinition aux1{};
+    aux1.processing.id = "aux_dry";
+    aux1.convolution.enabled = false;
+    cfg.aux_buses.push_back(aux0);
+    cfg.aux_buses.push_back(aux1);
+    const auto plan_res = kestrel::build_bus_routing_plan(m, cfg);
+    require(plan_res.ok(), "DSP-007d mixed aux plan failed");
+    require(plan_res.plan->any_aux_convolution_enabled, "any_aux_convolution_enabled must be true");
+    require(plan_res.plan->requires_aux_processing, "requires_aux_processing must be true");
+    require(!plan_res.plan->use_legacy_fast_path, "use_legacy_fast_path must be false");
+
+    kestrel::BusMixerState state{};
+    require(kestrel::allocate_bus_mixer_state(*plan_res.plan, 4U, 128U, state).code == kestrel::BusMixerErrorCode::None,
+            "DSP-007d allocate_bus_mixer_state failed");
+    require(state.aux_convolver_states.size() == 2U, "aux_convolver_states size must equal aux_bus_count");
+    require(!state.aux_convolver_states[0].fdl_re.empty(), "enabled aux must have allocated FDL");
+    require(state.aux_convolver_states[1].fdl_re.empty(), "disabled aux must not allocate FDL");
+    require(kestrel::validate_enabled_mixer_filter_states(*plan_res.plan, state) == kestrel::BusMixerErrorCode::None,
+            "DSP-007d valid state preflight failed");
+
+    // 5. OOM rollback preserves existing out_state
+    {
+        kestrel::BusMixerState guard_state{};
+        guard_state.block_size = 77U;
+        g_fail_next_allocation.store(1, std::memory_order_relaxed);
+        const auto oom_err = kestrel::allocate_bus_mixer_state(*plan_res.plan, 4U, 128U, guard_state);
+        g_fail_next_allocation.store(0, std::memory_order_relaxed);
+        require(oom_err.code == kestrel::BusMixerErrorCode::AllocationFailed,
+                "DSP-007d OOM must return AllocationFailed");
+        require(guard_state.block_size == 77U, "DSP-007d OOM must preserve out_state");
+    }
+
+    // 6. BusMixerState::swap() swaps aux_convolver_states
+    {
+        kestrel::BusMixerState other{};
+        state.swap(other);
+        require(other.aux_convolver_states.size() == 2U && state.aux_convolver_states.empty(),
+                "BusMixerState::swap must swap aux_convolver_states");
+        state.swap(other);
+    }
+
+    // 7. State count / metadata validation & O(aux_bus_count) FDL non-scan preflight
+    {
+        kestrel::BusMixerState bad_sz = state;
+        bad_sz.aux_convolver_states.pop_back();
+        require(kestrel::validate_enabled_mixer_filter_states(*plan_res.plan, bad_sz) ==
+                    kestrel::BusMixerErrorCode::InvalidBufferSize,
+                "DSP-007d mismatched aux_convolver_states size must fail preflight");
+
+        bad_sz = state;
+        bad_sz.aux_convolver_states.clear();
+        require(kestrel::validate_enabled_mixer_filter_states(*plan_res.plan, bad_sz) ==
+                    kestrel::BusMixerErrorCode::InvalidBufferSize,
+                "DSP-007d empty aux_convolver_states must fail preflight");
+
+        bad_sz = state;
+        bad_sz.aux_convolver_states.push_back(kestrel::AuxConvolverState{});
+        require(kestrel::validate_enabled_mixer_filter_states(*plan_res.plan, bad_sz) ==
+                    kestrel::BusMixerErrorCode::InvalidBufferSize,
+                "DSP-007d oversized aux_convolver_states must fail preflight");
+
+        kestrel::BusMixerState bad_meta = state;
+        bad_meta.aux_convolver_states[0].metadata.partition_count = 99U;
+        require(kestrel::validate_enabled_mixer_filter_states(*plan_res.plan, bad_meta) ==
+                    kestrel::BusMixerErrorCode::InvalidBufferSize,
+                "DSP-007d corrupted convolver metadata must fail preflight");
+
+        // Invalid state indices (fdl_head, fifo_pos) and malformed state dimensions
+        kestrel::BusMixerState bad_idx = state;
+        bad_idx.aux_convolver_states[0].metadata.fdl_head =
+            bad_idx.aux_convolver_states[0].metadata.partition_count;
+        require(kestrel::validate_enabled_mixer_filter_states(*plan_res.plan, bad_idx) ==
+                    kestrel::BusMixerErrorCode::InvalidBufferSize,
+                "DSP-007d out-of-range fdl_head must fail preflight");
+
+        bad_idx = state;
+        bad_idx.aux_convolver_states[0].metadata.fifo_pos = kestrel::kConvolutionPartitionSize;
+        require(kestrel::validate_enabled_mixer_filter_states(*plan_res.plan, bad_idx) ==
+                    kestrel::BusMixerErrorCode::InvalidBufferSize,
+                "DSP-007d out-of-range fifo_pos must fail preflight");
+
+        kestrel::BusMixerState bad_dim = state;
+        bad_dim.aux_convolver_states[0].fdl_re.resize(1U);
+        require(kestrel::validate_enabled_mixer_filter_states(*plan_res.plan, bad_dim) ==
+                    kestrel::BusMixerErrorCode::InvalidBufferSize,
+                "DSP-007d malformed fdl_re dimension must fail preflight");
+
+        bad_dim = state;
+        bad_dim.aux_convolver_states[0].output_fifo_l.resize(1U);
+        require(kestrel::validate_enabled_mixer_filter_states(*plan_res.plan, bad_dim) ==
+                    kestrel::BusMixerErrorCode::InvalidBufferSize,
+                "DSP-007d malformed output_fifo_l dimension must fail preflight");
+
+        // Scratch memory budget exhaustion with convolution enabled
+        kestrel::BusMixerState scratch_oom{};
+        require(kestrel::allocate_bus_mixer_state(*plan_res.plan, 1U, 2000000U, scratch_oom).code ==
+                    kestrel::BusMixerErrorCode::MemoryBudgetExceeded,
+                "DSP-007d mixer scratch budget exhaustion must return MemoryBudgetExceeded");
+
+        // O(1) preflight must NOT scan FDL samples (put NaN in FDL, preflight still returns None)
+        kestrel::BusMixerState nan_fdl = state;
+        nan_fdl.aux_convolver_states[0].fdl_re[0] = std::numeric_limits<float>::quiet_NaN();
+        require(kestrel::validate_enabled_mixer_filter_states(*plan_res.plan, nan_fdl) ==
+                    kestrel::BusMixerErrorCode::None,
+                "DSP-007d O(aux_bus_count) preflight must not scan FDL");
+    }
+
+    // 8. Separate convolution-state budget (kMaxConvolutionStateBytes vs kMaxMixerScratchBytes)
+    {
+        // Note: With kMaxBuses=8 (aux<=7) and kMaxIrFrames=240000 (469 partitions), worst-case
+        // valid BusRoutingPlan uses 7 * 3,878,288 = 27,148,016 bytes (< 32 MiB kMaxConvolutionStateBytes).
+        // First verify 7 max-length 5s IR returns succeed under public allocate_bus_mixer_state()
+        // even though 27.1 MB > 16 MB kMaxMixerScratchBytes.
+        kestrel::ConvolutionIrRegistry big_reg;
+        kestrel::ConvolutionIrSource big_src{};
+        big_src.interleaved_samples.assign(240000U, 0.0F);
+        big_src.interleaved_samples[0] = 1.0F;
+        big_src.sample_rate = 48000U;
+        big_src.channel_count = 1U;
+        big_src.layout = kestrel::IrChannelLayout::Mono;
+        const auto big_prep = kestrel::prepare_impulse_response(big_src, big_reg);
+        require(big_prep.ok(), "DSP-007d 5s Mono IR prep failed");
+
+        kestrel::BusMixerConfig big_cfg{};
+        big_cfg.enabled = true;
+        for (int i = 0; i < 7; ++i) {
+            kestrel::AuxBusDefinition a{};
+            a.processing.id = "aux_" + std::to_string(i);
+            a.convolution.enabled = true;
+            a.convolution.ir = big_prep.ir;
+            big_cfg.aux_buses.push_back(a);
+        }
+        const auto big_plan = kestrel::build_bus_routing_plan(m, big_cfg);
+        require(big_plan.ok(), "DSP-007d 7-aux plan failed");
+        kestrel::BusMixerState big_state{};
+        require(kestrel::allocate_bus_mixer_state(*big_plan.plan, 1U, 128U, big_state).code ==
+                    kestrel::BusMixerErrorCode::None,
+                "DSP-007d 27.1 MB conv state must succeed separately from 16 MB scratch budget");
+    }
+}
+
+void test_dsp007d_processing_chain_mute_tail_and_no_alloc() {
+    kestrel::InstrumentManifest m{};
+    m.instrument.id = "dsp007d_proc";
+    kestrel::GroupDefinition g0{};
+    g0.id = "g0";
+    g0.output_bus = "main";
+    m.groups.push_back(g0);
+    m.buses.push_back(kestrel::BusDefinition{"main", 0.0F, 0.0F, false, {}});
+
+    kestrel::ConvolutionIrRegistry reg;
+    auto prep_ir = [&](std::vector<float> samples, std::uint16_t ch, kestrel::IrChannelLayout layout) {
+        kestrel::ConvolutionIrSource s{};
+        s.interleaved_samples = std::move(samples);
+        s.sample_rate = 48000U;
+        s.channel_count = ch;
+        s.layout = layout;
+        const auto r = kestrel::prepare_impulse_response(s, reg);
+        require(r.ok(), "DSP-007d IR prep failed");
+        return r.ir;
+    };
+
+    const auto mono_ir = prep_ir({1.0F}, 1U, kestrel::IrChannelLayout::Mono);
+    const auto stereo_ir = prep_ir({1.0F, 0.5F}, 2U, kestrel::IrChannelLayout::Stereo);
+    const auto ts4_ir = prep_ir({0.5F, 0.25F, 0.125F, 0.5F}, 4U, kestrel::IrChannelLayout::TrueStereo4);
+
+    // Test Mono, Stereo, TrueStereo4 + wet_trim + aux gain + aux pan + mute + tail + 0-alloc
+    for (const auto& ir : {mono_ir, stereo_ir, ts4_ir}) {
+        kestrel::BusMixerConfig cfg{};
+        cfg.enabled = true;
+        kestrel::AuxBusDefinition aux{};
+        aux.processing.id = "aux0";
+        aux.processing.gain_db = -6.0F;
+        aux.processing.pan = 0.0F;
+        aux.processing.filter.enabled = true;
+        aux.processing.filter.mode = kestrel::FilterMode::LowPass;
+        aux.processing.filter.cutoff_hz = 2000.0F;
+        aux.convolution.enabled = true;
+        aux.convolution.ir = ir;
+        aux.convolution.wet_trim_db = -6.0F;
+        cfg.aux_buses.push_back(aux);
+
+        kestrel::AuxSendDefinition send{};
+        send.id = "s0";
+        send.source_bus_id = "main";
+        send.destination_aux_id = "aux0";
+        send.tap_point = kestrel::SendTapPoint::PreFader;
+        send.gain_db = 0.0F;
+        send.enabled = true;
+        cfg.aux_sends.push_back(send);
+
+        const auto plan_res = kestrel::build_bus_routing_plan(m, cfg);
+        require(plan_res.ok(), "DSP-007d proc plan failed");
+        kestrel::BusMixerState state{};
+        require(kestrel::allocate_bus_mixer_state(*plan_res.plan, 1U, 512U, state).code ==
+                    kestrel::BusMixerErrorCode::None,
+                "DSP-007d proc alloc failed");
+
+        std::vector<float> out_l(512U, 0.0F);
+        std::vector<float> out_r(512U, 0.0F);
+        state.bus_left[0] = 1.0F;
+        state.bus_right[0] = 0.5F;
+
+        {
+            ScopedNoAllocations no_alloc;
+            require(kestrel::mix_and_process_buses(*plan_res.plan, state, out_l, out_r) ==
+                        kestrel::BusMixerErrorCode::None,
+                    "DSP-007d mix_and_process_buses failed");
+            require(kestrel::has_pending_mixer_tail(*plan_res.plan, state),
+                    "DSP-007d has_pending_mixer_tail must be true after impulse");
+            require(kestrel::max_pending_convolution_tail_frames(*plan_res.plan, state) == 1U,
+                    "DSP-007d max_pending_convolution_tail_frames must equal 1 after 512-frame block with L_IR=1");
+        }
+
+        // Next 512-frame block produces wet output at frame 0 (due to B=512 latency)
+        std::fill(state.bus_left.begin(), state.bus_left.end(), 0.0F);
+        std::fill(state.bus_right.begin(), state.bus_right.end(), 0.0F);
+        std::fill(out_l.begin(), out_l.end(), 0.0F);
+        std::fill(out_r.begin(), out_r.end(), 0.0F);
+        require(kestrel::mix_and_process_buses(*plan_res.plan, state, out_l, out_r) ==
+                    kestrel::BusMixerErrorCode::None,
+                "DSP-007d second block failed");
+        require(std::fabs(out_l[0]) > 1e-4F && std::fabs(out_r[0]) > 1e-4F,
+                "DSP-007d wet convolution output must arrive after B=512 latency");
+        require(kestrel::max_pending_convolution_tail_frames(*plan_res.plan, state) == 0U,
+                "DSP-007d convolution tail must be 0 after draining");
+    }
+
+    // Muted return emits exact silence and freezes AuxConvolverState
+    {
+        kestrel::BusMixerConfig cfg{};
+        cfg.enabled = true;
+        kestrel::AuxBusDefinition aux{};
+        aux.processing.id = "aux_muted";
+        aux.processing.muted = true;
+        aux.convolution.enabled = true;
+        aux.convolution.ir = stereo_ir;
+        cfg.aux_buses.push_back(aux);
+
+        kestrel::AuxSendDefinition send{};
+        send.id = "s0";
+        send.source_bus_id = "main";
+        send.destination_aux_id = "aux_muted";
+        send.enabled = true;
+        cfg.aux_sends.push_back(send);
+
+        const auto plan_res = kestrel::build_bus_routing_plan(m, cfg);
+        require(plan_res.ok(), "DSP-007d mute plan failed");
+        kestrel::BusMixerState state{};
+        require(kestrel::allocate_bus_mixer_state(*plan_res.plan, 1U, 128U, state).code ==
+                    kestrel::BusMixerErrorCode::None,
+                "DSP-007d mute alloc failed");
+        state.aux_convolver_states[0].metadata.remaining_tail_frames = 42U;
+        state.aux_convolver_states[0].metadata.fifo_pos = 7U;
+        state.aux_convolver_states[0].input_fifo_l[0] = 0.25F;
+        state.aux_convolver_states[0].output_fifo_l[0] = -0.125F;
+        state.aux_convolver_states[0].fdl_re[0] = 0.5F;
+        const auto snap_fdl_re = snapshot_bytes(std::span<const float>(state.aux_convolver_states[0].fdl_re));
+        const auto snap_in_fifo = snapshot_bytes(std::span<const float>(state.aux_convolver_states[0].input_fifo_l));
+        const auto snap_out_fifo = snapshot_bytes(std::span<const float>(state.aux_convolver_states[0].output_fifo_l));
+        state.bus_left[0] = 1.0F;
+        state.bus_right[0] = 1.0F;
+        std::vector<float> out_l(128U, 0.0F);
+        std::vector<float> out_r(128U, 0.0F);
+        require(kestrel::mix_and_process_buses(*plan_res.plan, state, out_l, out_r) ==
+                    kestrel::BusMixerErrorCode::None,
+                "DSP-007d mute mix failed");
+        require(out_l[0] == 1.0F && out_r[0] == 1.0F, "Muted aux return must emit exact silence");
+        require(state.aux_convolver_states[0].metadata.remaining_tail_frames == 42U &&
+                    state.aux_convolver_states[0].metadata.fifo_pos == 7U &&
+                    bytes_equal(std::span<const float>(state.aux_convolver_states[0].fdl_re), snap_fdl_re) &&
+                    bytes_equal(std::span<const float>(state.aux_convolver_states[0].input_fifo_l), snap_in_fifo) &&
+                    bytes_equal(std::span<const float>(state.aux_convolver_states[0].output_fifo_l), snap_out_fifo),
+                "Muted aux return must freeze entire AuxConvolverState (FIFO, FDL, tail counter)");
+        require(!kestrel::has_pending_mixer_tail(*plan_res.plan, state),
+                "Muted aux return must not report pending mixer tail");
+        require(kestrel::max_pending_convolution_tail_frames(*plan_res.plan, state) == 0U,
+                "Muted aux return must report 0 pending convolution tail");
+    }
+
+    // Direct max_pending_convolution_tail_frames() across multiple enabled returns + muted return
+    {
+        const auto long_ir = prep_ir(std::vector<float>(700U, 0.1F), 1U, kestrel::IrChannelLayout::Mono);
+        const auto muted_ir = prep_ir(std::vector<float>(2000U, 0.1F), 1U, kestrel::IrChannelLayout::Mono);
+
+        kestrel::BusMixerConfig cfg{};
+        cfg.enabled = true;
+        kestrel::AuxBusDefinition a0{}, a1{}, a2{};
+        a0.processing.id = "aux_short";
+        a0.convolution.enabled = true;
+        a0.convolution.ir = mono_ir; // L_IR = 1
+        a1.processing.id = "aux_long";
+        a1.convolution.enabled = true;
+        a1.convolution.ir = long_ir; // L_IR = 700
+        a2.processing.id = "aux_muted";
+        a2.processing.muted = true;
+        a2.convolution.enabled = true;
+        a2.convolution.ir = muted_ir; // L_IR = 2000 (muted)
+        cfg.aux_buses = {a0, a1, a2};
+        cfg.aux_sends = {
+            {"s0", "bus_1", "aux_short", 0.0F, kestrel::SendTapPoint::PreFader, true},
+            {"s1", "bus_1", "aux_long", 0.0F, kestrel::SendTapPoint::PreFader, true},
+            {"s2", "bus_1", "aux_muted", 0.0F, kestrel::SendTapPoint::PreFader, true},
+        };
+        kestrel::InstrumentManifest m2 = m;
+        m2.buses[0].id = "bus_1";
+        m2.groups[0].output_bus = "bus_1";
+        const auto plan_res = kestrel::build_bus_routing_plan(m2, cfg);
+        require(plan_res.ok(), "DSP-007d multi-return direct tail plan failed");
+        kestrel::BusMixerState st{};
+        require(kestrel::allocate_bus_mixer_state(*plan_res.plan, 1U, 128U, st).code ==
+                    kestrel::BusMixerErrorCode::None, "DSP-007d multi-return alloc failed");
+        st.bus_left[0] = 1.0F;
+        std::vector<float> ol(128U, 0.0F), or_s(128U, 0.0F);
+        require(kestrel::mix_and_process_buses(*plan_res.plan, st, ol, or_s) ==
+                    kestrel::BusMixerErrorCode::None, "DSP-007d multi-return mix failed");
+        // aux_short tail = (512 + 1 - 1) - 127 = 385; aux_long tail = (512 + 700 - 1) - 127 = 1084; aux_muted = ignored
+        require(st.aux_convolver_states[0].metadata.remaining_tail_frames == 385ULL,
+                "short return must have shorter pending tail (385)");
+        require(st.aux_convolver_states[1].metadata.remaining_tail_frames == 1084ULL,
+                "long return must have longer pending tail (1084)");
+        require(st.aux_convolver_states[2].metadata.remaining_tail_frames == 0ULL,
+                "muted return must remain frozen at 0");
+        require(kestrel::max_pending_convolution_tail_frames(*plan_res.plan, st) == 1084ULL,
+                "max_pending_convolution_tail_frames must return max across non-muted enabled returns (1084)");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2907,6 +3314,8 @@ int main() {
         test_bus38_direct_mixer_preflight();
         test_bus39_cursor_numeric_domain();
         test_bus40_public_validator_standalone();
+        test_dsp007d_plan_and_state_validation();
+        test_dsp007d_processing_chain_mute_tail_and_no_alloc();
     } catch (const std::exception& ex) {
         std::cerr << "kestrel_bus_mixer_tests FAILED: " << ex.what() << '\n';
         return 1;
