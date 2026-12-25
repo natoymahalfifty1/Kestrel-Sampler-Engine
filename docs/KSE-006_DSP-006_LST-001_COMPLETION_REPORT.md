@@ -20,24 +20,24 @@ All `22` recordings (`16` native + `6` matched-loudness for B, C, D) are written
 | **LST-001-B** | `B-svf` | `B_aux_svf_a_native.wav` (`-18.279 dBFS`), `_b_native.wav` (`-18.369 dBFS`) | `_a_matched.wav` (`-20.000 dBFS`, `-1.72 dB`), `_b_matched.wav` (`-20.000 dBFS`, `-1.63 dB`) |
 | **LST-001-C** | `C-eq` | `C_aux_eq_a_native.wav` (`-18.279 dBFS`), `_b_native.wav` (`-18.092 dBFS`) | `_a_matched.wav` (`-20.000 dBFS`, `-1.72 dB`), `_b_matched.wav` (`-20.000 dBFS`, `-1.91 dB`) |
 | **LST-001-D** | `D-comp` | `D_aux_compressor_a_native.wav` (`-18.279 dBFS`), `_b_native.wav` (`-19.405 dBFS`) | `_a_matched.wav` (`-20.000 dBFS`, `-1.72 dB`), `_b_matched.wav` (`-20.000 dBFS`, `-0.59 dB`) |
-| **LST-001-E** | `E-returns` | `E_single_multiple_returns_a_native.wav` (`-18.279 dBFS`), `_b_native.wav` (`-18.365 dBFS`) | — |
+| **LST-001-E** | `E-returns` | `E_single_multiple_returns_a_native.wav` (`-18.279 dBFS`), `_b_native.wav` (`-18.479 dBFS`, `diff=-17.944 dB`) | — |
 | **LST-001-F** | `F-mute` | `F_return_unmuted_muted_a_native.wav` (`-18.279 dBFS`), `_b_native.wav` (`-21.652 dBFS`) | — |
 | **LST-001-G** | `G-pan` | `G_return_center_panned_a_native.wav` (`-18.279 dBFS`), `_b_native.wav` (`-19.472 dBFS`) | — |
-| **LST-001-H** | `H-tail` | `H_resonant_tail_a_native.wav` (`-22.959 dBFS`, `tail=0`), `_b_native.wav` (`-23.749 dBFS`, `tail=96000`) | — |
+| **LST-001-H** | `H-tail` | `H_resonant_tail_a_native.wav` (`-18.969 dBFS`, `tail=4352`), `_b_native.wav` (`-22.441 dBFS`, `tail=96000`) | — |
 
 ## 3. Validation, Loudness Matching, Peak & Determinism
-- **Test Architecture:** Renders deterministic dual-source harmonic fixtures (`source_a.wav` 220 Hz, `source_b.wav` 329.6276 Hz) through `kestrel::render_midi_to_buffer()`, validates `delta > 1e-4` for every pair, re-renders every clip to assert bitwise `std::bit_cast` equality, decodes every written WAV via `kestrel::decode_wav_file()` to verify metadata and sample metrics, and verifies manifest regeneration determinism.
-- **Loudness Matching:** Uniform post-render gain only on B/C/D matched pairs (`|dRMS| = 0.000000 dB <= 0.1 dB`), peak ceiling `<= -1.0 dBFS` (measured `-9.894` to `-10.199 dBFS`). Native files have `applied_gain_db == 0.0` (peak `-8.263` to `-11.206 dBFS`, `0` over-range samples).
-- **Determinism & SHA-256:** Independent Python audit verified `22/22` WAV headers, SHA-256 hashes, RMS/peak values, and `23/23` byte-identical SHA-256 match between `golden-artifacts/listening_dsp006_aux/` and clean re-generation in `listening_dsp006_aux_review/`.
-- **Tail Verification (`LST-001-H`):** `report.tail_frames == 96000` (`<= kTailCap`), `window_rms` post-EOT (`[480000, 492000)`) `> 1e-10`, final `24,000` frames `< 1e-8`.
+- **Test Architecture:** Renders deterministic dual-source harmonic fixtures (`source_a.wav` 220 Hz, `source_b.wav` 329.6276 Hz) plus a dedicated `55.0 Hz` tail fixture (`source_tail.wav`, `key=33`, `root_key=33`) through `kestrel::render_midi_to_buffer()`, validates `delta > 1e-4` for every pair, re-renders every clip to assert bitwise `std::bit_cast` equality, decodes every written WAV via `kestrel::decode_wav_file()` to verify metadata and sample metrics, and verifies exact `25`-file package inventory and manifest regeneration determinism.
+- **Loudness Matching & Scenario E:** Uniform post-render gain only on B/C/D matched pairs (`|dRMS| = 0.0000 dB <= 0.1 dB`), peak ceiling `<= -1.0 dBFS`. Native files have `applied_gain_db == 0.0` (`0` over-range samples). Scenario E (`return_b` HPF `700 Hz Q=0.8`, pan `+0.65`, `-3 dB` return, `-2 dB` sends) measured `diff_rms = -36.222 dBFS`, `rel_to_single = -17.944 dB` (`>= -22.0 dB`), `B_peak = -8.445 dBFS` (`<= -3.0 dBFS`).
+- **Determinism & SHA-256:** Independent Python audit verified `22/22` WAV headers, SHA-256 hashes, RMS/peak values, and `25/25` byte-identical SHA-256 match between `golden-artifacts/listening_dsp006_aux/` and clean re-generation in `listening_dsp006_aux_review/`.
+- **Tail Verification (`LST-001-H`):** Final NoteOff coincides with `EOT` (`480,000` frames). `H_resonant_tail_b_native.wav` (`576,000` frames, `report.tail_frames == 96000 <= kTailCap`) measured monotonic post-EOT decay: `W0(0-100ms) = -17.936 dBFS` (`>= -60.0 dBFS`), `W1(100-500ms) = -41.848 dBFS`, `W2(500-1000ms) = -102.923 dBFS`, `W_end(final 500ms) = -253.131 dBFS` (`< -80.0 dBFS`), end-boundary peak `2.301e-16` (`< 1e-4`).
 
 ## 4. Cross-Platform Verification & `git diff --check`
 - **GCC `15.2.0` (Release, `build-lst001-gcc`):** **22/22 CTest PASSED (100%)**; `kestrel_dsp006_aux_listening_tests` **PASS**.
 - **Clang `21.1.8` (Release, `build-lst001-clang`):** **22/22 CTest PASSED (100%)**; `kestrel_dsp006_aux_listening_tests` **PASS**.
-- **MSVC `19.51.36256.0` (Release, isolated build):** **22/22 CTest PASSED (100%, 9.14 s)**; `kestrel_dsp006_aux_listening_tests` **PASS** (`6.15 s`).
+- **MSVC `19.51.36256.0` (Release, isolated build):** **22/22 CTest PASSED (100%, 9.72 s)**; `kestrel_dsp006_aux_listening_tests` **PASS** (`6.21 s`).
 - **`git diff --check`:** **PASS** (0 whitespace/conflict issues).
 - **CI Evidence:** Recorded on PR #30 after push (`build-and-test` run and `kse-006-dsp-006-aux-listening-<run_number>` artifact).
 
 ## 5. Known Limitations & Pending Acceptance
-- `LST-001-H` compares a dry control (`aux_sends` cleared, `tail_frames=0`) against active resonant band-pass aux return (`55 Hz, Q=10`, `tail_frames=96000`).
+- `LST-001-H` compares an SVF-bypassed control (`tail_frames=4352` from source envelope release) against an active resonant band-pass aux return (`55 Hz, Q=10`, `tail_frames=96000`), with identical source, sends, return gain, and pan.
 - Automated tests establish determinism and signal properties only; **human listening acceptance remains pending**.

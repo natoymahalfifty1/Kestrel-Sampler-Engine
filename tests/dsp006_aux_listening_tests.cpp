@@ -120,8 +120,10 @@ kestrel::InstrumentManifest make_manifest() {
     kestrel::GroupDefinition a; a.id="group_a"; a.name=a.id; a.output_bus="source_a";
     kestrel::GroupDefinition b; b.id="group_b"; b.name=b.id; b.output_bus="source_b";
     m.groups={a,b};
-    for (const auto& [id,group,path,key]:std::array<std::tuple<const char*,const char*,const char*,std::uint8_t>,2>{{
-             {"zone_a","group_a","source_a.wav",std::uint8_t{60U}},{"zone_b","group_b","source_b.wav",std::uint8_t{67U}}}}) {
+    for (const auto& [id,group,path,key]:std::array<std::tuple<const char*,const char*,const char*,std::uint8_t>,3>{{
+             {"zone_a","group_a","source_a.wav",std::uint8_t{60U}},
+             {"zone_b","group_b","source_b.wav",std::uint8_t{67U}},
+             {"zone_tail","group_b","source_tail.wav",std::uint8_t{33U}}}}) {
         kestrel::ZoneDefinition z; z.id=id; z.group_id=group; z.sample_path=path; z.key_low=key; z.key_high=key; z.root_key=key;
         z.velocity_low=1U; z.velocity_high=127U; z.sample_rate=kRate; z.channel_count=std::uint16_t{2U}; z.frame_count=kSourceFrames; m.zones.push_back(z);
     }
@@ -129,19 +131,25 @@ kestrel::InstrumentManifest make_manifest() {
 }
 
 void write_sources(const std::filesystem::path& dir) {
-    for (std::size_t which=0;which<2U;++which) {
+    for (std::size_t which=0;which<3U;++which) {
         kestrel::AudioBuffer b(2U,kSourceFrames);
-        const double base=which==0U?220.0:329.6276;
+        const double base=(which==0U)?220.0:((which==1U)?329.6276:55.0);
         for(std::size_t i=0;i<kSourceFrames;++i){
             const double t=static_cast<double>(i)/kRate;
             const double attack=std::min(1.0,t*8.0), release=std::min(1.0,(1.5-t)*5.0);
-            const double env=std::max(0.0,attack*release)*(0.68+0.32*std::sin(2.0*std::numbers::pi*2.7*t));
+            const double env=(which==2U)
+                ? std::max(0.0, std::min(1.0, t*20.0) * release)
+                : std::max(0.0,attack*release)*(0.68+0.32*std::sin(2.0*std::numbers::pi*2.7*t));
             const double fundamental=std::sin(2.0*std::numbers::pi*base*t);
-            const double harmonics=0.48*std::sin(2.0*std::numbers::pi*base*2.0*t+0.2)+0.27*std::sin(2.0*std::numbers::pi*base*3.0*t+0.7)+0.14*std::sin(2.0*std::numbers::pi*base*5.0*t);
-            const double x=0.20*env*(fundamental+harmonics);
+            const double harmonics=(which==2U)
+                ? (0.35*std::sin(2.0*std::numbers::pi*base*2.0*t)+0.15*std::sin(2.0*std::numbers::pi*base*3.0*t))
+                : (0.48*std::sin(2.0*std::numbers::pi*base*2.0*t+0.2)+0.27*std::sin(2.0*std::numbers::pi*base*3.0*t+0.7)+0.14*std::sin(2.0*std::numbers::pi*base*5.0*t));
+            const double amp=(which==2U)?0.25:0.20;
+            const double x=amp*env*(fundamental+harmonics);
             b.set_sample(0U,i,static_cast<float>(x)); b.set_sample(1U,i,static_cast<float>(x*(which==0U?0.82:1.0)));
         }
-        const auto wr=kestrel::write_wav_float32_file(dir/(which==0U?"source_a.wav":"source_b.wav"),b,kRate);
+        const char* fname=(which==0U)?"source_a.wav":((which==1U)?"source_b.wav":"source_tail.wav");
+        const auto wr=kestrel::write_wav_float32_file(dir/fname,b,kRate);
         require(wr.ok(),"failed to write deterministic source fixture");
     }
 }
@@ -156,7 +164,7 @@ kestrel::MidiSequence make_sequence(const bool tail=false) {
         s.events.push_back({start,0U,static_cast<std::uint64_t>(2U*i),kestrel::MidiEventType::NoteOn,0U,keys[i],vel});
         s.events.push_back({start+52000U,0U,static_cast<std::uint64_t>(2U*i+1U),kestrel::MidiEventType::NoteOff,0U,keys[i],0U});
     }
-    if(tail){ s.events.push_back({432000U,0U,30U,kestrel::MidiEventType::NoteOn,0U,67U,116U}); s.events.push_back({450000U,0U,31U,kestrel::MidiEventType::NoteOff,0U,67U,0U}); }
+    if(tail){ s.events.push_back({456000U,0U,30U,kestrel::MidiEventType::NoteOn,0U,33U,116U}); s.events.push_back({480000U,0U,31U,kestrel::MidiEventType::NoteOff,0U,33U,0U}); }
     return s;
 }
 
@@ -268,16 +276,34 @@ void run() {
     append_pair(es,"LST-001-C","C-eq","C_aux_eq","Aux parametric EQ bypass vs peaking band",off,on,manifest,bank,seq,"Parametric EQ bypass","Band 1 peaking 1250 Hz +5 dB Q 1.1",true);
     off=base;on=base;on.aux_buses[0].processing.compressor.enabled=true;on.aux_buses[0].processing.compressor.threshold_db=-24.0F;on.aux_buses[0].processing.compressor.ratio=4.0F;on.aux_buses[0].processing.compressor.attack_ms=8.0F;on.aux_buses[0].processing.compressor.release_ms=120.0F;
     append_pair(es,"LST-001-D","D-comp","D_aux_compressor","Aux compressor bypass vs active",off,on,manifest,bank,seq,"Compressor bypass","Threshold -24 dB; ratio 4:1; attack 8 ms; release 120 ms",true);
-    off=base;on=base;on.aux_buses.push_back({kestrel::BusDefinition{"return_b",-8.0F,0.65F,false}});on.aux_sends.push_back({"send_a_b","source_a","return_b",-6.0F,kestrel::SendTapPoint::PostFader,true});on.aux_sends.push_back({"send_b_b","source_b","return_b",-6.0F,kestrel::SendTapPoint::PreFader,true});on.aux_buses[1].processing.filter={true,kestrel::FilterMode::HighPass,700.0F,0.8F};
-    append_pair(es,"LST-001-E","E-returns","E_single_multiple_returns","Single return vs two returns",off,on,manifest,bank,seq,"Two sources to return_a","Two sources to return_a and return_b; return_b high-pass 700 Hz, +0.65 pan");
+    off=base;on=base;on.aux_buses.push_back({kestrel::BusDefinition{"return_b",-3.0F,0.65F,false}});on.aux_sends.push_back({"send_a_b","source_a","return_b",-2.0F,kestrel::SendTapPoint::PostFader,true});on.aux_sends.push_back({"send_b_b","source_b","return_b",-2.0F,kestrel::SendTapPoint::PreFader,true});on.aux_buses[1].processing.filter={true,kestrel::FilterMode::HighPass,700.0F,0.8F};
+    append_pair(es,"LST-001-E","E-returns","E_single_multiple_returns","Single return vs two returns",off,on,manifest,bank,seq,"Two sources to return_a","Two sources to return_a and return_b (-3 dB return, -2 dB sends); return_b high-pass 700 Hz, +0.65 pan");
+    {
+        const auto& ea = es[es.size() - 2U];
+        const auto& eb = es[es.size() - 1U];
+        double diff_sq = 0.0;
+        const std::size_t n_frames = ea.audio.frame_count();
+        for (std::size_t c = 0U; c < 2U; ++c) {
+            for (std::size_t f = 0U; f < n_frames; ++f) {
+                const double d = static_cast<double>(eb.audio.sample(c, f)) - static_cast<double>(ea.audio.sample(c, f));
+                diff_sq += d * d;
+            }
+        }
+        const double diff_rms = std::sqrt(diff_sq / (2.0 * static_cast<double>(n_frames)));
+        const double rel_diff_db = db(diff_rms) - db(ea.metrics.rms);
+        std::cout << "[LST] E-returns diff_rms=" << db(diff_rms) << " dBFS, rel_to_single=" << rel_diff_db
+                  << " dB, eb_peak=" << db(eb.metrics.peak) << " dBFS\n";
+        require(rel_diff_db >= -22.0, "Scenario E difference signal weaker than -22 dB relative to single return");
+        require(db(eb.metrics.peak) <= -3.0, "Scenario E multiple-return peak exceeds -3.0 dBFS ceiling");
+    }
     off=base;on=base;on.aux_buses[0].processing.muted=true;
     append_pair(es,"LST-001-F","F-mute","F_return_unmuted_muted","Aux return unmuted vs muted",off,on,manifest,bank,seq,"Return unmuted","Return muted; static mute");
     off=base;on=base;on.aux_buses[0].processing.pan=0.78F;
     append_pair(es,"LST-001-G","G-pan","G_return_center_panned","Aux return center vs panned",off,on,manifest,bank,seq,"Return center pan","Return pan +0.78; no added widening");
-    off=base;on=base;off.aux_sends.clear();off.aux_buses[0].processing.filter={};on.aux_buses[0].processing.filter={true,kestrel::FilterMode::BandPass,55.0F,10.0F};
+    off=base;on=base;off.aux_buses[0].processing.filter={};on.aux_buses[0].processing.filter={true,kestrel::FilterMode::BandPass,55.0F,10.0F};
     auto tail_manifest=manifest;for(auto& z:tail_manifest.zones)z.sample_end=48000U;
     auto tail_bank_result=kestrel::load_sample_bank(tail_manifest,temp);require(tail_bank_result.ok(),"cannot load shortened tail source bank");
-    const auto tail_seq=make_sequence(true);append_pair(es,"LST-001-H","H-tail","H_resonant_tail","Resonant auxiliary tail vs bypass",off,on,tail_manifest,*tail_bank_result.bank,tail_seq,"SVF bypass; max tail 2.0 s","Band-pass 55 Hz Q 10; max_tail_frames 96000",false,true);
+    const auto tail_seq=make_sequence(true);append_pair(es,"LST-001-H","H-tail","H_resonant_tail","Resonant auxiliary tail vs bypass",off,on,tail_manifest,*tail_bank_result.bank,tail_seq,"SVF bypass; max tail 2.0 s","Band-pass 55 Hz Q 10; 55 Hz source; max_tail_frames 96000",false,true);
     require(es.size()==22U,"wrong recording count");
     for(auto& e:es){require(e.audio.channel_count()==2U&&e.audio.frame_count()>=480000U,"clip shorter than ten seconds or not stereo");require(e.metrics.over==0U,"native or matched output contains over-range samples");
         const auto wr=kestrel::write_wav_float32_file(out/e.file,e.audio,kRate);require(wr.ok(),"failed to write listening WAV");
@@ -290,9 +316,20 @@ void run() {
     require(resonant_tail.report.tail_frames>0U,"resonant aux scenario reported no tail");
     require(resonant_tail.report.tail_frames<=kTailCap,"resonant aux tail exceeded configured cap");
     const std::size_t tail_start=static_cast<std::size_t>(resonant_tail.report.eot_frame);
-    require(window_rms(resonant_tail.audio,tail_start,tail_start+12000U)>1e-10,"resonant aux return has no measurable post-EOT tail");
-    require(window_rms(resonant_tail.audio,resonant_tail.audio.frame_count()-24000U,resonant_tail.audio.frame_count())<1e-8,
-            "resonant tail remains audibly above silence at the tail boundary");
+    const double w0_rms = window_rms(resonant_tail.audio, tail_start, tail_start + 4800U);          // 0-100 ms post-EOT
+    const double w1_rms = window_rms(resonant_tail.audio, tail_start + 4800U, tail_start + 24000U);  // 100-500 ms post-EOT
+    const double w2_rms = window_rms(resonant_tail.audio, tail_start + 24000U, tail_start + 48000U); // 500-1000 ms post-EOT
+    const double w_end_rms = window_rms(resonant_tail.audio, resonant_tail.audio.frame_count() - 24000U, resonant_tail.audio.frame_count());
+    std::cout << "[LST] H-tail windows: W0(0-100ms)=" << db(w0_rms) << " dBFS, W1(100-500ms)=" << db(w1_rms)
+              << " dBFS, W2(500-1000ms)=" << db(w2_rms) << " dBFS, W_end=" << db(w_end_rms)
+              << " dBFS, tail_frames=" << resonant_tail.report.tail_frames << "\n";
+    require(db(w0_rms) >= -60.0, "resonant aux initial 100ms post-EOT tail below -60 dBFS");
+    require(w0_rms > w1_rms && w1_rms > w2_rms && w2_rms > w_end_rms,
+            "resonant aux tail energy does not decay monotonically across windows");
+    require(db(w_end_rms) < -80.0, "resonant tail remains above -80 dBFS silence threshold at tail boundary");
+    require(std::abs(resonant_tail.audio.sample(0U, resonant_tail.audio.frame_count() - 1U)) < 1e-4F &&
+            std::abs(resonant_tail.audio.sample(1U, resonant_tail.audio.frame_count() - 1U)) < 1e-4F,
+            "resonant tail ends with abrupt discontinuity");
     for(std::size_t i=2U;i<es.size()-2U;i+=2U) if(es[i].kind=="matched_loudness") require(std::abs(db(es[i].metrics.rms)-db(es[i+1U].metrics.rms))<=0.1,"matched pair outside RMS tolerance");
     write_manifest(out,es);
     const auto manifest_path=out/"dsp006_aux_listening_manifest.json";
@@ -330,20 +367,24 @@ void run() {
         require(tmpl_text.find(field) != std::string::npos, "RESPONSE_TEMPLATE.md missing required field");
     }
 
-    std::size_t wav_count = 0U;
+    std::vector<std::string> expected_files;
+    expected_files.reserve(25U);
+    for (const auto& e : es) {
+        expected_files.push_back(e.file);
+    }
+    expected_files.emplace_back("dsp006_aux_listening_manifest.json");
+    expected_files.emplace_back("LISTENING_INSTRUCTIONS.md");
+    expected_files.emplace_back("DSP006_AUX_LISTENING_RESPONSE_TEMPLATE.md");
+
     std::size_t total_package_files = 0U;
     for (const auto& entry_it : std::filesystem::directory_iterator(out)) {
-        if (entry_it.is_regular_file()) {
-            ++total_package_files;
-            if (entry_it.path().extension() == ".wav") {
-                ++wav_count;
-            }
-        }
+        require(entry_it.is_regular_file(), "unexpected non-regular entry in listening output directory");
+        const std::string fname = entry_it.path().filename().string();
+        require(std::find(expected_files.begin(), expected_files.end(), fname) != expected_files.end(),
+                "unexpected file in listening output directory");
+        ++total_package_files;
     }
-    require(wav_count == 22U, "expected 22 WAV files in listening package");
-    require(std::filesystem::exists(manifest_path) && std::filesystem::exists(inst_dst) && std::filesystem::exists(tmpl_dst),
-            "expected manifest and both markdown files in listening package");
-    require(total_package_files >= 25U, "listening package missing expected 25 files");
+    require(total_package_files == 25U, "listening package must contain exact 25 expected files");
 
     std::error_code ec;std::filesystem::remove_all(temp,ec);
     std::cout<<"[PASS] LST-001 generated and validated "<<es.size()<<" production-rendered WAV recordings in "<<out.string()<<"\n";
