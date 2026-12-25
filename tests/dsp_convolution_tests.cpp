@@ -1,5 +1,6 @@
 #include "kestrel/bus_mixer.hpp"
 #include "kestrel/convolution_ir.hpp"
+#include "bus_mixer_internal.hpp"
 #include "convolution_ir_internal.hpp"
 #include "dsp_convolution.hpp"
 
@@ -748,6 +749,57 @@ void test_dsp007d_invalid_ir_metadata_and_layout() {
         PreparedImpulseResponse bad = *prep.ir;
         bad.metadata.layout = static_cast<IrChannelLayout>(99U);
         check_rejected(bad, "invalid IrChannelLayout must be rejected");
+    }
+
+    // 6. Exact convolution-state budget boundary (below, exact, above) via internal seam
+    {
+        // Single 1-partition AuxConvolverState logical bytes = 2 * 1 * 513 * 2 * 4 + 28,736 = 36,944 B.
+        constexpr std::size_t kSinglePartStateBytes = 36944U;
+        kestrel::BusMixerConfig b_cfg{};
+        b_cfg.enabled = true;
+        kestrel::AuxBusDefinition e0{}, e1{}, d0{};
+        e0.processing.id = "e0";
+        e0.convolution.enabled = true;
+        e0.convolution.ir = prep.ir;
+        e1.processing.id = "e1";
+        e1.convolution.enabled = true;
+        e1.convolution.ir = prep.ir;
+        d0.processing.id = "d0";
+        d0.convolution.enabled = false;
+        b_cfg.aux_buses.reserve(3U);
+        b_cfg.aux_buses.push_back(e0);
+        b_cfg.aux_buses.push_back(e1);
+        b_cfg.aux_buses.push_back(d0);
+        const auto b_plan = kestrel::build_bus_routing_plan(m, b_cfg);
+        require(b_plan.ok(), "DSP-007d budget test plan failed");
+
+        // Below limit (extra headroom) succeeds
+        kestrel::BusMixerState below_st{};
+        require(kestrel::detail::allocate_bus_mixer_state_with_budget(
+                    *b_plan.plan, 1U, 128U, kestrel::kMaxMixerScratchBytes,
+                    2U * kSinglePartStateBytes + 1024U, below_st).code ==
+                    kestrel::BusMixerErrorCode::None,
+                "DSP-007d below convolution state budget must succeed");
+
+        // Exact limit succeeds (disabled return adds 0 bytes)
+        kestrel::BusMixerState exact_st{};
+        require(kestrel::detail::allocate_bus_mixer_state_with_budget(
+                    *b_plan.plan, 1U, 128U, kestrel::kMaxMixerScratchBytes,
+                    2U * kSinglePartStateBytes, exact_st).code ==
+                    kestrel::BusMixerErrorCode::None,
+                "DSP-007d exact convolution state budget must succeed");
+
+        // 1 byte above limit (budget = 2 * kSinglePartStateBytes - 1) fails with MemoryBudgetExceeded
+        // and leaves pre-existing BusMixerState unchanged
+        kestrel::BusMixerState guard_st{};
+        guard_st.block_size = 99U;
+        require(kestrel::detail::allocate_bus_mixer_state_with_budget(
+                    *b_plan.plan, 1U, 128U, kestrel::kMaxMixerScratchBytes,
+                    2U * kSinglePartStateBytes - 1U, guard_st).code ==
+                    kestrel::BusMixerErrorCode::MemoryBudgetExceeded,
+                "DSP-007d exceeding convolution state budget must return MemoryBudgetExceeded");
+        require(guard_st.block_size == 99U,
+                "DSP-007d MemoryBudgetExceeded must leave pre-existing BusMixerState unchanged");
     }
 }
 

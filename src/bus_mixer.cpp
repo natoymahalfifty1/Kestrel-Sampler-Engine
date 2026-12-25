@@ -1,4 +1,5 @@
 #include "kestrel/bus_mixer.hpp"
+#include "bus_mixer_internal.hpp"
 #include "convolution_ir_internal.hpp"
 #include "dsp_convolution.hpp"
 
