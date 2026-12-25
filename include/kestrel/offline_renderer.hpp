@@ -8,6 +8,7 @@
 #include "kestrel/midi_scheduler.hpp"
 #include "kestrel/sample_bank.hpp"
 #include "kestrel/sample_cursor.hpp"
+#include "kestrel/sampler_session.hpp"
 #include "kestrel/voice_engine.hpp"
 
 #include <cstddef>
@@ -18,8 +19,6 @@
 
 namespace kestrel {
 
-inline constexpr std::size_t kDefaultRenderBlockSize = 128U;
-inline constexpr std::size_t kMaxRenderBlockSize = 4096U;
 inline constexpr std::uint64_t kMaxBufferRenderFrames = 48000ULL * 300ULL;
 inline constexpr std::uint64_t kMaxTailFrames = 48000ULL * 60ULL;
 
