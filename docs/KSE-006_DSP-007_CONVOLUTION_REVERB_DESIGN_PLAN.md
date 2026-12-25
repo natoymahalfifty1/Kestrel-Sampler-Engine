@@ -1,6 +1,6 @@
 # KSE-006 DSP-007 — Partitioned Convolution Reverb Design & Architecture Plan
 
-**Revision:** `R2` (Final Independent Review Remediation)
+**Revision:** `R3` (Final Registry, API, and Memory Contract Corrections)
 **Status:** `DESIGN ONLY — Proposed for Independent Review and Formal User Acceptance`
 **Repository:** `natoymahalfifty1/Kestrel-Sampler-Engine`
 **Base Branch / Commit:** `main` @ `57c8bd8dc5fc9475504a35a57303890dba3e4faa` (Merged PR `#30`, KSE-006 DSP-006)
@@ -19,7 +19,8 @@ DSP-006 (`IMP-001`–`IMP-003` + `LST-001`) established deterministic pre/post-f
 - **FFT Foundation:** Dedicated internal real/complex radix-2 FFT (`kestrel::detail::RealFft`) with immutable off-RT `TwiddleTable` and zero RT allocations; `src/audio_analysis.cpp`'s `fft_radix2()` remains untouched.
 - **Channel Topologies:** Explicit `IrChannelLayout` supporting `Mono` (`1` path), `Stereo` (`2` independent L/R paths), and `TrueStereo4` (`4` paths: `L→L`, `L→R`, `R→L`, `R→R`).
 - **Aux Return Placement:** `Aux Send Accumulation -> [Convolution Reverb (optional)] -> Aux SVF -> Aux EQ -> Aux Compressor -> Aux Gain -> Aux Pan -> Master Sum`.
-- **Safe Off-RT IR Registry & Retirement:** `ConvolutionIrRegistry` holds a separately owned `std::shared_ptr<RegistryState>` captured by value in each IR's custom deleter, enforcing `kMaxConvolutionIrBytes = 32 MiB` off-RT with pre-allocation reservation and failure rollback. `BusRoutingPlan` lifetime is strictly off-RT with control-thread epoch retirement so no last-owner `shared_ptr` destruction or large IR deallocation can occur on the audio callback.
+- **Single Engine-Wide IR Budget Domain & Exactly-Once Release:** One shared `RegistryState` per Kestrel engine instance enforces `kMaxConvolutionIrBytes = 32 MiB` across all registry handles for that engine. A single-owner RAII `ReservationToken` transfers ownership to the `std::shared_ptr` custom deleter with exactly one release path on every failure or normal destruction.
+- **Pre-Decode Metadata Bounding:** WAV metadata (`read_wav_metadata_file()`) and inline dimensions are validated **before** allocating decoded PCM, bounding temporary preparation memory before any large buffer allocation.
 - **O(1) Structural RT Preflight & Hop-Boundary Risk:** RT preflight checks structural invariants in `O(aux_bus_count)` without scanning FDL buffers; data finiteness is checked at point-of-use. Full FDL MAC work (`962,388` complex multiplies per return) executes at each `512`-frame hop boundary, so real-time safety is **not claimed** until worst-case hop-boundary timing is measured.
 
 > [!NOTE]
@@ -31,6 +32,7 @@ DSP-006 (`IMP-001`–`IMP-003` + `LST-001`) established deterministic pre/post-f
 
 1. **`include/kestrel/bus_mixer.hpp` & `src/bus_mixer.cpp` `[ACCEPTED]`:**
    - `kMaxBuses = 8U` (`source_bus_count >= 1`, `source_bus_count + aux_bus_count <= 8`), `kMaxMixerGroups = 256U`, `kMaxMixerScratchBytes = 16 MiB`, `kMaxAuxSendDefinitions = 16U`.
+   - `AuxBusDefinition` wraps `BusDefinition processing{}`.
    - `allocate_bus_mixer_state()` performs overflow-checked byte accounting, builds a complete local `BusMixerState candidate`, maps `std::bad_alloc` → `AllocationFailed` and `std::length_error` → `MemoryBudgetExceeded`, and commits via `noexcept` `out_state.swap(candidate)`.
    - `mix_and_process_buses()` validates plan/state before clearing outputs or mutating state, freezes state on `aux.muted == true`, and runs `master_eq` then `master_compressor`.
    - `has_pending_mixer_tail()` returns `true` if any enabled non-muted group/source/aux SVF or EQ (or master EQ) has non-zero state.
@@ -38,11 +40,11 @@ DSP-006 (`IMP-001`–`IMP-003` + `LST-001`) established deterministic pre/post-f
    - `kDefaultRenderBlockSize = 128U`, `kMaxRenderBlockSize = 4096U`, `kMaxTailFrames = 48000 * 60` (`60 s`).
    - Splits blocks at MIDI event and tail boundaries (`chunk ∈ [1, config.block_size]`).
 3. **`src/audio_analysis.cpp` `[ACCEPTED]`:** Iterative `fft_radix2()` (`kFftSize = 4096U`).
-4. **`include/kestrel/wav_reader.hpp` & `src/wav_reader.cpp` `[ACCEPTED]`:** Safe RIFF/WAV parser and `decode_wav_file()`.
+4. **`include/kestrel/wav_reader.hpp` & `src/wav_reader.cpp` `[ACCEPTED]`:** Safe RIFF/WAV parser, `read_wav_metadata_file()`, and `decode_wav_file()`.
 
 ---
 
-## 3. Proposed API Signatures & `BusMixerState` Integration (`[PROPOSED]`)
+## 3. Proposed API Signatures, Registry Domain & `BusMixerState` Integration (`[PROPOSED]`)
 
 All DSP-007 configuration is **API-only** (consistent with DSP-006; `InstrumentManifest` schema v1 and JSON parser remain unchanged).
 
@@ -50,15 +52,19 @@ All DSP-007 configuration is **API-only** (consistent with DSP-006; `InstrumentM
 namespace kestrel {
 
 inline constexpr std::uint32_t kConvolutionSampleRate = 48000U;
+inline constexpr std::uint32_t kMinIrSampleRate = 8000U;
+inline constexpr std::uint32_t kMaxIrSampleRate = 192000U;
 inline constexpr std::size_t kConvolutionPartitionSize = 512U;
 inline constexpr std::size_t kConvolutionFftSize = 1024U; // 2 * B
 inline constexpr std::size_t kConvolutionComplexBins = 513U; // N / 2 + 1
-inline constexpr double kMaxIrDurationSeconds = 5.0;
-inline constexpr std::size_t kMaxIrFrames = 240000U; // 5.0 s * 48000 Hz
+inline constexpr double kMaxIrDurationSeconds = 5.0; // Proposed; 10.0 s is unresolved alternative
+inline constexpr std::size_t kMaxIrFrames =
+    static_cast<std::size_t>(kMaxIrDurationSeconds * static_cast<double>(kConvolutionSampleRate)); // 240,000
+inline constexpr std::size_t kMaxIrWavFileBytes = 16ULL * 1024ULL * 1024ULL;
 inline constexpr std::size_t kMaxConvolutionIrBytes = 32ULL * 1024ULL * 1024ULL;
 inline constexpr std::size_t kMaxConvolutionStateBytes = 32ULL * 1024ULL * 1024ULL;
 inline constexpr float kMaxAuxConvolutionWetTrimDb = 24.0F;
-inline constexpr std::size_t kMaxConcurrentIrPreparations = 1U;
+inline constexpr std::size_t kMaxConcurrentIrPreparations = 1U; // Per engine instance
 
 enum class IrChannelLayout : std::uint8_t {
     Mono = 0,        // 1-channel -> 1 path (shared by L and R)
@@ -88,27 +94,38 @@ enum class ConvolutionErrorCode : std::uint8_t {
 struct ConvolutionIrSource final {
     std::filesystem::path file_path;        // Mutually exclusive with interleaved_samples
     std::vector<float> interleaved_samples; // Inline synthetic/test IR
-    std::uint32_t sample_rate{kConvolutionSampleRate}; // Used only for inline samples
-    std::uint16_t channel_count{0U};                   // Used only for inline samples
+    std::uint32_t sample_rate{kConvolutionSampleRate}; // Authoritative for inline; must match/default for file
+    std::uint16_t channel_count{0U};                   // Authoritative for inline; 0 or match for file
     IrChannelLayout layout{IrChannelLayout::Stereo};
     float max_allowed_peak{1.0F}; // Finite, (0.0F, 1.0F]; rejects |x| > max_allowed_peak
     bool allow_resample{true};
 };
 
 struct PreparedImpulseResponse; // Opaque immutable shared handle
+struct PrepareIrResult;
 
-/// Public off-RT handle owning a shared RegistryState whose lifetime extends
-/// independently to cover all outstanding PreparedImpulseResponse deleters.
+/// Off-RT handle to an engine-wide aggregate IR budget domain.
+/// Copyable/movable handles created from the same engine share the same RegistryState.
 class ConvolutionIrRegistry final {
 public:
-    struct RegistryState; // Separately owned (std::mutex + capacity_bytes + reserved_bytes)
+    struct RegistryState; // Separately owned (prep_mutex + budget_mutex + capacity_bytes + reserved_bytes)
 
+    /// Creates a new independent engine-level budget domain (clamped to <= kMaxConvolutionIrBytes).
     explicit ConvolutionIrRegistry(std::size_t max_bytes = kMaxConvolutionIrBytes);
+    ConvolutionIrRegistry(const ConvolutionIrRegistry&) noexcept = default;
+    ConvolutionIrRegistry& operator=(const ConvolutionIrRegistry&) noexcept = default;
+    ConvolutionIrRegistry(ConvolutionIrRegistry&&) noexcept = default;
+    ConvolutionIrRegistry& operator=(ConvolutionIrRegistry&&) noexcept = default;
+
     [[nodiscard]] std::size_t capacity_bytes() const noexcept;
     [[nodiscard]] std::size_t reserved_bytes() const noexcept;
 
 private:
-    std::shared_ptr<RegistryState> state_; // Clamped to <= kMaxConvolutionIrBytes
+    friend PrepareIrResult prepare_impulse_response(
+        const ConvolutionIrSource& source,
+        ConvolutionIrRegistry& registry);
+
+    std::shared_ptr<RegistryState> state_;
 };
 
 struct PrepareIrResult final {
@@ -118,10 +135,6 @@ struct PrepareIrResult final {
     [[nodiscard]] bool ok() const noexcept { return ir != nullptr; }
 };
 
-/// Off-RT only: Validates, reserves `ir_total_bytes` in `registry` before allocating
-/// persistent IR buffers (rolling back on any failure), decodes/resamples/FFTs,
-/// discards temporary PCM, and returns an immutable handle whose custom deleter
-/// captures `registry.state_` by value.
 [[nodiscard]] PrepareIrResult prepare_impulse_response(
     const ConvolutionIrSource& source,
     ConvolutionIrRegistry& registry);
@@ -135,20 +148,22 @@ struct AuxConvolutionConfig final {
 } // namespace kestrel
 ```
 
-### 3.1 `ConvolutionIrRegistry` Lifetime, Off-RT Serialization & RT Reclamation Policy (`[PROPOSED]`)
+### 3.1 Single Engine-Wide Budget Domain, Encapsulation & Exactly-Once Release (`[PROPOSED]`)
 
-- **Separate `RegistryState` Lifetime:** `ConvolutionIrRegistry` owns `std::shared_ptr<RegistryState> state_`. The custom deleter on every `std::shared_ptr<const PreparedImpulseResponse>` captures `std::shared_ptr<RegistryState>` **by value** (never a raw reference/pointer to `ConvolutionIrRegistry`). Destroying the public `ConvolutionIrRegistry` object while IR handles remain alive is safe: `RegistryState` remains alive until the last IR handle is destroyed and returns its reservation exactly once.
-- **Off-RT Serialization & Rollback:** `RegistryState::mutex` serializes `reserve(bytes)` and `release(bytes)` off-RT. `prepare_impulse_response()` reserves `ir_total_bytes` **before** allocating persistent IR arrays; any `std::bad_alloc` or FFT preparation failure triggers an explicit `release(ir_total_bytes)` rollback before returning `AllocationFailed` / `FftPreparationFailed`.
-- **RT Ownership & Control-Thread Reclamation:** `BusRoutingPlan` is constructed, copied, and destroyed **strictly off-RT**. `mix_and_process_buses()` receives `const BusRoutingPlan&` and reads a stable raw `const PreparedImpulseResponse*` without touching `shared_ptr` refcounts. An active `BusRoutingPlan` cannot be mutated, replaced, or destroyed while an audio callback can access it. In future live playback, when the control thread swaps to a new plan, the retired `BusRoutingPlan` is placed on an off-RT retirement queue and destroyed only after an explicit audio-callback quiescence/epoch barrier confirms no callback can still reference it — guaranteeing zero last-owner `shared_ptr` destruction or large IR deallocation on the audio thread.
+- **One Aggregate Budget Domain per Engine:** Each Kestrel engine instance owns one root `ConvolutionIrRegistry` (holding `std::shared_ptr<RegistryState>`). Any additional `ConvolutionIrRegistry` handles for that engine are copied from the engine's root handle and **share the exact same `RegistryState`**, so creating another handle never grants a second `32 MiB` allowance. Separate engine instances get separate budget domains only when explicitly constructed with their own root `ConvolutionIrRegistry(max_bytes)`.
+- **Encapsulation (`friend` declaration):** `prepare_impulse_response()` is declared `friend` of `ConvolutionIrRegistry` so external callers cannot access `state_`, mutate `reserved_bytes`, or bypass `kMaxConvolutionIrBytes`.
+- **Single-Owner RAII `ReservationToken` & Exactly-Once Release:**
+  1. `prepare_impulse_response()` acquires `state_->prep_mutex` (bounding `kMaxConcurrentIrPreparations = 1U` per engine instance).
+  2. After pre-decode validation, decoding, optional resampling, and sample validation, it locks `state_->budget_mutex` and constructs a non-copyable, movable `ReservationToken` reserving `ir_total_bytes` (`reserved_bytes += ir_total_bytes`, failing with `MemoryBudgetExceeded` if `reserved_bytes + ir_total_bytes > capacity_bytes`).
+  3. **Failure before/during IR allocation or FFT preparation:** If `new PreparedImpulseResponse` or FFT preparation fails (`std::bad_alloc`, `FftPreparationFailed`), `ReservationToken` goes out of scope and its destructor releases `ir_total_bytes` **once**.
+  4. **Ownership transfer to `std::shared_ptr`:** Once the `PreparedImpulseResponse` spectra are complete, ownership is transferred **atomically** via `IrDeleter{token.release_state(), token.release_bytes()}` directly into `std::shared_ptr<const PreparedImpulseResponse>(raw_ptr, deleter)` **with no manual `catch` release**. If `std::shared_ptr` control-block allocation throws `std::bad_alloc`, the `std::shared_ptr` constructor invokes `IrDeleter(raw_ptr)` once during unwind (deleting `raw_ptr` and releasing `ir_total_bytes` once). On normal final destruction, `IrDeleter` runs once. Thus there is **exactly one release path** in all scenarios.
+- **Shutdown & Off-RT Plan Reclamation:** Destroying the engine's public `ConvolutionIrRegistry` handle does not invalidate outstanding IR handles (`IrDeleter` holds `std::shared_ptr<RegistryState>` by value). `BusRoutingPlan` shared IR ownership is created, copied, and destroyed strictly off-RT; `mix_and_process_buses()` reads only a stable raw `const PreparedImpulseResponse*`. Retired live plans are reclaimed on the control thread only after an audio-callback quiescence/epoch barrier.
 
 ### 3.2 Complete `BusMixerState` & `BusRoutingPlan` Integration (`[PROPOSED]`)
 
-- **`build_bus_routing_plan()`:** Unconditionally validates `aux.convolution.wet_trim_db` (finite, `[-24.0F, +24.0F]`) even when `aux.convolution.enabled == false` or `BusMixerConfig::enabled == false` (matching DSP-005/006 validation rules). When `enabled == true`, requires `aux.convolution.ir != nullptr` with valid `partition_count > 0` (`InvalidConfig` otherwise). Sets `plan.any_aux_convolution_enabled` and includes `aux.convolution.enabled` in `plan.requires_aux_processing` (so `use_legacy_fast_path` is `false` whenever any aux convolution is enabled).
-- **State-Count Policy:** `BusMixerState::aux_convolver_states` has size `plan.any_aux_convolution_enabled ? plan.aux_bus_count : 0U` (matching `aux_states`, `aux_eq_states`, and `aux_comp_states`). For each aux slot `a ∈ [0, aux_bus_count)`, `aux_convolver_states[a]` allocates its FDL/FIFO/work vectors **only** if `plan.aux_buses[a].convolution_enabled == true` (otherwise its vectors remain empty `0 B` payload).
-- **`allocate_bus_mixer_state()`:** Accounts `per_instance_logical_bytes` for every `a` with `convolution_enabled == true` against `kMaxConvolutionStateBytes = 32 MiB` using `detail::checked_mul` and `checked_add`, constructs `candidate.aux_convolver_states` before `out_state.swap(candidate)`, and preserves the `noexcept` commit and `AllocationFailed` / `MemoryBudgetExceeded` contracts.
-- **`BusMixerState::swap()`:** Explicitly adds `aux_convolver_states.swap(other.aux_convolver_states);` while preserving `static_assert(noexcept(...swap...))`.
-- **`validate_bus_routing_plan_and_state()` & `validate_enabled_mixer_filter_states()`:** Recompute `computed_aux_conv` across `plan.aux_buses`, verify `computed_aux_conv == plan.any_aux_convolution_enabled`, verify `requires_aux_processing` includes `computed_aux_conv`, validate `wet_trim_linear` and `ir != nullptr` for enabled aux returns, and check `state.aux_convolver_states.size() == (plan.any_aux_convolution_enabled ? plan.aux_bus_count : 0U)` plus exact vector sizes, `fifo_pos < B`, and `fdl_head < partition_count` for enabled slots.
-- **`has_pending_mixer_tail()`:** Checks `remaining_tail_frames > 0` for non-muted convolution-enabled aux returns alongside existing `aux_states[a]` and `aux_eq_states[a]` checks.
+- **`build_bus_routing_plan()`:** Unconditionally validates `aux.convolution.wet_trim_db` (finite, `[-24.0F, +24.0F]`) even when `aux.convolution.enabled == false` or `BusMixerConfig::enabled == false`. When `enabled == true`, requires `aux.convolution.ir != nullptr` with valid `partition_count > 0`. Sets `plan.any_aux_convolution_enabled` and includes `aux.convolution.enabled` in `plan.requires_aux_processing` (disabling `use_legacy_fast_path`).
+- **State-Count Policy:** `BusMixerState::aux_convolver_states` has size `plan.any_aux_convolution_enabled ? plan.aux_bus_count : 0U` (matching `aux_states`, `aux_eq_states`, `aux_comp_states`), allocating FDL/FIFO/work vectors **only** for slots where `plan.aux_buses[a].convolution_enabled == true`.
+- **`allocate_bus_mixer_state()`, `BusMixerState::swap()`, Preflight & Tail:** Accounts every enabled `AuxConvolverState` against `kMaxConvolutionStateBytes = 32 MiB`, swaps `aux_convolver_states` inside `noexcept` `BusMixerState::swap()`, validates `aux_convolver_states` dimensions/indices in `validate_bus_routing_plan_and_state()` and `validate_enabled_mixer_filter_states()`, and checks `remaining_tail_frames > 0` in `has_pending_mixer_tail()`.
 
 ---
 
@@ -163,42 +178,33 @@ struct AuxConvolutionConfig final {
 
 ---
 
-## 5. Partitioned Convolution Algorithm (`[PROPOSED]`)
+## 5. Partitioned Convolution Algorithm & FLOP Counts (`[PROPOSED]`)
 
 UPOLS (`B = 512`, `N = 1024`, `K = 513`, `10.67 ms` latency) is selected over UPOA and non-uniform partitioning.
 
-### 5.1 Equations, FDL Indexing & Direct-Convolution Equivalence
-
-Let $B = 512$, $N = 2B = 1024$, $K = N/2 + 1 = 513$, and $P = \lceil L_{\text{IR}} / B \rceil$.
-
-1. **Initialization (Reset):** All FDL buffers (`fdl_re`, `fdl_im`), `input_fifo`, `prev_input`, `output_fifo`, `fft_time_work`, `fft_complex_work`, and `accum_spec` are zero-initialized (`0.0F`); `fifo_pos = 0`, `fdl_head = 0`, `remaining_tail_frames = 0`.
-2. **Off-RT IR Spectra ($p = 0, \dots, P-1$):** Zero-pad final partition if $L_{\text{IR}} \bmod B \neq 0$, compute $H_p[k] = \operatorname{RFFT}_{N}(h_p)[k]$.
-3. **Hop Processing (hop $m$, when `fifo_pos == B`):**
-   - Assemble $x_m = [\text{prev\_input} \mid \text{input\_fifo}]$, compute $X_m = \operatorname{RFFT}_N(x_m)$, store in `FDL[fdl_head]`.
-   - Zero-initialize `accum_spec` (`0.0F`), then accumulate for $p = 0, 1, \dots, P-1$ in ascending $p$ order (`slot = (fdl_head + p) % P`):
-     $$Y_m[k] = \sum_{p=0}^{P-1} \text{FDL}[\text{slot}(p)][k] \cdot H_p[k] = \sum_{p=0}^{P-1} X_{m-p}[k] \cdot H_p[k]$$
-   - Advance `fdl_head = (fdl_head == 0) ? (P - 1) : (fdl_head - 1)`.
-   - Compute $y_m = \operatorname{IRFFT}_N(Y_m)$, discard aliased $y_m[0 \dots B-1]$, copy $y_m[B \dots 2B-1]$ to `output_fifo[0 \dots B-1]`, copy `input_fifo` → `prev_input`, and set `fifo_pos = 0`.
-4. **Equivalence & `B`-Frame Latency:** Pre-zeroed `output_fifo` emits $B$ zeros for $n \in [0, B-1]$; thereafter each hop emits alias-free linear convolution $y_{\text{out}}[n + B] = (x * h)[n]$ for all $n \ge 0$, bit-exact across any `block_size ∈ [1, 4096]`.
-
-### 5.2 TrueStereo4 Complex Operation Counts & FLOP Convention (`5.0 s`, `P = 469`, `K = 513`)
-
-- **Chosen Accumulation Convention (Convention B):** Both output spectrum accumulators (`accum_spec_l`, `accum_spec_r`) are zero-initialized (`0.0F`; initialization from zero is **not** counted as a floating-point addition), and an unfused complex multiply-accumulate (`accum += FDL[slot] * H[p]`) is executed for every partition $p \in [0, P)$ and every path:
-  - **Real FLOPs per complex multiplication:** `4` real muls + `2` real adds = **`6` real FLOPs**.
-  - **Real FLOPs per complex addition:** `2` real adds = **`2` real FLOPs**.
-  - **Unfused MAC total:** **`8` real FLOPs** per complex MAC (separate multiply and add; FMA not assumed).
-- **Per-Hop & Per-Frame MAC Counts (FFT butterflies kept separate in Section 4):**
-  - **1 active `TrueStereo4` return:** `4 * 469 * 513 = 962,388` complex muls, `4 * 469 * 513 = 962,388` complex adds → `6 * 962,388 + 2 * 962,388 = 7,699,104` MAC FLOPs/hop (**`15,037.3125` MAC FLOPs/frame**).
-  - **4 active `TrueStereo4` returns:** `3,849,552` cmuls, `3,849,552` cadds → `30,796,416` MAC FLOPs/hop (**`60,149.2500` MAC FLOPs/frame**).
-  - **7 active `TrueStereo4` returns:** `6,736,716` cmuls, `6,736,716` cadds → `53,893,728` MAC FLOPs/hop (**`105,261.1875` MAC FLOPs/frame**).
+- **Initialization, Hop Indexing & Equivalence:** All FDL/FIFO/work arrays zero-initialized (`0.0F`), `fifo_pos = 0`, `fdl_head = 0`, `remaining_tail_frames = 0`. At each `512`-frame hop, `FDL[fdl_head] = RFFT([prev_input | input_fifo])`, `accum_spec` sums `p = 0..P-1` using `slot = (fdl_head + p) % P`, `fdl_head = (fdl_head == 0) ? (P - 1) : (fdl_head - 1)`, and `IRFFT` emits `[B..2B-1]` into `output_fifo`, yielding $y_{\text{out}}[n + B] = (x * h)[n]$ across all `block_size ∈ [1, 4096]`.
+- **Convention B Complex MAC & FLOP Counts (`5.0 s TrueStereo4`, `P = 469`, `K = 513`):**
+  Accumulators are zero-initialized (`0.0F`, not counted as an add); unfused complex MAC = `6` real FLOPs/cmul + `2` real FLOPs/cadd = `8` real FLOPs/MAC (FFT butterflies kept separate in Section 4):
+  - **1 return:** `962,388` cmuls, `962,388` cadds → `7,699,104` MAC FLOPs/hop (**`15,037.3125` FLOPs/frame**).
+  - **4 returns:** `3,849,552` cmuls, `3,849,552` cadds → `30,796,416` MAC FLOPs/hop (**`60,149.2500` FLOPs/frame**).
+  - **7 returns:** `6,736,716` cmuls, `6,736,716` cadds → `53,893,728` MAC FLOPs/hop (**`105,261.1875` FLOPs/frame**).
 
 ---
 
-## 6. IR Loading, Validation & Storage (`[PROPOSED]`)
+## 6. Bounded Pre-Decode IR Loading & Validation (`[PROPOSED]`)
 
-- **Authoritative Source Rules:** `file_path` and `interleaved_samples` are mutually exclusive (`InvalidConfig`). For file sources, WAV container metadata is authoritative (`source.sample_rate` must be `48000`, `source.channel_count` must be `0` or match the file). For inline sources, `source.sample_rate` and `source.channel_count` are authoritative (`interleaved_samples.size() % channel_count == 0`).
-- **PCM Conversion & Discard:** `decode_wav_file()` (max `64 MiB` file cap) yields planar `AudioBuffer::channel_data(ch)` directly; inline `interleaved_samples` is de-interleaved into planar scratch. **All decoded and resampled PCM buffers are discarded before `PreparedImpulseResponse` is published** (never retained outside registry accounting).
-- **Validation:** `channel_count ∈ {1, 2, 4}` matching `IrChannelLayout` (`InvalidChannelLayout`); `frame_count > 0` (`EmptyImpulseResponse`); `sample_rate ∈ [8000, 192000]` with off-RT `WindowedSinc32` resampling if `!= 48000` and `allow_resample` (`InvalidSampleRate`); post-resample `frame_count <= kMaxIrFrames` (`IrDurationExceeded`); `max_allowed_peak` finite in `(0.0F, 1.0F]` (`InvalidConfig`); all samples `std::isfinite` (`NonFiniteSamples`) and `|s| <= max_allowed_peak` (`PeakThresholdExceeded`).
+### 6.1 Exact 10-Step Preparation Sequence (Bound Before Decoding)
+
+1. **Read bounded WAV metadata:** For file sources, call `read_wav_metadata_file(path, kMaxIrWavFileBytes)` without decoding PCM.
+2. **Validate container dimensions:** Check `channel_count ∈ {1, 2, 4}` matching `IrChannelLayout`, `sample_rate ∈ [8000, 192000]` (and `allow_resample` if `!= 48000`), `frame_count > 0`, and `source_duration <= kMaxIrDurationSeconds`.
+3. **Checked post-resample frame bound:** Compute `dst_frames = ceil(frame_count * 48000.0 / sample_rate)` using overflow-checked arithmetic; reject if `dst_frames > kMaxIrFrames` (`240,000`).
+4. **Reject oversized source BEFORE decoded PCM allocation:** Never allocate `AudioBuffer` for an oversized or invalid IR. (For inline sources: check `interleaved_samples.size()`, `channel_count`, `frame_count`, and duration before allocating planar scratch; caller-owned `interleaved_samples` remains separate from preparation-owned temporary memory.)
+5. **Decode to planar float scratch:** `decode_wav_file()` (or de-interleave inline `interleaved_samples`).
+6. **Resample if allowed:** Off-RT `WindowedSinc32` resampling to `48,000 Hz`.
+7. **Validate samples:** `std::isfinite(s)` (`NonFiniteSamples`), `|s| <= max_allowed_peak` (`PeakThresholdExceeded`).
+8. **Reserve persistent IR bytes:** Acquire `ReservationToken` from `registry` (`kMaxConvolutionIrBytes`).
+9. **Allocate & prepare persistent spectra:** Construct `TwiddleTable` + `ir_spectra_re/im` + `32 B` scalar metadata.
+10. **Discard temporary PCM before publication:** Release all decoded and resampled PCM buffers before returning `std::shared_ptr<const PreparedImpulseResponse>`.
 
 ---
 
@@ -214,70 +220,55 @@ Let $B = 512$, $N = 2B = 1024$, $K = N/2 + 1 = 513$, and $P = \lceil L_{\text{IR
 
 ## 8. Auxiliary Return Integration & Exact Tail Semantics (`[PROPOSED]`)
 
-- **Chain Order:** `Aux Send Accumulation -> [Convolution Reverb] -> wet_trim_linear -> Aux SVF -> Aux EQ -> Aux Compressor -> Aux Gain -> Aux Pan -> Master Sum`.
-- **Muted Return (`aux.muted == true`):** Emits exact silence and freezes `AuxConvolverState` (does not advance `fifo_pos`, `fdl_head`, FDL, or `remaining_tail_frames`).
-- **Exact Tail Update Order (cannot double-decrement or decrement before final input):**
-  1. **Inspect input samples:** Scan `f ∈ [0, frame_count)` to find the last non-zero offset `f_last` (`al != 0.0F || ar != 0.0F`).
-  2. **Process block:** Feed all `frame_count` samples through the convolver (and downstream Aux SVF/EQ/Comp).
-  3. **Update `remaining_tail_frames` exactly once for the elapsed block:**
-     - If non-zero input occurred at `f_last`: `elapsed_in_block = (frame_count - 1U) - f_last`, and `remaining_tail_frames = max(0, (B + L_IR - 1) - elapsed_in_block)`.
-     - If the block was all zero: `remaining_tail_frames = (remaining_tail_frames > frame_count) ? (remaining_tail_frames - frame_count) : 0`.
-  4. **Expose pending-tail state:** `has_pending_mixer_tail()` returns `true` iff any non-muted aux return has `remaining_tail_frames > 0` or non-zero post-convolver `aux_states[a]` / `aux_eq_states[a]`.
-- **Tail-Cap Exhaustion (`max_tail_frames`):** When `tail_done >= tail_budget` while `engine.active_voice_count() > 0 || mixer_tail` is still `true`, `offline_renderer` truncates the remaining tail cleanly at `tail_budget` frames and sets `RenderReport::tail_budget_exhausted = true` `[PROPOSED]`. If the tail naturally completes on the exact `tail_budget` frame (`engine.active_voice_count() == 0 && !mixer_tail`), `tail_budget_exhausted` remains `false`.
+- **Chain Order:** `Aux Send Accumulation -> [Convolution Reverb] -> wet_trim_linear -> Aux SVF -> Aux EQ -> Aux Compressor -> Aux Gain -> Aux Pan -> Master Sum`. Muted returns emit exact silence and freeze `AuxConvolverState`.
+- **Exact 4-Step Tail Update Order:** (1) Inspect input block for last non-zero offset `f_last`; (2) process block through convolver; (3) update `remaining_tail_frames` **once** (`max(0, B + L_IR - 1 - ((frame_count - 1) - f_last))`, or decrement by `frame_count` on all-zero blocks); (4) expose `remaining_tail_frames > 0` (plus post-convolver `aux_states`/`aux_eq_states`) in `has_pending_mixer_tail()`.
+- **Tail-Cap Exhaustion:** `RenderReport::tail_budget_exhausted` (`[PROPOSED]`, default `false`) becomes `true` **only** when `tail_done >= tail_budget && (engine.active_voice_count() > 0 || mixer_tail)`.
 
 ---
 
-## 9. Memory & Bounded-Resource Architecture (`[PROPOSED]`)
+## 9. Exact Metadata Layout, Memory Tables & Preparation Bounds (`[PROPOSED]`)
 
-### 9.1 Budget Accounting Convention
+### 9.1 Budget Accounting Convention & Exact Inline Metadata Proofs (64-bit)
 
-`kMaxMixerScratchBytes = 16 MiB` `[ACCEPTED]` remains dedicated to DSP-006 mixer accumulators and small IIR states. `kMaxConvolutionIrBytes = 32 MiB` and `kMaxConvolutionStateBytes = 32 MiB` are **logical payload + inline scalar metadata budgets** (consistent with `kMaxMixerScratchBytes` logical payload accounting). Fixed `std::vector` descriptor headers (`sizeof(std::vector<float>)`), `std::shared_ptr` control blocks, and heap allocator bookkeeping/alignment overhead are explicitly excluded from these logical caps. All byte calculations use `detail::checked_mul` and `checked_add`.
+`kMaxConvolutionIrBytes = 32 MiB` and `kMaxConvolutionStateBytes = 32 MiB` are **logical payload + inline scalar metadata budgets** (consistent with `kMaxMixerScratchBytes = 16 MiB`). Fixed `std::vector` descriptor headers, `std::shared_ptr` control blocks, and heap allocator bookkeeping/alignment overhead are explicitly excluded.
 
-### 9.2 Exact Field-by-Field Memory Tables (`B = 512`, `N = 1024`, `M = 512`, `K = 513`)
+- **`PreparedImpulseResponse` Inline Scalar Metadata = `32 B`:**
+  `std::size_t ir_frames` (`8 B`, `@0`) + `std::size_t partition_count` (`8 B`, `@8`) + `std::size_t logical_bytes` (`8 B`, `@16`) + `std::uint32_t sample_rate` (`4 B`, `@24`) + `IrChannelLayout layout` (`1 B`, `@28`) + `std::uint8_t path_count` (`1 B`, `@29`) + `2 B` trailing padding (`@30..31`) = **`32 B`**.
+- **`AuxConvolverState` Inline Scalar Metadata = `48 B`:**
+  `std::uint64_t remaining_tail_frames` (`8 B`, `@0`) + `std::size_t fifo_pos` (`8 B`, `@8`) + `std::size_t fdl_head` (`8 B`, `@16`) + `std::size_t partition_count` (`8 B`, `@24`) + `std::size_t ir_frames` (`8 B`, `@32`) + `float wet_trim_linear` (`4 B`, `@40`) + `IrChannelLayout layout` (`1 B`, `@44`) + `3 B` trailing padding (`@45..47`) = **`48 B`**.
 
-1. **Persistent `PreparedImpulseResponse` (`5.0 s`, `P = 469`; `10.0 s`, `P = 938`):**
-   - `TwiddleTable`: `fft_twiddles` (`2,048 B`) + `unpack_twiddles` (`2,048 B`) + `bit_reverse` (`1,024 B`) = **`5,120 B` (`5.0000 KiB`)**.
-   - `ir_spectra_re` + `ir_spectra_im`: `paths * P * 513 * 2 * 4 = paths * P * 4,104 B`:
-     - `5.0 s Mono` (`1` path): `1,924,776 + 5,120` = **`1,929,896 B` (`1.8405 MiB`)**.
-     - `5.0 s Stereo` (`2` paths): `3,849,552 + 5,120` = **`3,854,672 B` (`3.6761 MiB`)**.
-     - `5.0 s TrueStereo4` (`4` paths): `7,699,104 + 5,120` = **`7,704,224 B` (`7.3473 MiB`)**.
-     - `10.0 s TrueStereo4` (`4` paths): `15,398,208 + 5,120` = **`15,403,328 B` (`14.6898 MiB`)**.
+### 9.2 Persistent IR & Runtime State Memory Tables (`B = 512`, `N = 1024`, `K = 513`)
 
-2. **Per-Instance `AuxConvolverState` (for `L` and `R` streams):**
-   - `fdl_re` + `fdl_im` (`2 * P * 513 * 2 * 4`): `5.0 s` = **`3,849,552 B` (`3.6712 MiB`)**; `10.0 s` = **`7,699,104 B` (`7.3424 MiB`)**.
-   - `input_fifo_l/r` (`2 * 512 * 4`): `4,096 B` (`4.0000 KiB`).
-   - `prev_input_l/r` (`2 * 512 * 4`): `4,096 B` (`4.0000 KiB`).
-   - `output_fifo_l/r` (`2 * 512 * 4`): `4,096 B` (`4.0000 KiB`).
-   - `fft_time_work` (`1024 * 4`): `4,096 B` (`4.0000 KiB`).
-   - `fft_complex_work_re/im` (`2 * 512 * 4`): `4,096 B` (`4.0000 KiB`).
-   - `accum_spec_l/r_re/im` (`4 * 513 * 4`): `8,208 B` (`8.0156 KiB`).
-   - Inline scalar metadata (`fifo_pos`, `fdl_head`, `remaining_tail_frames`, `partition_count`, `ir_frames`, `layout`, `wet_trim_linear`): **`48 B`**.
-   - **Total logical `AuxConvolverState`:** `5.0 s` = **`3,878,288 B` (`3.6986 MiB`)**; `10.0 s` = **`7,727,840 B` (`7.3698 MiB`)**.
+| Item | Formula / Breakdown | `5.0 s` (`P = 469`) | `10.0 s` (`P = 938`) |
+|---|---|---:|---:|
+| **`PreparedImpulseResponse` (Mono)** | `1*P*513*8 + 5,120 + 32` | `1,929,928 B` (`1.8405 MiB`) | `3,854,704 B` (`3.6761 MiB`) |
+| **`PreparedImpulseResponse` (Stereo)** | `2*P*513*8 + 5,120 + 32` | `3,854,704 B` (`3.6761 MiB`) | `7,704,256 B` (`7.3474 MiB`) |
+| **`PreparedImpulseResponse` (TrueStereo4)** | `4*P*513*8 + 5,120 + 32` | `7,704,256 B` (`7.3474 MiB`) | `15,403,360 B` (`14.6898 MiB`) |
+| **`AuxConvolverState` (per instance)** | `2*P*513*8` FDL + `28,688 B` FIFOs/work + `48 B` meta | `3,878,288 B` (`3.6986 MiB`) | `7,727,840 B` (`7.3698 MiB`) |
+| **7 Returns Sharing 1 TrueStereo4 IR** | `1 * IR + 7 * State` | `34,852,272 B` (`33.2377 MiB`) | `69,498,240 B` (`66.2787 MiB`) |
+| **7 Returns with 7 Distinct TrueStereo4 IRs** | `7 * IR` (registry rejects `> 32 MiB`) | `53,929,792 B` (`51.4315 MiB`) | `107,823,520 B` (`102.8285 MiB`) |
 
-3. **Multi-Return Budget Examples (`5.0 s TrueStereo4`):**
-   - **7 returns sharing 1 IR:** Registry IR = `7,704,224 B` (`7.3473 MiB <= 32 MiB`, counted once); Runtime State = `7 * 3,878,288 = 27,148,016 B` (`25.8904 MiB <= 32 MiB`); combined = `34,852,240 B` (`33.2377 MiB`).
-   - **7 returns with 7 distinct IRs:** Registry IR = `7 * 7,704,224 = 53,929,568 B` (`51.4310 MiB > 32 MiB` → rejected off-RT with `MemoryBudgetExceeded`).
+### 9.3 Bounded Temporary Preparation Memory (`5.0 s`, `4 ch`, `Float32`)
 
-4. **Temporary Off-RT Preparation Policy (separate from persistent budgets):**
-   - Preparation concurrency is bounded by `kMaxConcurrentIrPreparations = 1U` (serialized via an off-RT preparation lock/policy) so temporary peaks do not multiply across concurrent calls.
-   - Peak temporary memory for one preparation: raw WAV file buffer (`<= 64 MiB` cap) + decoded planar `AudioBuffer` (`channels * src_frames * 4 B`) + optional resampled planar buffer (`<= 3.66 MiB` at `5 s` 4ch `48 kHz`) + persistent spectra being constructed (`<= 7.35 MiB` at `5 s`) + FFT prep scratch (`12,304 B`) + caller-owned inline `interleaved_samples` (if inline source).
+`kMaxConcurrentIrPreparations = 1U` is **per engine instance** (serialized via `RegistryState::prep_mutex`), separate from persistent budgets:
+- **Worst-case (`192 kHz`, `960,000` src frames, resampled to `48 kHz`):** Raw WAV (`15,360,044 B`) + decoded planar (`15,360,000 B`) + resampled planar (`3,840,000 B`) + spectra under construction (`7,704,256 B`) + FFT prep scratch (`12,296 B`) = **`42,276,596 B` (`40.3181 MiB`)**.
+- **Native `48 kHz` (`240,000` frames, no resample):** Raw WAV (`3,840,044 B`) + decoded planar (`3,840,000 B`) + spectra (`7,704,256 B`) + FFT prep scratch (`12,296 B`) = **`15,396,596 B` (`14.6833 MiB`)**.
 
 ---
 
 ## 10. Real-Time Correctness & Hop-Boundary Performance Risk (`[PROPOSED]`)
 
-- **O(1) Structural RT Preflight:** `mix_and_process_buses()` validates structural invariants, dimensions, `fifo_pos < B`, and `fdl_head < P` in `O(aux_bus_count)` without scanning FDL buffers. Point-of-use `std::isfinite()` checks run on input samples entering `input_fifo`, `output_fifo` samples consumed/produced, and FDL/accumulator operands during hop MACs.
-- **Hop-Boundary CPU Spike Risk:** `O(1)` structural preflight does **not** mean `O(1)` convolution work. At every `512`-frame hop boundary — even inside a `block_size = 1` call — the convolver executes the full FDL MAC (`962,388` cmuls for `1` return; `6,736,716` cmuls for `7` returns on `5.0 s TrueStereo4`). **Real-time safety is NOT claimed until worst-case hop-boundary callback timing is measured** on target hardware.
+- **O(1) Structural RT Preflight & Point-of-Use Finiteness:** `mix_and_process_buses()` validates structural invariants in `O(aux_bus_count)` without scanning FDL buffers; finiteness is checked on FIFO ingress/egress and inline during hop MACs.
+- **Hop-Boundary CPU Spike Risk:** At every `512`-frame hop boundary (even inside a `block_size = 1` call), the convolver executes `962,388` cmuls/return (`6,736,716` cmuls for `7` returns). **Real-time safety is NOT claimed until worst-case hop-boundary callback timing is measured.**
 
 ---
 
 ## 11. Testing, Benchmarking & Listening Plans (`[PROPOSED]`)
 
 - **CTest Suite (deterministic, zero timing thresholds in CTest):**
-  - Core DSP: Dirac (`1e-5F`), single-tap delayed gain, short/multi-partition IR vs. direct reference (`< 2e-5F`), partition boundaries, block-size invariance (`1, 64, 128, 512, 4096`), Stereo/TrueStereo4 matrix, exact tail-offset tests (`0`, `frame_count/2`, `frame_count-1` across `1, 17, 511, 512, 4096` + MIDI splits), `tail_budget_exhausted` true-on-truncation / false-on-exact-completion, muted freeze, zero RT allocations, point-of-use non-finite rejection, DSP-006/KSE-005 regressions.
-  - Registry & Lifetime: `1` IR shared by `7` returns; `7` distinct IRs exceeding `32 MiB`; `2` concurrent off-RT preparation requests racing for last available capacity; reservation rollback on allocation/FFT failure; releasing an IR returns reservation exactly once; public `ConvolutionIrRegistry` destruction while IR handles remain alive; `BusRoutingPlan` destruction off-RT after callback quiescence.
-- **Performance Benchmark (separate executable):**
-  - Record **average**, **worst-case single-call**, **hop-boundary call**, **non-hop call**, and **MIDI-split chunk worst-case** times across `{1, 4, 7}` returns × `{Mono, Stereo, TrueStereo4}` × `{1.0 s, 2.5 s, 5.0 s}` × block sizes `{1, 17, 64, 128, 512, 4096}`, documenting compiler, flags, CPU model, clock, thread affinity, and warm/cold cache conditions. No RTF target is claimed before measurement.
+  - Core DSP: Dirac (`1e-5F`), single-tap, short/multi-partition IR vs. direct reference (`< 2e-5F`), partition boundaries, block-size invariance (`1, 64, 128, 512, 4096`), Stereo/TrueStereo4 matrix, tail-offset tests (`0`, `frame_count/2`, `frame_count-1` across `1, 17, 511, 512, 4096` + MIDI splits), `tail_budget_exhausted`, muted freeze, zero RT allocations, point-of-use non-finite rejection, DSP-006/KSE-005 regressions.
+  - Pre-decode & Registry/Lifetime: oversized WAV rejected before PCM decode; inline dimension rejection before copy; `2` registry handles sharing `1` budget state; multiple preparations across handles capped by common limit; separate engine domains only when explicitly constructed; `1` IR shared by `7` returns; `7` distinct IRs rejected; `2` concurrent prep requests serialized/capped; reservation rollback on allocation, FFT, and `shared_ptr` control-block `bad_alloc` (no leaked reservation, no double release, no underflow); release returns reservation once; public registry destruction leaves IR handles valid; off-RT plan destruction after callback quiescence.
+- **Performance Benchmark (separate executable):** Average, worst-case single-call, hop-boundary call, non-hop call, and MIDI-split chunk worst-case times across `{1, 4, 7}` returns × `{Mono, Stereo, TrueStereo4}` × `{1.0 s, 2.5 s, 5.0 s}` × `{1, 17, 64, 128, 512, 4096}` on GCC/Clang/MSVC Release (CPU model, clock, affinity, warm/cold cache recorded; no RTF claimed before measurement).
 - **Listening Evidence Pack (synthetic IRs only):** Dirac, short/long room, exponential decay, stereo separation, true-stereo crossfeed, multi-return, tail continuation, matched-loudness (`-20.0 dBFS`, `|dRMS| <= 0.1 dB`).
 
 ---
@@ -287,7 +278,7 @@ Let $B = 512$, $N = 2B = 1024$, $K = N/2 + 1 = 513$, and $P = \lceil L_{\text{IR
 | Phase | Scope | Exit Gate |
 |---|---|---|
 | **DSP-007a** | `detail::RealFft` + `TwiddleTable` | DFT reference (`< 1e-5F`), zero-alloc, `audio_analysis` unchanged |
-| **DSP-007b** | `ConvolutionIrRegistry` + `prepare_impulse_response()` | Validation, concurrency, rollback, lifetime, budget tests |
+| **DSP-007b** | `ConvolutionIrRegistry`, `ReservationToken`, `prepare_impulse_response()` | Pre-decode bounds, concurrency, rollback, lifetime, budget tests |
 | **DSP-007c** | UPOLS core (`AuxConvolverState`) + `Mono`/`Stereo`/`TrueStereo4` | Direct-conv ref, block-size invariance, tail-offset tests |
 | **DSP-007d** | `BusMixerState::swap()`, `allocate_bus_mixer_state()`, `O(1)` preflight, tail + `tail_budget_exhausted` | Mute freeze, EOT tail, `max_tail_frames`, DSP-006/KSE-005 regressions |
 | **DSP-007e** | Benchmark suite + synthetic listening pack + `ROADMAP.md` | GCC/Clang/MSVC Release hop-boundary benchmarks & listening review |
