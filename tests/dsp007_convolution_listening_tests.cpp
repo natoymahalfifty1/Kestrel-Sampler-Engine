@@ -355,12 +355,13 @@ void run() {
         return *res.report;
     };
 
-    // 00: Dry control (matched) + 512-frame delayed dry reference for time-aligned Dirac comparison
+    // 00: Dry control (matched) + Option A full-mix reference for Dirac (dry + 512-frame delayed -6 dB dry)
+    double dirac_max_abs_err = 0.0;
+    double dirac_rms_err = 0.0;
     {
         kestrel::BusMixerConfig b{};
         render_and_record("00_dry_control", "dry_control", "None", 0U, 0U, phrase_midi, b, false, true);
 
-        // Time-aligned dry control for 01_dirac_native (delayed by B=512 frames = 10.67 ms, scaled -6 dB to match wet_trim_db=-6)
         kestrel::OfflineRenderConfig cfg{};
         cfg.block_size = 512U;
         cfg.max_tail_frames = 200000U;
@@ -368,23 +369,56 @@ void run() {
         cfg.voice_config.max_voices = 4U;
         const auto dry_res = kestrel::render_midi_to_buffer(manifest, *bank_res.bank, phrase_midi, cfg);
         require(dry_res.ok(), "dry reference render failed");
+
         const float wet_trim_lin = static_cast<float>(std::pow(10.0, -6.0 / 20.0));
-        kestrel::AudioBuffer delayed(2U, dry_res.buffer->frame_count());
-        for (std::size_t f = 512U; f < delayed.frame_count(); ++f) {
-            delayed.set_sample(0U, f, dry_res.buffer->sample(0U, f - 512U) * wet_trim_lin);
-            delayed.set_sample(1U, f, dry_res.buffer->sample(1U, f - 512U) * wet_trim_lin);
+        const std::size_t ref_frames = dry_res.buffer->frame_count();
+        kestrel::AudioBuffer expected_full_mix(2U, ref_frames);
+        for (std::size_t f = 0U; f < ref_frames; ++f) {
+            for (std::size_t c = 0U; c < 2U; ++c) {
+                const float dry_s = dry_res.buffer->sample(c, f);
+                const float wet_s = (f >= 512U) ? (dry_res.buffer->sample(c, f - 512U) * wet_trim_lin) : 0.0F;
+                expected_full_mix.set_sample(c, f, dry_s + wet_s);
+            }
         }
-        const auto fpath = out_dir / "00_dry_control_delayed_512_native.wav";
-        write_buffer_wav(fpath, delayed);
+        const auto fpath = out_dir / "01_dirac_expected_full_mix_native.wav";
+        write_buffer_wav(fpath, expected_full_mix);
         const auto bytes = read_bytes(fpath);
         const std::string hash = sha256(bytes);
         const auto dec = kestrel::decode_wav_file(fpath);
-        require(dec.ok() && dec.metadata->frame_count == delayed.frame_count(), "delayed dry WAV readback failed");
-        const Metrics m_del = measure_window(*dec.buffer, 0U, delayed.frame_count());
+        require(dec.ok() && dec.metadata->frame_count == ref_frames, "Dirac full-mix ref WAV readback failed");
+        const Metrics m_ref = measure_window(*dec.buffer, 0U, ref_frames);
         entries.push_back(PackEntry{
-            "00_dry_control_delayed_512_native.wav", "dry_control_delayed_512_for_dirac", "None",
-            0U, 0U, delayed.frame_count(), dry_res.report->eot_frame, 0U,
-            to_dbfs(m_del.rms), to_dbfs(m_del.peak), -6.0, false, hash});
+            "01_dirac_expected_full_mix_native.wav", "dirac_expected_full_mix", "None",
+            0U, 0U, ref_frames, dry_res.report->eot_frame, 0U,
+            to_dbfs(m_ref.rms), to_dbfs(m_ref.peak), 0.0, false, hash});
+
+        // Compare 01_dirac_native.wav sample-by-sample against expected_full_mix
+        kestrel::OfflineRenderConfig dirac_cfg = cfg;
+        dirac_cfg.bus_config.enabled = true;
+        kestrel::AuxBusDefinition aux{};
+        aux.processing.id = "aux0";
+        aux.convolution.enabled = true;
+        aux.convolution.ir = ir_dirac;
+        aux.convolution.wet_trim_db = -6.0F;
+        dirac_cfg.bus_config.aux_buses.push_back(aux);
+        dirac_cfg.bus_config.aux_sends.push_back({"s0", "bus_1", "aux0", 0.0F, kestrel::SendTapPoint::PreFader, true});
+        const auto dirac_res = kestrel::render_midi_to_buffer(manifest, *bank_res.bank, phrase_midi, dirac_cfg);
+        require(dirac_res.ok() && dirac_res.buffer->frame_count() == ref_frames, "Dirac render comparison failed");
+
+        double sq_err = 0.0;
+        for (std::size_t f = 0U; f < ref_frames; ++f) {
+            for (std::size_t c = 0U; c < 2U; ++c) {
+                const double diff = static_cast<double>(dirac_res.buffer->sample(c, f)) -
+                                    static_cast<double>(expected_full_mix.sample(c, f));
+                dirac_max_abs_err = std::max(dirac_max_abs_err, std::fabs(diff));
+                sq_err += diff * diff;
+            }
+        }
+        dirac_rms_err = std::sqrt(sq_err / static_cast<double>(ref_frames * 2U));
+        require(dirac_max_abs_err < 1e-5 && dirac_rms_err < 1e-6,
+                "01_dirac_native must match dry + 512-delayed -6 dB dry within 1e-5 max / 1e-6 RMS");
+        std::cout << "[DIRAC] full-mix ref check: max_abs_err=" << dirac_max_abs_err
+                  << ", rms_err=" << dirac_rms_err << "\n";
     }
     // 01..06: Single-return scenarios
     auto make_single_cfg = [](const std::shared_ptr<const kestrel::PreparedImpulseResponse>& ir, const float wet_db = -3.0F) {
@@ -434,7 +468,11 @@ void run() {
     {
         std::ofstream mfs(manifest_path, std::ios::trunc);
         require(mfs.good(), "cannot write listening manifest");
-        mfs << "{\n  \"sample_rate\": 48000,\n  \"channels\": 2,\n  \"matched_target_dbfs\": -20.0,\n  \"files\": [\n";
+        mfs << "{\n  \"sample_rate\": 48000,\n  \"channels\": 2,\n  \"matched_target_dbfs\": -20.0,\n"
+            << std::scientific << std::setprecision(6)
+            << "  \"dirac_full_mix_max_abs_err\": " << dirac_max_abs_err << ",\n"
+            << "  \"dirac_full_mix_rms_err\": " << dirac_rms_err << ",\n"
+            << std::fixed << "  \"files\": [\n";
         for (std::size_t i = 0U; i < entries.size(); ++i) {
             const auto& e = entries[i];
             mfs << "    {\n"

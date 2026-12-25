@@ -4,9 +4,9 @@
 Use a fixed playback device, operating-system volume, and monitoring position for the whole session. Start quietly: `_native.wav` files are native engine renders without post-render normalization. `_matched.wav` files use a uniform post-render gain targeting `-20.0 dBFS` over the active pre-EOT program window (`|dRMS| <= 0.1 dB`). Read `dsp007_convolution_listening_manifest.json` for exact frame counts, layouts, seeds, RMS/peak levels, tail frames, and SHA-256 hashes.
 
 ## Listening Order
-1. **01 — Dirac / Identity (`01_dirac_native.wav` vs `00_dry_control_delayed_512_native.wav`):**
-   - **Important:** `01_dirac_native.wav` is **not** a zero-latency dry pass-through; the UPOLS convolution core introduces the accepted `B = 512` frames (`10.67 ms` at `48 kHz`) algorithmic latency on the wet return.
-   - Compare `01_dirac_native.wav` against `00_dry_control_delayed_512_native.wav` (a dry control delayed by `512` frames and scaled by `-6.0 dB` to match `wet_trim_db = -6.0`) to verify clean time-aligned impulse-delayed wet identity without coloration or distortion.
+1. **01 — Dirac / Identity (`01_dirac_native.wav` vs `01_dirac_expected_full_mix_native.wav`):**
+   - **Important:** `01_dirac_native.wav` is **not** a zero-latency dry pass-through; it sums the direct dry `bus_1` signal with the `B = 512` frames (`10.67 ms` at `48 kHz`) delayed wet Dirac return (`wet_trim_db = -6.0`).
+   - Compare `01_dirac_native.wav` against `01_dirac_expected_full_mix_native.wav` (the expected full-mix reference constructed by adding the dry control render to a `512`-frame-delayed, `-6.0 dB` scaled copy of itself) to verify exact full-mix agreement without unexpected coloration or distortion.
 2. **02 & 03 — Short vs Long Room (`02_short_room_matched.wav` vs `03_long_room_matched.wav` vs `00_dry_control_matched.wav`):** Compare room size, density, and decay time at matched loudness (`-20.0 dBFS`).
 3. **04 — Exponential Decay (`04_exp_decay_matched.wav` vs `00_dry_control_matched.wav`):** Listen for smooth, grain-free exponential reverb tail decay.
 4. **05 — Stereo Separation (`05_stereo_separation_matched.wav`):** Listen for distinct left/right reflection patterns and stereo width using an uncoupled `Stereo` IR (`L->L` and `R->R` only, where the right channel has a `0.1` early tap and faster `exp(-1.5 * t)` damping than the left channel).

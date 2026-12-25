@@ -91,7 +91,8 @@ struct BenchRow final {
     double max_split_chunk_us{0.0};
     double split_seq_total_avg_us{0.0};
     double split_seq_total_max_us{0.0};
-    double cold_hop_us{0.0};
+    std::size_t cold_call_hops{0U};
+    double cold_call_us{0.0};
     double energy_sum{0.0};
     std::uint64_t output_hash{0U};
 };
@@ -214,8 +215,9 @@ int main(int argc, char** argv) {
                     if (cold_err != kestrel::BusMixerErrorCode::None) {
                         return 6;
                     }
-                    const double cold_hop_us = static_cast<double>(
+                    const double cold_call_us = static_cast<double>(
                         std::chrono::duration_cast<std::chrono::nanoseconds>(cold_t1 - cold_t0).count()) / 1000.0;
+                    const std::size_t cold_call_hops = (pre_hop + bs) / kestrel::kConvolutionPartitionSize;
 
                     // 2. Warm-up pass (>= 2048 frames, >= 8 calls)
                     const std::size_t warmup_calls = std::max<std::size_t>(8U, (2048U + bs - 1U) / bs);
@@ -367,7 +369,8 @@ int main(int argc, char** argv) {
                     row.max_split_chunk_us = max_split_chunk_ns / 1000.0;
                     row.split_seq_total_avg_us = (split_seq_total_ns / static_cast<double>(kSplitReps)) / 1000.0;
                     row.split_seq_total_max_us = split_seq_max_ns / 1000.0;
-                    row.cold_hop_us = cold_hop_us;
+                    row.cold_call_hops = cold_call_hops;
+                    row.cold_call_us = cold_call_us;
                     row.energy_sum = energy_sum;
                     row.output_hash = output_hash;
                     rows.push_back(row);
@@ -386,7 +389,7 @@ int main(int argc, char** argv) {
         << "avg_us,obs_max_us,non_hop_avg_us,non_hop_max_us,"
         << "single_hop_avg_us,single_hop_max_us,multi_hop_avg_us,multi_hop_max_us,"
         << "max_split_chunk_us,split_seq_total_avg_us,split_seq_total_max_us,split_hop_chunk,"
-        << "cold_hop_us,energy_sum,output_hash_hex\n";
+        << "cold_call_hops,cold_call_us,energy_sum,output_hash_hex\n";
     for (const auto& r : rows) {
         ofs << r.returns << "," << r.layout << "," << std::fixed << std::setprecision(3) << r.duration_s << ","
             << r.block_size << "," << r.warmup_calls << "," << r.measured_calls << ","
@@ -396,7 +399,7 @@ int main(int argc, char** argv) {
             << fmt_opt_us(r.single_hop_calls, r.single_hop_avg_us) << "," << fmt_opt_us(r.single_hop_calls, r.single_hop_max_us) << ","
             << fmt_opt_us(r.multi_hop_calls, r.multi_hop_avg_us) << "," << fmt_opt_us(r.multi_hop_calls, r.multi_hop_max_us) << ","
             << r.max_split_chunk_us << "," << r.split_seq_total_avg_us << "," << r.split_seq_total_max_us << ",495,"
-            << r.cold_hop_us << "," << std::setprecision(6) << r.energy_sum << ",0x" << std::hex << r.output_hash << std::dec << "\n";
+            << r.cold_call_hops << "," << r.cold_call_us << "," << std::setprecision(6) << r.energy_sum << ",0x" << std::hex << r.output_hash << std::dec << "\n";
     }
 
     std::cout << "dsp007_bench complete: " << rows.size() << " configs written to " << csv_path
