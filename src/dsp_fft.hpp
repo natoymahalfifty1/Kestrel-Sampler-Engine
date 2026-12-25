@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <type_traits>
 
 namespace kestrel::detail {
 
@@ -20,9 +21,9 @@ public:
     TwiddleTable() noexcept;
 
     TwiddleTable(const TwiddleTable&) = default;
-    TwiddleTable& operator=(const TwiddleTable&) = default;
+    TwiddleTable& operator=(const TwiddleTable&) = delete;
     TwiddleTable(TwiddleTable&&) = default;
-    TwiddleTable& operator=(TwiddleTable&&) = default;
+    TwiddleTable& operator=(TwiddleTable&&) = delete;
     ~TwiddleTable() = default;
 
     [[nodiscard]] std::span<const float, kComplexTwiddleCount> fft_twiddle_re() const noexcept {
@@ -54,6 +55,8 @@ private:
 };
 
 static_assert(sizeof(TwiddleTable) == 5120U, "TwiddleTable must be exactly 5,120 bytes");
+static_assert(!std::is_copy_assignable_v<TwiddleTable>, "TwiddleTable must not be copy-assignable");
+static_assert(!std::is_move_assignable_v<TwiddleTable>, "TwiddleTable must not be move-assignable");
 
 /// Allocation-free, lock-free, deterministic 1024-point real-to-complex / complex-to-real
 /// radix-2 FFT operating on caller-owned fixed-extent spans.

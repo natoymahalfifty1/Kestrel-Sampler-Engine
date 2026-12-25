@@ -1,5 +1,6 @@
 #include "dsp_fft.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -72,7 +73,7 @@ using kestrel::detail::kRealSpectrumBins;
 using kestrel::detail::RealFft;
 using kestrel::detail::TwiddleTable;
 
-inline constexpr float kMaxDftError = 1.0e-5F;
+inline constexpr double kMaxDftError = 1.0e-5;
 inline constexpr float kMaxRoundTripError = 1.0e-5F;
 
 void require(const bool condition, const char* const message) {
@@ -125,7 +126,7 @@ void verify_signal(
     const TwiddleTable& twiddles,
     const std::array<float, kRealFftSize>& input,
     const char* const label,
-    float& worst_dft_err,
+    double& worst_dft_err,
     float& worst_rt_err) {
     std::array<float, kRealSpectrumBins> spec_re{};
     std::array<float, kRealSpectrumBins> spec_im{};
@@ -142,37 +143,36 @@ void verify_signal(
     std::array<double, kRealSpectrumBins> ref_im{};
     reference_dft_forward(input, ref_re, ref_im);
 
-    // Normalized forward DFT error metric: |X_fft[k] - X_dft[k]| / N < 1e-5F.
-    // (Unnormalized N=1024 DFT of a unit sine has peak 512.0, where 1 float32 ULP is 2^-15 = 3.05e-5.)
-    constexpr float kInvN = 1.0F / static_cast<float>(kRealFftSize);
-    float max_dft = 0.0F;
+    // Normalized forward DFT error metric: |double(X_fft[k]) - double_dft_ref[k]| / 1024 < 1e-5.
+    constexpr double kInvN = 1.0 / static_cast<double>(kRealFftSize);
+    double max_dft = 0.0;
     for (std::size_t k = 0U; k < kRealSpectrumBins; ++k) {
-        const float err_re = std::fabs(spec_re[k] - static_cast<float>(ref_re[k])) * kInvN;
-        const float err_im = std::fabs(spec_im[k] - static_cast<float>(ref_im[k])) * kInvN;
+        const double err_re = std::abs(static_cast<double>(spec_re[k]) - ref_re[k]) * kInvN;
+        const double err_im = std::abs(static_cast<double>(spec_im[k]) - ref_im[k]) * kInvN;
         max_dft = std::max(max_dft, std::max(err_re, err_im));
     }
     worst_dft_err = std::max(worst_dft_err, max_dft);
     if (max_dft >= kMaxDftError) {
         std::cerr << "[FAIL] " << label << " normalized DFT error=" << max_dft << "\n";
-        require(false, "Normalized forward DFT error exceeded 1e-5F");
+        require(false, "Normalized forward DFT error exceeded 1e-5");
     }
 
-    // Verify inverse against independent IDFT reference and against original input.
+    // Verify inverse against independent double IDFT reference and against original input.
     std::array<double, kRealFftSize> ref_time{};
     reference_idft_inverse(ref_re, ref_im, ref_time);
 
     RealFft::inverse(twiddles, spec_re, spec_im, rt_out, work_re, work_im);
 
     float max_rt = 0.0F;
-    float max_idft = 0.0F;
+    double max_idft = 0.0;
     for (std::size_t n = 0U; n < kRealFftSize; ++n) {
         max_rt = std::max(max_rt, std::fabs(rt_out[n] - input[n]));
-        max_idft = std::max(max_idft, std::fabs(rt_out[n] - static_cast<float>(ref_time[n])));
+        max_idft = std::max(max_idft, std::abs(static_cast<double>(rt_out[n]) - ref_time[n]));
     }
     worst_rt_err = std::max(worst_rt_err, max_rt);
     if (max_rt >= kMaxRoundTripError || max_idft >= kMaxDftError) {
         std::cerr << "[FAIL] " << label << " rt_err=" << max_rt << " idft_err=" << max_idft << "\n";
-        require(false, "Inverse/round-trip error exceeded 1e-5F");
+        require(false, "Inverse/round-trip error exceeded 1e-5");
     }
 
     // Repeat-transform bitwise determinism.
@@ -223,7 +223,7 @@ int main() {
         const TwiddleTable twiddles{};
         static_assert(sizeof(TwiddleTable) == 5120U);
 
-        float worst_dft_err = 0.0F;
+        double worst_dft_err = 0.0;
         float worst_rt_err = 0.0F;
         constexpr double kTwoPi = 2.0 * std::numbers::pi;
 
