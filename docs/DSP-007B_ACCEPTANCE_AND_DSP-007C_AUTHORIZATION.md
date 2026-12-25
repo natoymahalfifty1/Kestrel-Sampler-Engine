@@ -77,3 +77,28 @@ On **2026-12-25**, after formally accepting DSP-007c, the user authorized implem
 DSP-007d must implement the next integration phase exactly as specified in the accepted DSP-007 design plan, preserving the accepted DSP-007a/b/c interfaces and DSP-006 contracts. The implementation must remain reviewable, test-driven, and limited to the accepted design scope.
 
 DSP-007e remains unauthorized and must not be started without separate explicit user authorization.
+
+
+## DSP-007d Formal Implementation Acceptance
+
+The user formally accepted DSP-007d on **2026-12-25** and explicitly authorized merge of PR #35 after independent review and closure of the final API-boundary concern.
+
+**Accepted phase:** DSP-007d — Bus Mixer Integration, Preflight & Tail Handling  
+**PR:** #35  
+**Accepted head commit:** `9b903c9d933e7cab4bb12aa6ae39935e6e5c1b09`  
+**Merge method:** Squash  
+**Merge commit:** `ce86cf1124af4965b92a1178c257c6caca53f0e5`
+
+Acceptance evidence:
+- Independent review of routing-plan validation, state allocation and rollback, real-time preflight, processing order, mute freeze, convolution-tail timeline accounting, and offline-renderer tail handling.
+- Tail-accounting regression tests use actual processed inputs and an independent double-precision time-domain reference, including overlapping impulses, consecutive nonzero blocks, partial blocks, and exact tail countdown.
+- Multi-return offline-renderer coverage verifies maximum pending tail selection, muted-return exclusion, isolated short/long returns, and the muted-longest-return case.
+- Tail-budget boundary tests cover no pending work, active voices, convolution tails, both together, and exact completion at the budget boundary.
+- Convolution-state budget tests cover below-limit, exact-limit, above-limit rejection, and transactional state preservation. The budget-parameterized test seam is confined to `src/bus_mixer_internal.hpp`; the public header exposes only the supported allocator with fixed production limits.
+- Reported clean Release CTest: 25/25 on MSVC 19.51.36256.0, GCC 15.2.0, and Clang 21.1.8.
+- GitHub Actions PR run #162 (run ID `51770243123`) completed successfully on the final PR head.
+- PR #35 was squash-merged into `main`; GitHub confirmed the merge commit above.
+
+The acceptance is limited to DSP-007d and its implemented integration scope. All accepted DSP-006 and DSP-007a/b/c contracts remain authoritative.
+
+**DSP-007e remains unauthorized.** No DSP-007e implementation work may begin without separate explicit user authorization.
