@@ -1,0 +1,443 @@
+#include "kestrel/convolution_ir.hpp"
+#include "convolution_ir_internal.hpp"
+#include "dsp_convolution.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <limits>
+#include <new>
+#include <span>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+
+std::atomic<bool> g_track_allocations{false};
+std::atomic<std::size_t> g_allocation_count{0U};
+
+struct AllocationGuard final {
+    AllocationGuard() noexcept {
+        g_allocation_count.store(0U, std::memory_order_relaxed);
+        g_track_allocations.store(true, std::memory_order_release);
+    }
+    ~AllocationGuard() noexcept {
+        g_track_allocations.store(false, std::memory_order_release);
+    }
+    AllocationGuard(const AllocationGuard&) = delete;
+    AllocationGuard& operator=(const AllocationGuard&) = delete;
+};
+
+} // namespace
+
+void* operator new(std::size_t size) {
+    if (g_track_allocations.load(std::memory_order_acquire)) {
+        g_allocation_count.fetch_add(1U, std::memory_order_relaxed);
+    }
+    if (void* const ptr = std::malloc(size == 0U ? 1U : size)) {
+        return ptr;
+    }
+    throw std::bad_alloc();
+}
+
+void* operator new[](std::size_t size) {
+    return ::operator new(size);
+}
+
+void operator delete(void* ptr) noexcept {
+    std::free(ptr);
+}
+
+void operator delete(void* ptr, std::size_t) noexcept {
+    std::free(ptr);
+}
+
+void operator delete[](void* ptr) noexcept {
+    std::free(ptr);
+}
+
+void operator delete[](void* ptr, std::size_t) noexcept {
+    std::free(ptr);
+}
+
+#include <iostream>
+
+namespace {
+
+using namespace kestrel;
+using namespace kestrel::detail;
+
+void require(const bool cond, const char* const msg) {
+    if (!cond) {
+        g_track_allocations.store(false, std::memory_order_release);
+        throw std::runtime_error(msg);
+    }
+}
+
+/// Independent double-precision direct time-domain convolution reference with B-frame latency.
+void direct_convolve_reference(
+    const IrChannelLayout layout,
+    const std::vector<std::vector<float>>& ir_channels,
+    const std::vector<float>& in_l,
+    const std::vector<float>& in_r,
+    const float wet_trim,
+    std::vector<float>& ref_l,
+    std::vector<float>& ref_r) {
+    const std::size_t total_frames = in_l.size();
+    const std::size_t ir_len = ir_channels[0].size();
+    ref_l.assign(total_frames, 0.0F);
+    ref_r.assign(total_frames, 0.0F);
+
+    for (std::size_t out_n = kConvolutionPartitionSize; out_n < total_frames; ++out_n) {
+        const std::size_t n = out_n - kConvolutionPartitionSize;
+        const std::size_t k_max = std::min(n + 1U, ir_len);
+        double sum_l = 0.0;
+        double sum_r = 0.0;
+
+        if (layout == IrChannelLayout::Mono) {
+            for (std::size_t k = 0U; k < k_max; ++k) {
+                const double h0 = static_cast<double>(ir_channels[0][k]);
+                sum_l += static_cast<double>(in_l[n - k]) * h0;
+                sum_r += static_cast<double>(in_r[n - k]) * h0;
+            }
+        } else if (layout == IrChannelLayout::Stereo) {
+            for (std::size_t k = 0U; k < k_max; ++k) {
+                sum_l += static_cast<double>(in_l[n - k]) * static_cast<double>(ir_channels[0][k]);
+                sum_r += static_cast<double>(in_r[n - k]) * static_cast<double>(ir_channels[1][k]);
+            }
+        } else {
+            // TrueStereo4: 0=LL, 1=LR, 2=RL, 3=RR
+            for (std::size_t k = 0U; k < k_max; ++k) {
+                const double xl = static_cast<double>(in_l[n - k]);
+                const double xr = static_cast<double>(in_r[n - k]);
+                sum_l += xl * static_cast<double>(ir_channels[0][k]) +
+                         xr * static_cast<double>(ir_channels[2][k]);
+                sum_r += xl * static_cast<double>(ir_channels[1][k]) +
+                         xr * static_cast<double>(ir_channels[3][k]);
+            }
+        }
+
+        ref_l[out_n] = static_cast<float>(sum_l * static_cast<double>(wet_trim));
+        ref_r[out_n] = static_cast<float>(sum_r * static_cast<double>(wet_trim));
+    }
+}
+
+std::vector<float> make_deterministic_signal(const std::size_t len, const std::uint32_t seed) {
+    std::vector<float> out(len, 0.0F);
+    std::uint32_t rng = seed;
+    for (std::size_t i = 0U; i < len; ++i) {
+        rng = rng * 1664525U + 1013904223U;
+        const float u = static_cast<float>(static_cast<std::int32_t>(rng >> 8)) / 8388608.0F;
+        out[i] = 0.35F * u;
+    }
+    return out;
+}
+
+void run_in_blocks(
+    const PreparedImpulseResponse& ir,
+    AuxConvolverState& state,
+    const std::vector<float>& in_l,
+    const std::vector<float>& in_r,
+    const std::size_t block_size,
+    std::vector<float>& out_l,
+    std::vector<float>& out_r) {
+    out_l.assign(in_l.size(), 0.0F);
+    out_r.assign(in_r.size(), 0.0F);
+    for (std::size_t pos = 0U; pos < in_l.size(); pos += block_size) {
+        const std::size_t chunk = std::min(block_size, in_l.size() - pos);
+        const auto st = process_aux_convolver_block(
+            ir, state,
+            std::span<const float>(in_l.data() + pos, chunk),
+            std::span<const float>(in_r.data() + pos, chunk),
+            std::span<float>(out_l.data() + pos, chunk),
+            std::span<float>(out_r.data() + pos, chunk));
+        require(st == ConvolverProcessStatus::Ok, "process_aux_convolver_block failed");
+    }
+}
+
+void test_direct_reference_and_partition_boundaries() {
+    ConvolutionIrRegistry reg;
+
+    // 1. Dirac, single-tap delayed, short, boundary, and multi-partition IRs
+    struct CaseDef final {
+        const char* name;
+        IrChannelLayout layout;
+        std::size_t ir_len;
+        float tol;
+        int mode; // 0=dirac, 1=single_tap, 2=random_decay
+    };
+    const std::array<CaseDef, 7> cases = {{
+        {"dirac_mono", IrChannelLayout::Mono, 1U, 1.0e-5F, 0},
+        {"single_tap_stereo", IrChannelLayout::Stereo, 800U, 1.0e-5F, 1},
+        {"short_173_mono", IrChannelLayout::Mono, 173U, 2.0e-5F, 2},
+        {"bound_511_stereo", IrChannelLayout::Stereo, 511U, 2.0e-5F, 2},
+        {"bound_512_stereo", IrChannelLayout::Stereo, 512U, 2.0e-5F, 2},
+        {"bound_513_truestereo", IrChannelLayout::TrueStereo4, 513U, 3.0e-5F, 2},
+        {"multipart_1800_truestereo", IrChannelLayout::TrueStereo4, 1800U, 1.0e-4F, 2},
+    }};
+
+    for (const auto& c : cases) {
+        const std::uint16_t ch_count =
+            (c.layout == IrChannelLayout::Mono) ? 1U : (c.layout == IrChannelLayout::Stereo) ? 2U : 4U;
+        std::vector<std::vector<float>> ir_ch(ch_count, std::vector<float>(c.ir_len, 0.0F));
+        if (c.mode == 0) {
+            ir_ch[0][0] = 1.0F;
+        } else if (c.mode == 1) {
+            ir_ch[0][731] = 0.625F;
+            ir_ch[1][219] = -0.5F;
+        } else {
+            for (std::uint16_t ch = 0U; ch < ch_count; ++ch) {
+                ir_ch[ch] = make_deterministic_signal(c.ir_len, 0x1000U + static_cast<std::uint32_t>(ch * 97U) + static_cast<std::uint32_t>(c.ir_len));
+                for (std::size_t i = 0U; i < c.ir_len; ++i) {
+                    ir_ch[ch][i] *= std::exp(-2.5F * static_cast<float>(i) / static_cast<float>(c.ir_len));
+                }
+            }
+        }
+
+        ConvolutionIrSource src;
+        src.sample_rate = kConvolutionSampleRate;
+        src.channel_count = ch_count;
+        src.layout = c.layout;
+        src.interleaved_samples.resize(c.ir_len * ch_count);
+        for (std::size_t i = 0U; i < c.ir_len; ++i) {
+            for (std::uint16_t ch = 0U; ch < ch_count; ++ch) {
+                src.interleaved_samples[i * ch_count + ch] = ir_ch[ch][i];
+            }
+        }
+
+        const auto prep = prepare_impulse_response(src, reg);
+        require(prep.ok(), "IR prep failed");
+
+        const std::size_t signal_frames = 2200U;
+        const std::size_t total_frames = signal_frames + kConvolutionPartitionSize + c.ir_len;
+        std::vector<float> in_l = make_deterministic_signal(total_frames, 0xABCD0001U);
+        std::vector<float> in_r = make_deterministic_signal(total_frames, 0xABCD0002U);
+        std::fill(in_l.begin() + static_cast<std::ptrdiff_t>(signal_frames), in_l.end(), 0.0F);
+        std::fill(in_r.begin() + static_cast<std::ptrdiff_t>(signal_frames), in_r.end(), 0.0F);
+
+        const float trim = 0.875F;
+        std::vector<float> ref_l, ref_r;
+        direct_convolve_reference(c.layout, ir_ch, in_l, in_r, trim, ref_l, ref_r);
+
+        AuxConvolverState state;
+        require(allocate_aux_convolver_state(*prep.ir, trim, state), "allocate_aux_convolver_state failed");
+
+        std::vector<float> out_l, out_r;
+        run_in_blocks(*prep.ir, state, in_l, in_r, 128U, out_l, out_r);
+
+        // First B=512 frames must be exact zero (fixed algorithmic latency)
+        for (std::size_t f = 0U; f < kConvolutionPartitionSize; ++f) {
+            require(out_l[f] == 0.0F && out_r[f] == 0.0F, "initial B=512 latency frames must be zero");
+        }
+
+        float max_err = 0.0F;
+        for (std::size_t f = 0U; f < total_frames; ++f) {
+            max_err = std::max(max_err, std::fabs(out_l[f] - ref_l[f]));
+            max_err = std::max(max_err, std::fabs(out_r[f] - ref_r[f]));
+        }
+        if (max_err >= c.tol) {
+            std::cerr << "[FAIL] " << c.name << " max_err=" << max_err << " >= tol=" << c.tol << "\n";
+            require(false, "UPOLS output exceeded direct-convolution tolerance");
+        }
+        std::cout << "  [DIRECT] " << c.name << " max_err=" << max_err << " (< " << c.tol << ")\n";
+        require(state.metadata.remaining_tail_frames == 0U, "tail must reach 0 after full tail frames");
+    }
+}
+
+void test_block_size_invariance() {
+    ConvolutionIrRegistry reg;
+    const std::size_t ir_len = 1100U;
+    ConvolutionIrSource src;
+    src.sample_rate = kConvolutionSampleRate;
+    src.channel_count = 4U;
+    src.layout = IrChannelLayout::TrueStereo4;
+    src.interleaved_samples = make_deterministic_signal(ir_len * 4U, 0x55443322U);
+    const auto prep = prepare_impulse_response(src, reg);
+    require(prep.ok(), "prep failed");
+
+    const std::size_t total_frames = 4608U;
+    const std::vector<float> in_l = make_deterministic_signal(total_frames, 0x11223344U);
+    const std::vector<float> in_r = make_deterministic_signal(total_frames, 0x99887766U);
+
+    std::vector<float> base_l, base_r;
+    for (const std::size_t bs : {std::size_t{1U}, std::size_t{64U}, std::size_t{128U}, std::size_t{512U}, std::size_t{4096U}}) {
+        AuxConvolverState state;
+        require(allocate_aux_convolver_state(*prep.ir, 1.0F, state), "alloc failed");
+        std::vector<float> out_l, out_r;
+        run_in_blocks(*prep.ir, state, in_l, in_r, bs, out_l, out_r);
+        if (bs == 1U) {
+            base_l = std::move(out_l);
+            base_r = std::move(out_r);
+        } else {
+            for (std::size_t f = 0U; f < total_frames; ++f) {
+                require(std::bit_cast<std::uint32_t>(out_l[f]) == std::bit_cast<std::uint32_t>(base_l[f]) &&
+                        std::bit_cast<std::uint32_t>(out_r[f]) == std::bit_cast<std::uint32_t>(base_r[f]),
+                        "UPOLS output must be bitwise invariant across block sizes");
+            }
+        }
+    }
+}
+
+void test_channel_layouts_asymmetric() {
+    ConvolutionIrRegistry reg;
+
+    // Stereo isolation: L-only input produces exact zero on R, and R-only produces exact zero on L.
+    {
+        ConvolutionIrSource src;
+        src.sample_rate = kConvolutionSampleRate;
+        src.channel_count = 2U;
+        src.layout = IrChannelLayout::Stereo;
+        src.interleaved_samples = {0.5F, -0.25F, 0.25F, 0.5F};
+        const auto prep = prepare_impulse_response(src, reg);
+        require(prep.ok(), "stereo prep failed");
+
+        AuxConvolverState state;
+        require(allocate_aux_convolver_state(*prep.ir, 1.0F, state), "alloc failed");
+        std::vector<float> in_l(1024U, 0.0F), in_r(1024U, 0.0F), out_l, out_r;
+        in_l[0] = 0.8F;
+        run_in_blocks(*prep.ir, state, in_l, in_r, 128U, out_l, out_r);
+        for (float v : out_r) {
+            require(v == 0.0F, "Stereo R output must be zero when R input is silent");
+        }
+        require(std::fabs(out_l[512] - 0.4F) < 1.0e-5F, "Stereo L output mismatch");
+    }
+
+    // TrueStereo4 asymmetric impulses at distinct offsets and gains to catch any swapped path:
+    // LL(idx=10, 0.5), LR(idx=25, 0.25), RL(idx=40, -0.75), RR(idx=60, 0.125)
+    {
+        ConvolutionIrSource src;
+        src.sample_rate = kConvolutionSampleRate;
+        src.channel_count = 4U;
+        src.layout = IrChannelLayout::TrueStereo4;
+        src.interleaved_samples.assign(100U * 4U, 0.0F);
+        src.interleaved_samples[10U * 4U + 0U] = 0.5F;    // LL
+        src.interleaved_samples[25U * 4U + 1U] = 0.25F;   // LR
+        src.interleaved_samples[40U * 4U + 2U] = -0.75F;  // RL
+        src.interleaved_samples[60U * 4U + 3U] = 0.125F;  // RR
+        const auto prep = prepare_impulse_response(src, reg);
+        require(prep.ok(), "ts4 prep failed");
+
+        AuxConvolverState state;
+        require(allocate_aux_convolver_state(*prep.ir, 1.0F, state), "alloc failed");
+        std::vector<float> in_l(1024U, 0.0F), in_r(1024U, 0.0F), out_l, out_r;
+        in_l[0] = 1.0F;
+        run_in_blocks(*prep.ir, state, in_l, in_r, 64U, out_l, out_r);
+        require(std::fabs(out_l[512U + 10U] - 0.5F) < 1.0e-5F, "TrueStereo4 LL path mismatch");
+        require(std::fabs(out_r[512U + 25U] - 0.25F) < 1.0e-5F, "TrueStereo4 LR path mismatch");
+        require(std::fabs(out_l[512U + 40U]) < 1.0e-5F && std::fabs(out_r[512U + 60U]) < 1.0e-5F,
+                "TrueStereo4 R->L/R leaked from L input");
+
+        reset_aux_convolver_state(state);
+        std::fill(in_l.begin(), in_l.end(), 0.0F);
+        in_r[0] = 1.0F;
+        run_in_blocks(*prep.ir, state, in_l, in_r, 64U, out_l, out_r);
+        require(std::fabs(out_l[512U + 40U] - (-0.75F)) < 1.0e-5F, "TrueStereo4 RL path mismatch");
+        require(std::fabs(out_r[512U + 60U] - 0.125F) < 1.0e-5F, "TrueStereo4 RR path mismatch");
+    }
+}
+
+void test_silence_reset_tail_and_errors() {
+    ConvolutionIrRegistry reg;
+    ConvolutionIrSource src;
+    src.sample_rate = kConvolutionSampleRate;
+    src.channel_count = 1U;
+    src.layout = IrChannelLayout::Mono;
+    src.interleaved_samples = {1.0F}; // L_IR = 1
+    const auto prep = prepare_impulse_response(src, reg);
+    require(prep.ok(), "prep failed");
+
+    // Memory byte formula verification for 5.0s (P=469)
+    std::size_t state_bytes_5s = 0U;
+    require(compute_aux_convolver_state_bytes(469U, state_bytes_5s) && state_bytes_5s == 3878288U,
+            "5.0s AuxConvolverState logical bytes must be 3,878,288 B");
+
+    AuxConvolverState state;
+    require(allocate_aux_convolver_state(*prep.ir, 1.0F, state), "alloc failed");
+
+    // Silence produces exact silence
+    {
+        std::vector<float> z(1024U, 0.0F), ol, or_s;
+        run_in_blocks(*prep.ir, state, z, z, 128U, ol, or_s);
+        for (std::size_t f = 0U; f < 1024U; ++f) {
+            require(ol[f] == 0.0F && or_s[f] == 0.0F, "silence must produce exact zero");
+        }
+        require(state.metadata.remaining_tail_frames == 0U, "silence tail must remain 0");
+    }
+
+    // Exact tail boundary test: B=512, L_IR=1, non-zero input at frame 0, block_size=128
+    {
+        std::vector<float> in_l(128U, 0.0F), in_r(128U, 0.0F), out_l(128U, 0.0F), out_r(128U, 0.0F);
+        in_l[0] = 1.0F;
+        require(process_aux_convolver_block(*prep.ir, state, in_l, in_r, out_l, out_r) == ConvolverProcessStatus::Ok,
+                "block 0 failed");
+        require(state.metadata.remaining_tail_frames == 385U, "after 0..127 remaining tail must be 385");
+
+        in_l[0] = 0.0F;
+        for (int b = 1; b < 4; ++b) {
+            require(process_aux_convolver_block(*prep.ir, state, in_l, in_r, out_l, out_r) == ConvolverProcessStatus::Ok,
+                    "zero block failed");
+        }
+        require(state.metadata.remaining_tail_frames == 1U, "after frames 384..511 remaining tail must be 1");
+
+        std::array<float, 1> last_in{0.0F}, last_ol{0.0F}, last_or{0.0F};
+        require(process_aux_convolver_block(*prep.ir, state, last_in, last_in, last_ol, last_or) == ConvolverProcessStatus::Ok,
+                "final 1-frame tail block failed");
+        require(std::fabs(last_ol[0] - 1.0F) < 1.0e-5F, "frame 512 must emit impulse 1.0F");
+        require(state.metadata.remaining_tail_frames == 0U, "tail must be 0 after frame 512");
+    }
+
+    // Non-finite input & invalid state rejection
+    {
+        std::array<float, 4> bad_in{0.0F, std::numeric_limits<float>::quiet_NaN(), 0.0F, 0.0F};
+        std::array<float, 4> zero_in{0.0F, 0.0F, 0.0F, 0.0F};
+        std::array<float, 4> ol{}, or_s{};
+        require(process_aux_convolver_block(*prep.ir, state, bad_in, zero_in, ol, or_s) == ConvolverProcessStatus::NonFiniteInput,
+                "NaN input must return NonFiniteInput");
+
+        AuxConvolverState bad_state;
+        require(process_aux_convolver_block(*prep.ir, bad_state, zero_in, zero_in, ol, or_s) == ConvolverProcessStatus::InvalidState,
+                "uninitialized state must return InvalidState");
+    }
+
+    // Zero-allocation verification across hop boundaries and reset
+    {
+        reset_aux_convolver_state(state);
+        std::array<float, 600> in_l{}, in_r{}, out_l{}, out_r{};
+        in_l[0] = 0.5F;
+        in_r[100] = -0.25F;
+        std::size_t allocs = 0U;
+        {
+            AllocationGuard guard;
+            for (int iter = 0; iter < 8; ++iter) {
+                const auto st = process_aux_convolver_block(*prep.ir, state, in_l, in_r, out_l, out_r);
+                if (st != ConvolverProcessStatus::Ok) {
+                    require(false, "process failed during alloc guard");
+                }
+            }
+            reset_aux_convolver_state(state);
+            allocs = g_allocation_count.load(std::memory_order_relaxed);
+        }
+        require(allocs == 0U, "UPOLS processing and reset must perform 0 dynamic allocations");
+    }
+}
+
+} // namespace
+
+int main() {
+    try {
+        test_direct_reference_and_partition_boundaries();
+        test_block_size_invariance();
+        test_channel_layouts_asymmetric();
+        test_silence_reset_tail_and_errors();
+        std::cout << "[PASS] kestrel_dsp_convolution_tests: direct-ref, partition boundaries, block-size invariance, Mono/Stereo/TrueStereo4, tail, and 0-alloc checks passed\n";
+        return 0;
+    } catch (const std::exception& ex) {
+        std::cerr << "[FAIL] kestrel_dsp_convolution_tests: " << ex.what() << "\n";
+        return 1;
+    }
+}

@@ -14,6 +14,7 @@ add_library(kestrel_core
     src/bus_mixer.cpp
     src/convolution_ir.cpp
     src/dsp_compressor.cpp
+    src/dsp_convolution.cpp
     src/dsp_eq.cpp
     src/dsp_fft.cpp
     src/filter_svf.cpp
@@ -347,4 +348,19 @@ if(KESTREL_BUILD_TESTS)
         target_compile_options(kestrel_convolution_ir_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
     add_test(NAME kestrel_convolution_ir_tests COMMAND kestrel_convolution_ir_tests)
+
+    add_executable(kestrel_dsp_convolution_tests
+        tests/dsp_convolution_tests.cpp
+    )
+    target_link_libraries(kestrel_dsp_convolution_tests PRIVATE kestrel_core)
+    target_include_directories(kestrel_dsp_convolution_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_compile_features(kestrel_dsp_convolution_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(kestrel_dsp_convolution_tests PRIVATE /W4 /WX /permissive-)
+    else()
+        target_compile_options(kestrel_dsp_convolution_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME kestrel_dsp_convolution_tests COMMAND kestrel_dsp_convolution_tests)
 endif()
