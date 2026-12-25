@@ -219,19 +219,25 @@ void run() {
     std::filesystem::remove_all(out_dir, ec);
     std::filesystem::create_directories(temp);
 
-    // Deterministic harmonic stereo source sample (1.5 s)
+    // Deterministic harmonic stereo source sample (1.5 s) with 5 ms (240-frame) raised-cosine fade-in
     const std::size_t src_frames = 72000U;
+    constexpr std::size_t kFadeInFrames = 240U; // 5 ms at 48 kHz
     kestrel::AudioBuffer src_buf(2U, src_frames);
     for (std::size_t f = 0U; f < src_frames; ++f) {
         const double t = static_cast<double>(f) / static_cast<double>(kRate);
         const double env = std::exp(-3.0 * t);
-        const float l = static_cast<float>(0.25 * env * (std::sin(2.0 * std::numbers::pi * 220.0 * t) +
-                                                          0.4 * std::sin(2.0 * std::numbers::pi * 440.0 * t)));
-        const float r = static_cast<float>(0.25 * env * (std::sin(2.0 * std::numbers::pi * 220.0 * t + 0.5) +
-                                                          0.4 * std::sin(2.0 * std::numbers::pi * 660.0 * t)));
+        const double fade = (f < kFadeInFrames)
+            ? (0.5 * (1.0 - std::cos(std::numbers::pi * static_cast<double>(f) / static_cast<double>(kFadeInFrames))))
+            : 1.0;
+        const float l = static_cast<float>(0.25 * env * fade * (std::sin(2.0 * std::numbers::pi * 220.0 * t) +
+                                                                 0.4 * std::sin(2.0 * std::numbers::pi * 440.0 * t)));
+        const float r = static_cast<float>(0.25 * env * fade * (std::sin(2.0 * std::numbers::pi * 220.0 * t + 0.5) +
+                                                                 0.4 * std::sin(2.0 * std::numbers::pi * 660.0 * t)));
         src_buf.set_sample(0U, f, l);
         src_buf.set_sample(1U, f, r);
     }
+    require(src_buf.sample(0U, 0U) == 0.0F && src_buf.sample(1U, 0U) == 0.0F,
+            "tone.wav sample 0 must be exactly silent on both channels");
     write_buffer_wav(temp / "tone.wav", src_buf);
 
     kestrel::InstrumentManifest manifest{};

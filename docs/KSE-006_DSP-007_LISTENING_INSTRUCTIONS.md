@@ -1,7 +1,7 @@
 # KSE-006 DSP-007 Convolution Reverb — Listening Instructions
 
 ## Before Listening
-Use a fixed playback device, operating-system volume, and monitoring position for the whole session. Start quietly: `_native.wav` files are native engine renders without post-render normalization. `_matched.wav` files use a uniform post-render gain targeting `-20.0 dBFS` over the active pre-EOT program window (`|dRMS| <= 0.1 dB`). Read `dsp007_convolution_listening_manifest.json` for exact frame counts, layouts, seeds, RMS/peak levels, tail frames, and SHA-256 hashes.
+Use a fixed playback device, operating-system volume, and monitoring position for the whole session. Start quietly: `_native.wav` files are native engine renders without post-render normalization. `_matched.wav` files use a uniform post-render gain targeting `-20.0 dBFS` over the active pre-EOT program window (`|dRMS| <= 0.1 dB`). The synthetic stereo source (`tone.wav`) applies an identical `5 ms` (`240`-frame) raised-cosine fade-in on both channels so sample `0` is exactly silent and note-on attacks are free of onset discontinuities while preserving stereo phase, frequencies, and exponential decay. Read `dsp007_convolution_listening_manifest.json` for exact frame counts, layouts, seeds, RMS/peak levels, tail frames, and SHA-256 hashes.
 
 ## Listening Order
 1. **01 — Dirac / Identity (`01_dirac_native.wav` vs `01_dirac_expected_full_mix_native.wav`):**
