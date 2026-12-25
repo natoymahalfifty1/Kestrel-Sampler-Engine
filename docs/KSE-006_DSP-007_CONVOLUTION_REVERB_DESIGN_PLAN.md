@@ -260,8 +260,15 @@ UPOLS (`B = 512`, `N = 1024`, `K = 513`, `10.67 ms` latency) is selected over UP
   - `fft_complex_work_re` + `fft_complex_work_im`: `2 * 512` `float`s (`1,024 * 4 = 4,096 B`) — packed `N/2`-point radix-2 FFT scratch.
   - `spec_scratch_re` + `spec_scratch_im`: `2 * 513` `float`s (`1,026 * 4 = 4,104 B`) — single-partition complex spectrum staging buffer.
   - **Total FFT preparation scratch:** `4,096 + 4,096 + 4,104 = 12,296 B`.
-- **Worst-case (`192 kHz`, `960,000` src frames, resampled to `48 kHz`):** Raw WAV (`15,360,044 B`) + decoded planar (`15,360,000 B`) + resampled planar (`3,840,000 B`) + spectra under construction (`7,704,256 B`) + FFT prep scratch (`12,296 B`) = **`42,276,596 B` (`40.3181 MiB`)**.
-- **Native `48 kHz` (`240,000` frames, no resample):** Raw WAV (`3,840,044 B`) + decoded planar (`3,840,000 B`) + spectra (`7,704,256 B`) + FFT prep scratch (`12,296 B`) = **`15,396,596 B` (`14.6833 MiB`)**.
+- **`ResamplerTable` Lifetime (`163,840 B` / `160 KiB`):** Allocated via `ResamplerTable::create()` **only** when `effective_rate != 48000` during Stage 3 resampling and destroyed immediately at the end of the resampling block before Stage 4 persistent spectrum allocation.
+- **Stage-by-Stage Live Memory (`192 kHz`, `960,000` src frames → `240,000` dst frames, `4 ch`, `Float32`):**
+  1. **Stage 1 (Pass 1 Metadata):** Header-only inspection (`~44 B`–`4 KiB`, no PCM).
+  2. **Stage 2 (Pass 2 Decode):** Raw WAV (`15,360,044 B`) + decoded `192 kHz` planar `AudioBuffer` (`15,360,000 B`) = `30,720,044 B` (`29.2969 MiB`) during decode (and `planar_channels` copy before `dec_res` scope exit); raw WAV and `dec_res.buffer` are freed at the end of Stage 2.
+  3. **Stage 3 (Resampling, non-48 kHz only):** Decoded `192 kHz` `planar_channels` (`15,360,000 B`) + `ResamplerTable` (`163,840 B`) + 1 channel resampled staging (`960,000 B`) = **`16,483,840 B` (`15.7202 MiB`)** peak, ending with `3,840,000 B` (`48 kHz` planar PCM) when `ResamplerTable` is freed.
+  4. **Stage 4 (Spectrum Preparation):** Resampled `48 kHz` PCM (`3,840,000 B`) + `PreparedImpulseResponse` candidate (`7,704,256 B`) + FFT prep scratch (`12,296 B`) = **`11,556,552 B` (`11.0212 MiB`)**. (`ResamplerTable` and `192 kHz` PCM are already freed.)
+  5. **Stage 5 (Publication):** Resampled PCM and FFT scratch are freed before returning `std::shared_ptr<const PreparedImpulseResponse>` (`7,704,256 B`).
+- **Conservative Aggregate Sum vs. Simultaneous Peak:** The conservative aggregate sum of all stage buffers (`15,360,044 B` raw WAV + `15,360,000 B` decoded PCM + `163,840 B` `ResamplerTable` + `3,840,000 B` resampled PCM + `7,704,256 B` spectra + `12,296 B` FFT scratch) is **`42,440,436 B` (`40.4744 MiB`)**. Because raw WAV, `192 kHz` PCM, `ResamplerTable`, and `PreparedImpulseResponse` spectra do not all coexist simultaneously, `42,440,436 B` is a **conservative upper-bound sum**, not an actual simultaneous peak.
+- **Native `48 kHz` (`240,000` frames, no `ResamplerTable`):** Raw WAV (`3,840,044 B`) + decoded planar (`3,840,000 B`) + spectra (`7,704,256 B`) + FFT prep scratch (`12,296 B`) = **`15,396,596 B` (`14.6833 MiB`)** conservative sum.
 
 ---
 
@@ -316,9 +323,9 @@ The user formally accepted the DSP-007 design and the following five decisions o
 
 ## 14. Phase-Specific Implementation Authorization Addendum (2026-12-25)
 
-- **Authorized Phase:** **DSP-007a only** (authorized by the user on **2026-12-25**).
-- **Authorized Scope:** `kestrel::detail::RealFft`, `kestrel::detail::TwiddleTable` (`src/dsp_fft.hpp`, `src/dsp_fft.cpp`), `tests/dsp_fft_tests.cpp` (`kestrel_dsp_fft_tests`), and necessary `CMakeLists.txt` registration. `src/audio_analysis.cpp` and `include/kestrel/audio_analysis.hpp` remain untouched.
-- **Unauthorized Phases:** **DSP-007b, DSP-007c, DSP-007d, and DSP-007e remain unauthorized** until separately approved by the user.
+- **Authorized Phases:** **DSP-007a** (merged into `main` at `77223155fef0c9b91a9466b2915ef10fed9498d1`) and **DSP-007b** (authorized by the user on **2026-12-25**).
+- **DSP-007b Authorized Scope:** `ConvolutionIrRegistry`, `RegistryState`, `ReservationToken`, `PreparedImpulseResponse`, `prepare_impulse_response()`, bounded WAV loading with Pass 1/Pass 2 revalidation, off-RT `WindowedSinc32` resampling, `RealFft` partition spectrum preparation, `kestrel_convolution_ir_tests`, and necessary `CMakeLists.txt` registration. `src/audio_analysis.cpp` and `include/kestrel/audio_analysis.hpp` remain untouched.
+- **Unauthorized Phases:** **DSP-007c, DSP-007d, and DSP-007e remain unauthorized** until separately approved by the user.
 - **Accepted Architecture Preserved:** The five accepted DSP-007 architecture decisions in Section 13 remain unchanged.
 
 
