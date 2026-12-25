@@ -334,8 +334,8 @@ Accepted evidence:
 - `TwiddleTable` is exactly 5,120 bytes and is not copy-assignable or move-assignable.
 - `RealFft` implements 1024-point real-to-complex and complex-to-real transforms through the packed 512-point radix-2 FFT, with unnormalized forward and (1/1024)-normalized inverse scaling.
 - The dedicated tests use an independent double-precision direct DFT/IDFT reference, cover impulses, DC, Nyquist, bin-centered and mixed-frequency signals, verify deterministic repeated transforms, and check zero dynamic allocations.
-- Reported maximum normalized DFT error: (2.92572\times10^{-8}).
-- Reported maximum round-trip error: (4.17233\times10^{-7}).
+- Reported maximum normalized DFT error: `2.92572e-08`.
+- Reported maximum round-trip error: `4.17233e-07`.
 - Reported allocation count: zero across 32 repeated forward/inverse iterations.
 - Reported local Release CTest: 23/23 on MSVC, GCC, and Clang.
 - GitHub Actions PR CI run #147 completed successfully.
