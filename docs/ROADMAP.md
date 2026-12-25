@@ -58,7 +58,7 @@
 - [x] DSP-006 IMP-002 — Auxiliary scratch/state allocation, 16 MiB accounting, candidate-state commit, and RT preflight (accepted as part of DSP-006 formal acceptance on 2026-12-25).
 - [x] DSP-006 IMP-003 — Deterministic pre/post-fader send accumulation, auxiliary return DSP, master integration, and aux tail handling (accepted as part of DSP-006 formal acceptance on 2026-12-25; no convolution/reverb or live plan publication).
 - [x] LST-001 — DSP-006 auxiliary sends listening evidence pack (accepted via user-authorized objective signal-quality review on 2026-12-25; GCC/Clang/MSVC and CI verified).
-- Convolution implementation with isolated tests (pending).
+- [x] DSP-007 — Partitioned Convolution Reverb (`B=512`, `N=1024`, `Mono`/`Stereo`/`TrueStereo4`, `32 MiB` IR & state budgets, `162`-config MSVC/GCC/Clang benchmarks, and synthetic listening evidence pack; PR #32/#33/#34/#35 merged, DSP-007e PR pending review & human listening).
 
 ## KSE-007 — Live Windows Host and MIDI
 - WASAPI audio adapter.
