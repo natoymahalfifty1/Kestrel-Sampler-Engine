@@ -882,9 +882,13 @@ PlaybackErrorCode render_active_voices_routed(
     const BusMixerErrorCode plan_err =
         detail::validate_bus_routing_plan_and_state(routing_plan, mixer_state, true);
     if (plan_err != BusMixerErrorCode::None) {
-        return plan_err == BusMixerErrorCode::NonFiniteOutput
-            ? PlaybackErrorCode::NonFiniteOutput
-            : PlaybackErrorCode::InvalidBufferSize;
+        if (plan_err == BusMixerErrorCode::NonFiniteOutput) {
+            return PlaybackErrorCode::NonFiniteOutput;
+        }
+        if (plan_err == BusMixerErrorCode::AuxProcessingUnavailable) {
+            return PlaybackErrorCode::AuxProcessingUnavailable;
+        }
+        return PlaybackErrorCode::InvalidBufferSize;
     }
 
     const bool filter_enabled = filter_config.enabled;
@@ -911,7 +915,7 @@ PlaybackErrorCode render_active_voices_routed(
 
         const std::size_t group_index = snapshot->zone.group_index;
         if (group_index >= routing_plan.group_count ||
-            static_cast<std::size_t>(routing_plan.group_to_bus[group_index]) >= routing_plan.bus_count) {
+            static_cast<std::size_t>(routing_plan.group_to_bus[group_index]) >= routing_plan.source_bus_count) {
             return PlaybackErrorCode::InvalidCursorState;
         }
 
@@ -979,7 +983,7 @@ PlaybackErrorCode render_active_voices_routed(
             std::fill_n(mixer_state.group_right.data() + offset, frame_count, 0.0F);
         }
     }
-    for (std::size_t b = 0U; b < routing_plan.bus_count; ++b) {
+    for (std::size_t b = 0U; b < routing_plan.source_bus_count; ++b) {
         const std::size_t offset = b * mixer_state.block_size;
         std::fill_n(mixer_state.bus_left.data() + offset, frame_count, 0.0F);
         std::fill_n(mixer_state.bus_right.data() + offset, frame_count, 0.0F);

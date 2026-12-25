@@ -53,7 +53,11 @@
 - [x] DSP-003 — Per-voice State-Variable Filter & modulation (merged).
 - [x] DSP-004 — Group/bus routing and per-group/per-bus SVF (merged).
 - [x] DSP-005a — Per-bus and master 4-band Parametric EQ (merged via PR #28).
-- [ ] DSP-005b — Per-bus and master peak-only Dynamics Compressor (implemented; pending independent review & user listening).
+- [x] DSP-005b — Per-bus and master peak-only Dynamics Compressor (merged and accepted via PR #29).
+- [x] DSP-006 IMP-001 — Auxiliary routing API, resolved plan representation, and off-RT validation (accepted as part of DSP-006 formal acceptance on 2026-12-25).
+- [x] DSP-006 IMP-002 — Auxiliary scratch/state allocation, 16 MiB accounting, candidate-state commit, and RT preflight (accepted as part of DSP-006 formal acceptance on 2026-12-25).
+- [x] DSP-006 IMP-003 — Deterministic pre/post-fader send accumulation, auxiliary return DSP, master integration, and aux tail handling (accepted as part of DSP-006 formal acceptance on 2026-12-25; no convolution/reverb or live plan publication).
+- [x] LST-001 — DSP-006 auxiliary sends listening evidence pack (accepted via user-authorized objective signal-quality review on 2026-12-25; GCC/Clang/MSVC and CI verified).
 - Convolution implementation with isolated tests (pending).
 
 ## KSE-007 — Live Windows Host and MIDI

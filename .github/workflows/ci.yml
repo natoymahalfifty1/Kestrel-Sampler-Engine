@@ -25,10 +25,21 @@ jobs:
         env:
           KESTREL_EXTENDED_LISTENING_DIR: ${{ github.workspace }}/golden-artifacts/listening_extended
         run: ./build/kestrel_extended_listening_tests
+      - name: Generate DSP-006 Auxiliary Sends Listening Pack
+        env:
+          KESTREL_DSP006_AUX_LISTENING_DIR: ${{ github.workspace }}/golden-artifacts/listening_dsp006_aux
+        run: ./build/kestrel_dsp006_aux_listening_tests
       - name: Upload Golden Reference Audio Artifact
         uses: actions/upload-artifact@v4
         with:
           name: kse-005-imp-011-golden-audio-${{ github.run_number }}
           path: golden-artifacts/
+          retention-days: 30
+          if-no-files-found: error
+      - name: Upload DSP-006 Auxiliary Sends Listening Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kse-006-dsp-006-aux-listening-${{ github.run_number }}
+          path: golden-artifacts/listening_dsp006_aux/
           retention-days: 30
           if-no-files-found: error
