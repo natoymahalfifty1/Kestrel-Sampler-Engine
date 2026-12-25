@@ -132,7 +132,8 @@ std::vector<float> make_deterministic_signal(const std::size_t len, const std::u
     std::uint32_t rng = seed;
     for (std::size_t i = 0U; i < len; ++i) {
         rng = rng * 1664525U + 1013904223U;
-        const float u = static_cast<float>(static_cast<std::int32_t>(rng >> 8)) / 8388608.0F;
+        const std::int32_t signed_val = static_cast<std::int32_t>(rng) >> 8;
+        const float u = static_cast<float>(signed_val) / 8388608.0F;
         out[i] = 0.35F * u;
     }
     return out;
@@ -177,8 +178,8 @@ void test_direct_reference_and_partition_boundaries() {
         {"short_173_mono", IrChannelLayout::Mono, 173U, 2.0e-5F, 2},
         {"bound_511_stereo", IrChannelLayout::Stereo, 511U, 2.0e-5F, 2},
         {"bound_512_stereo", IrChannelLayout::Stereo, 512U, 2.0e-5F, 2},
-        {"bound_513_truestereo", IrChannelLayout::TrueStereo4, 513U, 3.0e-5F, 2},
-        {"multipart_1800_truestereo", IrChannelLayout::TrueStereo4, 1800U, 1.0e-4F, 2},
+        {"bound_513_truestereo", IrChannelLayout::TrueStereo4, 513U, 2.0e-5F, 2},
+        {"multipart_1800_truestereo", IrChannelLayout::TrueStereo4, 1800U, 2.0e-5F, 2},
     }};
 
     for (const auto& c : cases) {
@@ -389,6 +390,87 @@ void test_silence_reset_tail_and_errors() {
                 "final 1-frame tail block failed");
         require(std::fabs(last_ol[0] - 1.0F) < 1.0e-5F, "frame 512 must emit impulse 1.0F");
         require(state.metadata.remaining_tail_frames == 0U, "tail must be 0 after frame 512");
+    }
+
+    // Complete tail-offset matrix: offsets {0, fc/2, fc-1} x frame_counts {1, 17, 511, 512, 4096}
+    // across L_IR=1 and multi-frame L_IR=700, with arbitrary chunk splits across 512-frame hops.
+    {
+        ConvolutionIrSource multi_src;
+        multi_src.sample_rate = kConvolutionSampleRate;
+        multi_src.channel_count = 1U;
+        multi_src.layout = IrChannelLayout::Mono;
+        const std::size_t multi_len = 700U;
+        multi_src.interleaved_samples.assign(multi_len, 0.0F);
+        multi_src.interleaved_samples[0] = 0.5F;
+        multi_src.interleaved_samples[multi_len - 1U] = 0.75F; // Exact final IR tap
+        const auto multi_prep = prepare_impulse_response(multi_src, reg);
+        require(multi_prep.ok(), "multi_prep failed");
+
+        const std::array<std::size_t, 2> ir_lengths = {1U, multi_len};
+        const std::array<std::size_t, 5> frame_counts = {1U, 17U, 511U, 512U, 4096U};
+        const std::array<std::size_t, 4> drain_splits = {17U, 128U, 511U, 513U};
+
+        for (const std::size_t ir_len : ir_lengths) {
+            const auto& ir_obj = (ir_len == 1U) ? *prep.ir : *multi_prep.ir;
+            AuxConvolverState tail_state;
+            require(allocate_aux_convolver_state(ir_obj, 1.0F, tail_state), "tail alloc failed");
+
+            for (const std::size_t fc : frame_counts) {
+                const std::array<std::size_t, 3> offsets = {0U, fc / 2U, fc - 1U};
+                for (std::size_t oi = 0U; oi < offsets.size(); ++oi) {
+                    const std::size_t offset = offsets[oi];
+                    reset_aux_convolver_state(tail_state);
+
+                    std::vector<float> in_l(fc, 0.0F), in_r(fc, 0.0F), ol(fc, 0.0F), or_s(fc, 0.0F);
+                    in_l[offset] = 1.0F;
+
+                    // Independent timeline expectation:
+                    // Last non-zero input at t_in = offset; last possible non-zero output at
+                    // t_end = offset + B + ir_len - 1. After processing `processed` frames
+                    // [0 .. processed - 1], remaining frames = (processed <= t_end) ? (t_end + 1 - processed) : 0.
+                    const std::uint64_t t_end =
+                        static_cast<std::uint64_t>(offset) +
+                        static_cast<std::uint64_t>(kConvolutionPartitionSize) +
+                        static_cast<std::uint64_t>(ir_len) - 1ULL;
+                    std::uint64_t processed = 0ULL;
+
+                    require(process_aux_convolver_block(ir_obj, tail_state, in_l, in_r, ol, or_s) == ConvolverProcessStatus::Ok,
+                            "tail matrix initial block failed");
+                    processed += static_cast<std::uint64_t>(fc);
+                    const std::uint64_t expected_after_first =
+                        (processed <= t_end) ? (t_end + 1ULL - processed) : 0ULL;
+                    require(tail_state.metadata.remaining_tail_frames == expected_after_first,
+                            "remaining_tail_frames mismatch after initial block");
+
+                    // Drain across arbitrary split chunks crossing 512-frame hop boundaries.
+                    std::size_t split_idx = 0U;
+                    float final_out_sample = (processed > t_end) ? ol[static_cast<std::size_t>(t_end)] : 0.0F;
+                    while (tail_state.metadata.remaining_tail_frames > 0ULL) {
+                        const std::uint64_t rem = tail_state.metadata.remaining_tail_frames;
+                        const std::size_t desired = drain_splits[(split_idx + oi) % drain_splits.size()];
+                        const std::size_t chunk = static_cast<std::size_t>(
+                            std::min<std::uint64_t>(rem, static_cast<std::uint64_t>(desired)));
+                        std::vector<float> zl(chunk, 0.0F), zr(chunk, 0.0F), dl(chunk, 0.0F), dr(chunk, 0.0F);
+                        require(process_aux_convolver_block(ir_obj, tail_state, zl, zr, dl, dr) == ConvolverProcessStatus::Ok,
+                                "tail matrix drain failed");
+                        processed += static_cast<std::uint64_t>(chunk);
+                        const std::uint64_t expected_rem =
+                            (processed <= t_end) ? (t_end + 1ULL - processed) : 0ULL;
+                        require(tail_state.metadata.remaining_tail_frames == expected_rem,
+                                "remaining_tail_frames mismatch during drain");
+                        if (expected_rem == 0ULL) {
+                            final_out_sample = dl[chunk - 1U];
+                        }
+                        ++split_idx;
+                    }
+                    const float expected_final = (ir_len == 1U) ? 1.0F : 0.75F;
+                    const std::uint64_t expected_total = std::max<std::uint64_t>(static_cast<std::uint64_t>(fc), t_end + 1ULL);
+                    require(processed == expected_total, "total processed frames mismatch");
+                    require(std::fabs(final_out_sample - expected_final) < 1.0e-5F,
+                            "exact final output frame must contain final IR tap");
+                }
+            }
+        }
     }
 
     // Non-finite input & invalid state rejection

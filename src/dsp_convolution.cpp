@@ -56,10 +56,12 @@ static_assert(
         if (!std::isfinite(xr) || !std::isfinite(xi)) {
             return false;
         }
-        const float pr = (xr * hr) - (xi * hi);
-        const float pi = (xr * hi) + (xi * hr);
-        const float ar = accum_re[b] + pr;
-        const float ai = accum_im[b] + pi;
+        const double pr = (static_cast<double>(xr) * static_cast<double>(hr)) -
+                          (static_cast<double>(xi) * static_cast<double>(hi));
+        const double pi = (static_cast<double>(xr) * static_cast<double>(hi)) +
+                          (static_cast<double>(xi) * static_cast<double>(hr));
+        const float ar = static_cast<float>(static_cast<double>(accum_re[b]) + pr);
+        const float ai = static_cast<float>(static_cast<double>(accum_im[b]) + pi);
         if (!std::isfinite(ar) || !std::isfinite(ai)) {
             return false;
         }
