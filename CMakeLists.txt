@@ -20,6 +20,7 @@ add_library(kestrel_core
     src/filter_svf.cpp
     src/instrument_manifest.cpp
     src/json_parser.cpp
+    src/live_session_controller.cpp
     src/midi_file.cpp
     src/midi_scheduler.cpp
     src/offline_renderer.cpp
@@ -44,6 +45,31 @@ if(MSVC)
     target_compile_options(kestrel_core PRIVATE /W4 /WX /permissive-)
 else()
     target_compile_options(kestrel_core PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+
+if(WIN32)
+    add_library(kestrel_platform_windows
+        src/platform_windows/wasapi_audio_device.cpp
+        src/platform_windows/winmm_midi_device.cpp
+    )
+    target_include_directories(kestrel_platform_windows
+        PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    )
+    target_link_libraries(kestrel_platform_windows
+        PUBLIC
+            kestrel_core
+        PRIVATE
+            ole32
+            avrt
+            winmm
+    )
+    target_compile_features(kestrel_platform_windows PUBLIC cxx_std_20)
+    if(MSVC)
+        target_compile_options(kestrel_platform_windows PRIVATE /W4 /WX /permissive-)
+    else()
+        target_compile_options(kestrel_platform_windows PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
 endif()
 
 if(KESTREL_BUILD_TESTS)
@@ -403,4 +429,30 @@ if(KESTREL_BUILD_TESTS)
         target_compile_options(kestrel_sampler_session_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
     add_test(NAME kestrel_sampler_session_tests COMMAND kestrel_sampler_session_tests)
+
+    add_executable(kestrel_live_session_controller_tests
+        tests/live_session_controller_tests.cpp
+    )
+    target_link_libraries(kestrel_live_session_controller_tests PRIVATE kestrel_core)
+    target_compile_features(kestrel_live_session_controller_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(kestrel_live_session_controller_tests PRIVATE /W4 /WX /permissive-)
+    else()
+        target_compile_options(kestrel_live_session_controller_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME kestrel_live_session_controller_tests COMMAND kestrel_live_session_controller_tests)
+
+    if(WIN32)
+        add_executable(kestrel_platform_windows_tests
+            tests/platform_windows_tests.cpp
+        )
+        target_link_libraries(kestrel_platform_windows_tests PRIVATE kestrel_platform_windows)
+        target_compile_features(kestrel_platform_windows_tests PRIVATE cxx_std_20)
+        if(MSVC)
+            target_compile_options(kestrel_platform_windows_tests PRIVATE /W4 /WX /permissive-)
+        else()
+            target_compile_options(kestrel_platform_windows_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        endif()
+        add_test(NAME kestrel_platform_windows_tests COMMAND kestrel_platform_windows_tests)
+    endif()
 endif()
