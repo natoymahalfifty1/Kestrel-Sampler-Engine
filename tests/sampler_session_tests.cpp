@@ -9,6 +9,7 @@
 #include "kestrel/sample_cursor.hpp"
 #include "kestrel/spsc_ring_buffer.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <cmath>
@@ -22,6 +23,7 @@
 #include <memory>
 #include <new>
 #include <stdexcept>
+#include <span>
 #include <string>
 #include <vector>
 
