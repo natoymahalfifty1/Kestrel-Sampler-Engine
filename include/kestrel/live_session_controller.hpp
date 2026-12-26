@@ -26,6 +26,7 @@ enum class LiveControllerErrorCode : std::uint8_t {
 struct LiveControllerError final {
     LiveControllerErrorCode code{LiveControllerErrorCode::None};
     std::string message;
+    std::int32_t platform_code{0};
 
     [[nodiscard]] bool ok() const noexcept {
         return code == LiveControllerErrorCode::None;

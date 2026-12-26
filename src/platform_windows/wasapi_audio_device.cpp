@@ -15,8 +15,11 @@
 #include <functiondiscoverykeys_devpkey.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
+#include <iomanip>
 #include <new>
+#include <sstream>
 
 namespace kestrel::platform_windows {
 
@@ -33,6 +36,35 @@ namespace {
     std::string out(static_cast<std::size_t>(needed - 1), '\0');
     (void)WideCharToMultiByte(CP_UTF8, 0, wstr, -1, out.data(), needed, nullptr, nullptr);
     return out;
+}
+
+[[nodiscard]] std::string format_hresult_hex(const std::int32_t hr) {
+    std::ostringstream oss;
+    oss << "0x" << std::hex << std::uppercase << std::setw(8) << std::setfill('0')
+        << static_cast<std::uint32_t>(hr);
+    return oss.str();
+}
+
+[[nodiscard]] std::string format_waveformat_summary(const WAVEFORMATEX* const fmt) {
+    if (fmt == nullptr) {
+        return "<null>";
+    }
+    std::ostringstream oss;
+    oss << fmt->nSamplesPerSec << "Hz " << fmt->nChannels << "ch "
+        << fmt->wBitsPerSample << "bit tag=0x"
+        << std::hex << fmt->wFormatTag << std::dec;
+    if (fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
+        fmt->cbSize >= (sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX))) {
+        const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(fmt);
+        if (IsEqualGUID(ext->SubFormat, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT)) {
+            oss << " subformat=IEEE_FLOAT";
+        } else if (IsEqualGUID(ext->SubFormat, KSDATAFORMAT_SUBTYPE_PCM)) {
+            oss << " subformat=PCM";
+        } else {
+            oss << " subformat=OTHER";
+        }
+    }
+    return oss.str();
 }
 
 [[nodiscard]] std::wstring utf8_to_wide(const std::string& str) {
@@ -208,6 +240,7 @@ public:
         std::uint32_t& out_buffer_frames) override {
         release_client_and_events();
         out_buffer_frames = 0U;
+        last_open_detail_.clear();
 
         HRESULT hr = CoCreateInstance(
             __uuidof(MMDeviceEnumerator),
@@ -216,7 +249,10 @@ public:
             __uuidof(IMMDeviceEnumerator),
             reinterpret_cast<void**>(&enumerator_));
         if (FAILED(hr) || enumerator_ == nullptr) {
-            return static_cast<std::int32_t>(hr);
+            const std::int32_t err_hr = static_cast<std::int32_t>(FAILED(hr) ? hr : E_FAIL);
+            last_open_detail_ = "WASAPI stage=CoCreateInstance(MMDeviceEnumerator) failed (hr=" +
+                format_hresult_hex(err_hr) + ")";
+            return err_hr;
         }
 
         if (notification_sink != nullptr) {
@@ -226,6 +262,7 @@ public:
             }
         }
 
+        const char* ep_stage = device_id.empty() ? "GetDefaultAudioEndpoint" : "GetDevice";
         if (device_id.empty()) {
             hr = enumerator_->GetDefaultAudioEndpoint(eRender, eConsole, &device_);
         } else {
@@ -233,8 +270,11 @@ public:
             hr = enumerator_->GetDevice(wide_id.c_str(), &device_);
         }
         if (FAILED(hr) || device_ == nullptr) {
+            const std::int32_t err_hr = static_cast<std::int32_t>(FAILED(hr) ? hr : E_FAIL);
+            last_open_detail_ = std::string("WASAPI stage=") + ep_stage +
+                " failed (hr=" + format_hresult_hex(err_hr) + ")";
             release_client_and_events();
-            return static_cast<std::int32_t>(hr);
+            return err_hr;
         }
 
         hr = device_->Activate(
@@ -243,20 +283,27 @@ public:
             nullptr,
             reinterpret_cast<void**>(&audio_client_));
         if (FAILED(hr) || audio_client_ == nullptr) {
+            const std::int32_t err_hr = static_cast<std::int32_t>(FAILED(hr) ? hr : E_FAIL);
+            last_open_detail_ = "WASAPI stage=Activate(IAudioClient) failed (hr=" +
+                format_hresult_hex(err_hr) + ")";
             release_client_and_events();
-            return static_cast<std::int32_t>(hr);
+            return err_hr;
         }
 
         // Inspect Windows Audio Engine shared mix format and free with CoTaskMemFree.
         WAVEFORMATEX* mix_format = nullptr;
         hr = audio_client_->GetMixFormat(&mix_format);
         if (FAILED(hr) || mix_format == nullptr) {
+            const std::int32_t err_hr = static_cast<std::int32_t>(FAILED(hr) ? hr : E_FAIL);
             if (mix_format != nullptr) {
                 CoTaskMemFree(mix_format);
             }
+            last_open_detail_ = "WASAPI stage=GetMixFormat failed (hr=" +
+                format_hresult_hex(err_hr) + ")";
             release_client_and_events();
-            return static_cast<std::int32_t>(hr);
+            return err_hr;
         }
+        const std::string mix_fmt_desc = format_waveformat_summary(mix_format);
         CoTaskMemFree(mix_format);
 
         // Construct Kestrel core engine format: 48 kHz Float32 Stereo WAVE_FORMAT_EXTENSIBLE.
@@ -271,18 +318,27 @@ public:
         fmt48k.Samples.wValidBitsPerSample = 32;
         fmt48k.dwChannelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
         fmt48k.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+        const std::string req_fmt_desc = format_waveformat_summary(&fmt48k.Format);
 
         struct RealFormatNegotiationOps final : public IWasapiFormatNegotiationOps {
             IAudioClient* client{nullptr};
             const WAVEFORMATEX* fmt{nullptr};
+            std::int32_t support_hr{kHresultOk};
+            std::string closest_desc{"<none>"};
+            bool init_called{false};
+            std::int32_t init_hr{kHresultOk};
             RealFormatNegotiationOps(IAudioClient* const c, const WAVEFORMATEX* const f) noexcept
                 : client(c), fmt(f) {}
             std::int32_t is_format_supported_shared(void** out_closest_match) noexcept override {
                 WAVEFORMATEX* closest = nullptr;
                 const HRESULT res = client->IsFormatSupported(
                     AUDCLNT_SHAREMODE_SHARED, fmt, &closest);
+                support_hr = static_cast<std::int32_t>(res);
+                if (closest != nullptr) {
+                    closest_desc = format_waveformat_summary(closest);
+                }
                 *out_closest_match = static_cast<void*>(closest);
-                return static_cast<std::int32_t>(res);
+                return support_hr;
             }
             void co_task_mem_free(void* const ptr) noexcept override {
                 if (ptr != nullptr) {
@@ -290,22 +346,37 @@ public:
                 }
             }
             std::int32_t initialize_shared_48k_event_client() noexcept override {
+                init_called = true;
                 const DWORD stream_flags =
                     AUDCLNT_STREAMFLAGS_EVENTCALLBACK |
                     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
                     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-                return static_cast<std::int32_t>(client->Initialize(
+                init_hr = static_cast<std::int32_t>(client->Initialize(
                     AUDCLNT_SHAREMODE_SHARED,
                     stream_flags,
                     0,
                     0,
                     fmt,
                     nullptr));
+                return init_hr;
             }
         } neg_ops{audio_client_, &fmt48k.Format};
 
         const std::int32_t neg_hr = negotiate_and_initialize_48k_shared(neg_ops);
         if (neg_hr != kHresultOk) {
+            if (!neg_ops.init_called) {
+                last_open_detail_ =
+                    "WASAPI stage=IsFormatSupported(SHARED) rejected requested=[" + req_fmt_desc +
+                    "] (is_format_supported_hr=" + format_hresult_hex(neg_ops.support_hr) +
+                    ", returned_hr=" + format_hresult_hex(neg_hr) +
+                    ", mix_format=[" + mix_fmt_desc +
+                    "], closest_match=[" + neg_ops.closest_desc + "])";
+            } else {
+                last_open_detail_ =
+                    "WASAPI stage=Initialize(SHARED, EVENTCALLBACK|AUTOCONVERTPCM|SRC_DEFAULT_QUALITY) failed for requested=[" +
+                    req_fmt_desc + "] (hr=" + format_hresult_hex(neg_ops.init_hr) +
+                    ", mix_format=[" + mix_fmt_desc + "])";
+            }
             release_client_and_events();
             return neg_hr;
         }
@@ -313,34 +384,50 @@ public:
         UINT32 buf_frames = 0U;
         hr = audio_client_->GetBufferSize(&buf_frames);
         if (FAILED(hr) || buf_frames == 0U) {
+            const std::int32_t err_hr = static_cast<std::int32_t>(FAILED(hr) ? hr : E_FAIL);
+            last_open_detail_ = "WASAPI stage=GetBufferSize failed (hr=" +
+                format_hresult_hex(err_hr) + ")";
             release_client_and_events();
-            return static_cast<std::int32_t>(FAILED(hr) ? hr : E_FAIL);
+            return err_hr;
         }
 
         audio_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (audio_event_ == nullptr || stop_event_ == nullptr) {
             const DWORD last_err = GetLastError();
+            const std::int32_t err_hr = static_cast<std::int32_t>(HRESULT_FROM_WIN32(last_err));
+            last_open_detail_ = "WASAPI stage=CreateEventW failed (hr=" +
+                format_hresult_hex(err_hr) + ")";
             release_client_and_events();
-            return static_cast<std::int32_t>(HRESULT_FROM_WIN32(last_err));
+            return err_hr;
         }
 
         hr = audio_client_->SetEventHandle(audio_event_);
         if (FAILED(hr)) {
+            const std::int32_t err_hr = static_cast<std::int32_t>(hr);
+            last_open_detail_ = "WASAPI stage=SetEventHandle failed (hr=" +
+                format_hresult_hex(err_hr) + ")";
             release_client_and_events();
-            return static_cast<std::int32_t>(hr);
+            return err_hr;
         }
 
         hr = audio_client_->GetService(
             __uuidof(IAudioRenderClient),
             reinterpret_cast<void**>(&render_client_));
         if (FAILED(hr) || render_client_ == nullptr) {
+            const std::int32_t err_hr = static_cast<std::int32_t>(FAILED(hr) ? hr : E_FAIL);
+            last_open_detail_ = "WASAPI stage=GetService(IAudioRenderClient) failed (hr=" +
+                format_hresult_hex(err_hr) + ")";
             release_client_and_events();
-            return static_cast<std::int32_t>(hr);
+            return err_hr;
         }
 
         out_buffer_frames = static_cast<std::uint32_t>(buf_frames);
         return kHresultOk;
+    }
+
+    std::string last_open_failure_detail() const override {
+        return last_open_detail_;
     }
 
     std::int32_t get_current_padding(std::uint32_t& out_padding) noexcept override {
@@ -481,6 +568,7 @@ private:
     IAudioRenderClient* render_client_{nullptr};
     HANDLE audio_event_{nullptr};
     HANDLE stop_event_{nullptr};
+    std::string last_open_detail_;
 };
 
 } // namespace
@@ -553,19 +641,24 @@ AudioDeviceError WasapiAudioDevice::open(
         return AudioDeviceError{
             AudioDeviceErrorCode::InitializationFailed,
             com_hr,
-            "CoInitializeEx(COINIT_MULTITHREADED) failed"};
+            "WASAPI stage=CoInitializeEx(COINIT_MULTITHREADED) failed (hr=" +
+                format_hresult_hex(com_hr) + ")"};
     }
 
     std::uint32_t negotiated_frames = 0U;
     const std::int32_t open_hr =
         backend_->open_shared_event_client(config.audio_device_id, this, negotiated_frames);
     if (open_hr != kHresultOk || negotiated_frames == 0U) {
+        const std::string detail = backend_->last_open_failure_detail();
         close();
         const AudioDeviceErrorCode code =
             (open_hr == static_cast<std::int32_t>(AUDCLNT_E_UNSUPPORTED_FORMAT))
                 ? AudioDeviceErrorCode::UnsupportedFormat
                 : AudioDeviceErrorCode::InitializationFailed;
-        return AudioDeviceError{code, open_hr, "WASAPI shared-mode initialization failed"};
+        const std::string msg = !detail.empty()
+            ? detail
+            : ("WASAPI shared-mode initialization failed (hr=" + format_hresult_hex(open_hr) + ")");
+        return AudioDeviceError{code, open_hr, msg};
     }
 
     try {
@@ -589,6 +682,17 @@ AudioDeviceError WasapiAudioDevice::open(
     last_platform_error_.store(0, std::memory_order_relaxed);
     device_invalidated_.store(false, std::memory_order_relaxed);
     default_device_changed_.store(false, std::memory_order_relaxed);
+    timing_sample_count_.store(0U, std::memory_order_relaxed);
+    timing_last_ns_.store(0U, std::memory_order_relaxed);
+    timing_min_ns_.store(std::numeric_limits<std::uint64_t>::max(), std::memory_order_relaxed);
+    timing_max_ns_.store(0U, std::memory_order_relaxed);
+    timing_total_ns_.store(0U, std::memory_order_relaxed);
+    timing_last_estimated_packet_duration_ns_.store(0U, std::memory_order_relaxed);
+    timing_over_budget_count_.store(0U, std::memory_order_relaxed);
+    timing_wait_timeout_count_.store(0U, std::memory_order_relaxed);
+    for (auto& b : timing_histogram_) {
+        b.store(0U, std::memory_order_relaxed);
+    }
     return AudioDeviceError{};
 }
 
@@ -679,14 +783,14 @@ AudioDeviceError WasapiAudioDevice::start() {
     }
 
     const std::int32_t start_hr = backend_->start_client();
-    if (start_hr != kHresultOk) {
+    if (start_hr < 0) {
         record_platform_error(start_hr);
         activate_aborted_.store(true, std::memory_order_release);
         (void)stop_and_quiesce();
         return AudioDeviceError{
             AudioDeviceErrorCode::InitializationFailed,
             start_hr,
-            "IAudioClient::Start() failed"};
+            "IAudioClient::Start() failed (hr=" + format_hresult_hex(start_hr) + ")"};
     }
 
     activate_granted_.store(true, std::memory_order_release);
@@ -732,11 +836,11 @@ bool WasapiAudioDevice::stop_and_quiesce() noexcept {
     std::int32_t stop_hr = kHresultOk;
     if (backend_) {
         stop_hr = backend_->stop_client();
-        if (stop_hr != kHresultOk) {
+        if (stop_hr < 0) {
             record_platform_error(stop_hr);
         }
     }
-    return thread_quiesced && (stop_hr == kHresultOk);
+    return thread_quiesced && (stop_hr >= 0);
 }
 
 void WasapiAudioDevice::close() noexcept {
@@ -772,7 +876,7 @@ AudioOutputTelemetry WasapiAudioDevice::telemetry_snapshot() const noexcept {
     AudioOutputTelemetry t;
     t.callback_count = callback_count_.load(std::memory_order_relaxed);
     t.rendered_frames = rendered_frames_.load(std::memory_order_relaxed);
-    t.audio_underrun_count = audio_underrun_count_.load(std::memory_order_relaxed);
+    t.buffer_too_large_count = buffer_too_large_count_.load(std::memory_order_relaxed);
     t.deadline_miss_count = deadline_miss_count_.load(std::memory_order_relaxed);
     t.device_notification_count = device_notification_count_.load(std::memory_order_relaxed);
     t.mmcss_status = static_cast<MmcssStatus>(mmcss_status_.load(std::memory_order_acquire));
@@ -782,6 +886,25 @@ AudioOutputTelemetry WasapiAudioDevice::telemetry_snapshot() const noexcept {
     t.device_invalidated = device_invalidated_.load(std::memory_order_acquire);
     t.default_device_changed = default_device_changed_.load(std::memory_order_acquire);
     return t;
+}
+
+WasapiCallbackTimingTelemetry WasapiAudioDevice::timing_telemetry_snapshot() const noexcept {
+    WasapiCallbackTimingTelemetry tt;
+    tt.sample_count = timing_sample_count_.load(std::memory_order_relaxed);
+    tt.last_duration_ns = timing_last_ns_.load(std::memory_order_relaxed);
+    const std::uint64_t raw_min = timing_min_ns_.load(std::memory_order_relaxed);
+    tt.min_duration_ns = (tt.sample_count == 0U || raw_min == std::numeric_limits<std::uint64_t>::max())
+        ? 0U
+        : raw_min;
+    tt.max_duration_ns = timing_max_ns_.load(std::memory_order_relaxed);
+    tt.total_duration_ns = timing_total_ns_.load(std::memory_order_relaxed);
+    tt.last_estimated_packet_duration_ns = timing_last_estimated_packet_duration_ns_.load(std::memory_order_relaxed);
+    tt.over_estimated_packet_budget_count = timing_over_budget_count_.load(std::memory_order_relaxed);
+    tt.wait_timeout_count = timing_wait_timeout_count_.load(std::memory_order_relaxed);
+    for (std::size_t i = 0U; i < tt.histogram_buckets.size(); ++i) {
+        tt.histogram_buckets[i] = timing_histogram_[i].load(std::memory_order_relaxed);
+    }
+    return tt;
 }
 
 void WasapiAudioDevice::on_default_device_changed() noexcept {
@@ -882,7 +1005,7 @@ void WasapiAudioDevice::audio_thread_main() noexcept {
             break;
         }
         if (wait_res == WasapiEventWaitResult::Timeout) {
-            deadline_miss_count_.fetch_add(1U, std::memory_order_relaxed);
+            timing_wait_timeout_count_.fetch_add(1U, std::memory_order_relaxed);
             continue;
         }
         if (wait_res == WasapiEventWaitResult::Failed) {
@@ -893,6 +1016,8 @@ void WasapiAudioDevice::audio_thread_main() noexcept {
         if (stop_requested_.load(std::memory_order_acquire)) {
             break;
         }
+
+        const auto cb_start = std::chrono::steady_clock::now();
 
         std::uint32_t padding = 0U;
         const std::int32_t pad_hr = backend_->get_current_padding(padding);
@@ -909,7 +1034,7 @@ void WasapiAudioDevice::audio_thread_main() noexcept {
         float* interleaved = nullptr;
         const std::int32_t gb_hr = backend_->get_buffer(available, interleaved);
         if (gb_hr == kHresultAudclntEBufferTooLarge) {
-            audio_underrun_count_.fetch_add(1U, std::memory_order_relaxed);
+            buffer_too_large_count_.fetch_add(1U, std::memory_order_relaxed);
             continue;
         }
         if (gb_hr != kHresultOk || interleaved == nullptr) {
@@ -944,6 +1069,45 @@ void WasapiAudioDevice::audio_thread_main() noexcept {
             record_platform_error(rb_hr);
             break;
         }
+
+        const auto cb_end = std::chrono::steady_clock::now();
+        const std::uint64_t cb_ns = static_cast<std::uint64_t>(
+            std::max<std::int64_t>(
+                0,
+                std::chrono::duration_cast<std::chrono::nanoseconds>(cb_end - cb_start).count()));
+        const std::uint64_t packet_duration_ns =
+            (static_cast<std::uint64_t>(available) * 1000000000ULL) / 48000ULL;
+
+        timing_last_estimated_packet_duration_ns_.store(packet_duration_ns, std::memory_order_relaxed);
+        timing_last_ns_.store(cb_ns, std::memory_order_relaxed);
+        timing_total_ns_.fetch_add(cb_ns, std::memory_order_relaxed);
+        timing_sample_count_.fetch_add(1U, std::memory_order_relaxed);
+        if (packet_duration_ns > 0U && cb_ns > packet_duration_ns) {
+            timing_over_budget_count_.fetch_add(1U, std::memory_order_relaxed);
+        }
+        {
+            std::uint64_t prev_min = timing_min_ns_.load(std::memory_order_relaxed);
+            while (cb_ns < prev_min &&
+                   !timing_min_ns_.compare_exchange_weak(
+                       prev_min, cb_ns, std::memory_order_relaxed)) {}
+            std::uint64_t prev_max = timing_max_ns_.load(std::memory_order_relaxed);
+            while (cb_ns > prev_max &&
+                   !timing_max_ns_.compare_exchange_weak(
+                       prev_max, cb_ns, std::memory_order_relaxed)) {}
+        }
+        std::size_t bucket = 5U;
+        if (cb_ns < 250000ULL) {
+            bucket = 0U;
+        } else if (cb_ns < 500000ULL) {
+            bucket = 1U;
+        } else if (cb_ns < 1000000ULL) {
+            bucket = 2U;
+        } else if (cb_ns < 2000000ULL) {
+            bucket = 3U;
+        } else if (cb_ns < 5000000ULL) {
+            bucket = 4U;
+        }
+        timing_histogram_[bucket].fetch_add(1U, std::memory_order_relaxed);
 
         callback_count_.fetch_add(1U, std::memory_order_relaxed);
         rendered_frames_.fetch_add(available, std::memory_order_relaxed);

@@ -52,7 +52,7 @@ struct LiveHostConfig final {
 struct AudioOutputTelemetry final {
     std::uint64_t callback_count{0U};
     std::uint64_t rendered_frames{0U};
-    std::uint64_t audio_underrun_count{0U};
+    std::uint64_t buffer_too_large_count{0U};
     std::uint64_t deadline_miss_count{0U};
     std::uint64_t device_notification_count{0U};
     MmcssStatus mmcss_status{MmcssStatus::NotAttempted};
