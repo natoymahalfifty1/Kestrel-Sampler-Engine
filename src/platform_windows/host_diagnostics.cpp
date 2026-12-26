@@ -487,7 +487,7 @@ std::string format_diagnostics_csv_row(const HostDiagnosticsSnapshot& snap) {
         << snap.timing.total_duration_ns << ","
         << snap.timing.last_estimated_packet_duration_ns << ","
         << snap.timing.over_estimated_packet_budget_count << ","
-        << snap.audio.audio_underrun_count << ","
+        << snap.audio.buffer_too_large_count << ","
         << snap.timing.wait_timeout_count << ","
         << snap.audio.deadline_miss_count << ","
         << snap.audio.device_notification_count << ","

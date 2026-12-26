@@ -84,7 +84,7 @@ jobs:
         run: |
           set -euo pipefail
           while IFS= read -r header; do
-            printf '#include "%s"\\nint main() { return 0; }\\n' "${header#include/}" > /tmp/kse_header_check.cpp
+            printf '#include "%s"\nint main() { return 0; }\n' "${header#include/}" > /tmp/kse_header_check.cpp
             "$CXX" -std=c++20 -Wall -Wextra -Wpedantic -Werror -I include -fsyntax-only /tmp/kse_header_check.cpp
           done < <(find include/kestrel -type f -name '*.hpp' | sort)
 
