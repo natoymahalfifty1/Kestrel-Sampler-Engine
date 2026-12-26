@@ -70,8 +70,10 @@ class RealWinMmBackend final : public IWinMmBackend {
 public:
     ~RealWinMmBackend() override {
         if (stop_reset_close_port() != 0U && context_) {
-            context_->dispatch_enabled.store(false, std::memory_order_release);
             context_->enqueues_enabled.store(false, std::memory_order_release);
+            context_->admission_state.fetch_or(
+                WinMmCallbackContext::kAdmissionClosedBit,
+                std::memory_order_acq_rel);
             retain_unquiesced_context(std::move(context_));
         }
     }
@@ -183,15 +185,50 @@ private:
     std::shared_ptr<WinMmCallbackContext> context_;
 };
 
-struct DispatchActiveGuard final {
-    std::atomic<std::uint32_t>& counter;
-    explicit DispatchActiveGuard(std::atomic<std::uint32_t>& c) noexcept
-        : counter(c) {
-        counter.fetch_add(1U, std::memory_order_acq_rel);
+class AdmittedCallbackGuard final {
+public:
+    explicit AdmittedCallbackGuard(WinMmCallbackContext* const ctx) noexcept
+        : ctx_(try_admit(ctx)) {}
+
+    ~AdmittedCallbackGuard() noexcept {
+        if (ctx_ != nullptr) {
+            ctx_->admission_state.fetch_sub(1ULL, std::memory_order_release);
+        }
     }
-    ~DispatchActiveGuard() noexcept {
-        counter.fetch_sub(1U, std::memory_order_acq_rel);
+
+    AdmittedCallbackGuard(const AdmittedCallbackGuard&) = delete;
+    AdmittedCallbackGuard& operator=(const AdmittedCallbackGuard&) = delete;
+
+    [[nodiscard]] bool admitted() const noexcept {
+        return ctx_ != nullptr;
     }
+
+private:
+    [[nodiscard]] static WinMmCallbackContext* try_admit(WinMmCallbackContext* const ctx) noexcept {
+        if (ctx == nullptr) {
+            return nullptr;
+        }
+        std::uint64_t expected = ctx->admission_state.load(std::memory_order_acquire);
+        for (;;) {
+            if ((expected & WinMmCallbackContext::kAdmissionClosedBit) != 0ULL) {
+                return nullptr;
+            }
+            const std::uint64_t count = expected & WinMmCallbackContext::kAdmittedCountMask;
+            if (count >= WinMmCallbackContext::kMaxAdmittedCallbacks) {
+                return nullptr;
+            }
+            const std::uint64_t desired = expected + 1ULL;
+            if (ctx->admission_state.compare_exchange_weak(
+                    expected,
+                    desired,
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                return ctx;
+            }
+        }
+    }
+
+    WinMmCallbackContext* ctx_{nullptr};
 };
 
 } // namespace
@@ -201,11 +238,13 @@ void dispatch_winmm_callback(
     const std::uint32_t msg,
     const std::uintptr_t dwParam1,
     const std::uintptr_t dwParam2) noexcept {
-    if (ctx == nullptr) {
+    AdmittedCallbackGuard guard(ctx);
+    if (!guard.admitted()) {
+        if (ctx != nullptr && msg == kMimClose) {
+            ctx->device_closed_seen.store(true, std::memory_order_release);
+        }
         return;
     }
-
-    DispatchActiveGuard guard(ctx->active_dispatches);
 
     if (ctx->on_before_dispatch != nullptr) {
         ctx->on_before_dispatch(ctx->hook_user_data);
@@ -213,10 +252,6 @@ void dispatch_winmm_callback(
 
     if (msg == kMimClose) {
         ctx->device_closed_seen.store(true, std::memory_order_release);
-    }
-
-    if (!ctx->dispatch_enabled.load(std::memory_order_acquire)) {
-        return;
     }
 
     ctx->on_winmm_message(msg, dwParam1, dwParam2);
@@ -230,8 +265,10 @@ WinMmMidiInputDevice::WinMmMidiInputDevice(std::unique_ptr<IWinMmBackend> backen
 
 WinMmMidiInputDevice::~WinMmMidiInputDevice() {
     if (!stop_and_quiesce() && ctx_) {
-        ctx_->dispatch_enabled.store(false, std::memory_order_release);
         ctx_->enqueues_enabled.store(false, std::memory_order_release);
+        ctx_->admission_state.fetch_or(
+            WinMmCallbackContext::kAdmissionClosedBit,
+            std::memory_order_acq_rel);
         retain_unquiesced_context(std::move(ctx_));
     }
 }
@@ -278,7 +315,7 @@ MidiDeviceError WinMmMidiInputDevice::open(
     }
 
     auto new_ctx = std::make_shared<WinMmCallbackContext>();
-    new_ctx->dispatch_enabled.store(true, std::memory_order_release);
+    new_ctx->admission_state.store(0ULL, std::memory_order_release);
     new_ctx->enqueues_enabled.store(false, std::memory_order_release);
     new_ctx->queue = &event_queue;
 
@@ -286,7 +323,9 @@ MidiDeviceError WinMmMidiInputDevice::open(
 
     const std::uint32_t res = backend_->open_port(target_index, new_ctx);
     if (res != 0U) {
-        new_ctx->dispatch_enabled.store(false, std::memory_order_release);
+        new_ctx->admission_state.fetch_or(
+            WinMmCallbackContext::kAdmissionClosedBit,
+            std::memory_order_acq_rel);
         new_ctx->enqueues_enabled.store(false, std::memory_order_release);
         new_ctx->queue = nullptr;
         queue_ = nullptr;
@@ -304,11 +343,13 @@ MidiDeviceError WinMmMidiInputDevice::open(
 }
 
 MidiDeviceError WinMmMidiInputDevice::start() {
-    if (!is_open_ || !backend_ || !ctx_ || queue_ == nullptr) {
+    if (!is_open_ || !backend_ || !ctx_ || queue_ == nullptr ||
+        (ctx_->admission_state.load(std::memory_order_acquire) &
+         WinMmCallbackContext::kAdmissionClosedBit) != 0ULL) {
         return MidiDeviceError{
             MidiDeviceErrorCode::InvalidConfig,
             0U,
-            "WinMmMidiInputDevice must be opened before start()"};
+            "WinMmMidiInputDevice must be opened with open admission before start()"};
     }
 
     ctx_->qpc_freq = backend_->query_qpc_frequency();
@@ -324,7 +365,6 @@ MidiDeviceError WinMmMidiInputDevice::start() {
     ctx_->last_target_frame.store(ctx_->last_port_frame, std::memory_order_relaxed);
     ctx_->queue = queue_;
 
-    ctx_->dispatch_enabled.store(true, std::memory_order_release);
     producer_quiesced_.store(false, std::memory_order_release);
 
     const std::uint32_t res = backend_->start_port();
@@ -343,10 +383,20 @@ MidiDeviceError WinMmMidiInputDevice::start() {
 }
 
 bool WinMmMidiInputDevice::stop_and_quiesce() noexcept {
-    // 1. Disable new MIDI event enqueues and new callback dispatches.
+    // 1. Disable event enqueues and atomically close callback admission (never reopened).
     if (ctx_) {
         ctx_->enqueues_enabled.store(false, std::memory_order_release);
-        ctx_->dispatch_enabled.store(false, std::memory_order_release);
+        std::uint64_t expected = ctx_->admission_state.load(std::memory_order_acquire);
+        while ((expected & WinMmCallbackContext::kAdmissionClosedBit) == 0ULL) {
+            const std::uint64_t desired = expected | WinMmCallbackContext::kAdmissionClosedBit;
+            if (ctx_->admission_state.compare_exchange_weak(
+                    expected,
+                    desired,
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                break;
+            }
+        }
     }
 
     // 2. Stop, reset, and close the WinMM input device off the callback thread.
@@ -355,19 +405,15 @@ bool WinMmMidiInputDevice::stop_and_quiesce() noexcept {
         close_res = backend_->stop_reset_close_port();
     }
     is_running_ = false;
-    if (close_res == 0U) {
-        is_open_ = false;
-    }
+    is_open_ = false;
 
-    // 3. Wait for all active callbacks to complete (bounded).
-    // Note: MIM_CLOSE is recorded as telemetry when observed, but is not forced
-    // as a teardown gate because WinMM does not guarantee cross-thread prologue
-    // exclusion solely via MIM_CLOSE.
+    // 3. Wait (bounded) until every callback admitted before closure has exited.
     if (ctx_) {
         const auto deadline =
             std::chrono::steady_clock::now() +
             std::chrono::milliseconds(quiesce_timeout_ms_);
-        while (ctx_->active_dispatches.load(std::memory_order_acquire) != 0U) {
+        while ((ctx_->admission_state.load(std::memory_order_acquire) &
+                WinMmCallbackContext::kAdmittedCountMask) != 0ULL) {
             if (std::chrono::steady_clock::now() >= deadline) {
                 producer_quiesced_.store(false, std::memory_order_release);
                 return false;
@@ -376,7 +422,7 @@ bool WinMmMidiInputDevice::stop_and_quiesce() noexcept {
         }
     }
 
-    // 4. Never report quiesced if midiInStop/Reset/Close failed.
+    // 4. Never report quiesced or detach queue if midiInStop/Reset/Close failed.
     if (close_res != 0U) {
         producer_quiesced_.store(false, std::memory_order_release);
         return false;
@@ -384,10 +430,9 @@ bool WinMmMidiInputDevice::stop_and_quiesce() noexcept {
 
     if (ctx_) {
         last_telemetry_ = ctx_->snapshot_telemetry();
+        // 5. Clear queue only after close succeeded AND admitted count == 0 with
+        //    admission closed; retain ctx_ permanently against late OS prologues.
         ctx_->queue = nullptr;
-        // Retain the WinMmCallbackContext in the zero-allocation intrusive list so
-        // any OS/driver thread that entered winmm_proc() before active_dispatches++
-        // or after midiInClose() can never dereference a freed context.
         retain_unquiesced_context(std::move(ctx_));
     }
 
@@ -418,8 +463,12 @@ bool WinMmMidiInputDevice::is_producer_quiesced() const noexcept {
     if (!producer_quiesced_.load(std::memory_order_acquire)) {
         return false;
     }
-    if (ctx_ && ctx_->active_dispatches.load(std::memory_order_acquire) != 0U) {
-        return false;
+    if (ctx_) {
+        const std::uint64_t state = ctx_->admission_state.load(std::memory_order_acquire);
+        if ((state & WinMmCallbackContext::kAdmissionClosedBit) == 0ULL ||
+            (state & WinMmCallbackContext::kAdmittedCountMask) != 0ULL) {
+            return false;
+        }
     }
     return true;
 }

@@ -25,9 +25,15 @@ class WinMmMidiInputDevice;
 /// of WinMmMidiInputDevice. Owns all callback-accessed state and methods so a
 /// WinMM callback can never dereference a destroyed WinMmMidiInputDevice.
 struct WinMmCallbackContext final {
-    std::atomic<bool> dispatch_enabled{false};
+    static constexpr std::uint64_t kAdmissionClosedBit = (std::uint64_t{1} << 63U);
+    static constexpr std::uint64_t kAdmittedCountMask = kAdmissionClosedBit - 1ULL;
+    static constexpr std::uint64_t kMaxAdmittedCallbacks = kAdmittedCountMask;
+
+    // Single atomic admission/shutdown word:
+    // - Bit 63 (kAdmissionClosedBit): 1 once shutdown closes callback admission (never cleared).
+    // - Bits 0..62 (kAdmittedCountMask): count of currently admitted callbacks.
+    std::atomic<std::uint64_t> admission_state{0ULL};
     std::atomic<bool> enqueues_enabled{false};
-    std::atomic<std::uint32_t> active_dispatches{0U};
     std::atomic<bool> device_closed_seen{false};
 
     LiveMidiEventQueue* queue{nullptr};

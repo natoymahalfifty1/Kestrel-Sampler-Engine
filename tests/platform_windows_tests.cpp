@@ -760,12 +760,108 @@ void test_winmm_callback_lifetime_and_quiescence() {
         require(!midi3.is_producer_quiesced(), "is_producer_quiesced must remain false on close error");
         require(!raw_backend3->stopped_closed && raw_backend3->ctx != nullptr,
                 "Context/handle must be preserved when close fails");
+        require((raw_backend3->ctx->admission_state.load(std::memory_order_acquire) &
+                 kestrel::platform_windows::WinMmCallbackContext::kAdmissionClosedBit) != 0ULL,
+                "Admission gate must remain closed on close error");
+        require(raw_backend3->ctx->queue == &queue3,
+                "Queue pointer must be preserved on close error");
+        require(midi3.start().code == kestrel::MidiDeviceErrorCode::InvalidConfig,
+                "start() must NOT reopen a failed/partially closed source");
+        require(midi3.open("0", queue3).code == kestrel::MidiDeviceErrorCode::QuiescenceFailed,
+                "open() must NOT reopen while close has failed");
 
         raw_backend3->stop_reset_close_err = 0U;
         require(midi3.stop_and_quiesce(), "Retry stop_and_quiesce succeeds once close succeeds");
         require(midi3.is_producer_quiesced(), "is_producer_quiesced becomes true after clean close");
         require(raw_backend3->stopped_closed && raw_backend3->ctx == nullptr,
                 "Backend resources released only after clean close");
+    }
+
+    // Admission-closure exclusion test:
+    // 1. Callback #1 acquires admission and pauses.
+    // 2. Shutdown closes admission while Callback #1 is active (must not clear queue yet).
+    // 3. Callback #2 attempts admission after closure -> rejected, cannot access queue.
+    // 4. Release Callback #1 -> shutdown completes and clears queue.
+    {
+        struct AdmissionBarrier final {
+            std::atomic<bool> entered{false};
+            std::atomic<bool> release{false};
+        } adm_barrier;
+
+        auto backend5 = std::make_unique<MockWinMmBackend>();
+        auto* raw_backend5 = backend5.get();
+        raw_backend5->delay_mim_close = true;
+        kestrel::platform_windows::WinMmMidiInputDevice midi5(std::move(backend5));
+        kestrel::LiveMidiEventQueue queue5;
+
+        require(midi5.open("0", queue5).code == kestrel::MidiDeviceErrorCode::None, "Open5");
+        require(midi5.start().code == kestrel::MidiDeviceErrorCode::None, "Start5");
+        midi5.set_enqueues_enabled(true);
+        auto ctx5 = midi5.callback_context_for_test();
+        require(ctx5 != nullptr, "Context5 active");
+
+        ctx5->hook_user_data = &adm_barrier;
+        ctx5->on_before_dispatch = [](void* const ud) noexcept {
+            auto* b = static_cast<AdmissionBarrier*>(ud);
+            b->entered.store(true, std::memory_order_release);
+            while (!b->release.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+        };
+
+        std::thread cb1([ctx5]() {
+            kestrel::platform_windows::dispatch_winmm_callback(
+                ctx5.get(),
+                kestrel::platform_windows::kMimData,
+                pack_short_midi(0x90U, 60U, 100U),
+                100U);
+        });
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!adm_barrier.entered.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        require(adm_barrier.entered.load(std::memory_order_acquire), "Callback #1 admitted and paused");
+
+        std::atomic<bool> stop_done{false};
+        bool stop_result = false;
+        std::thread stopper([&midi5, &stop_done, &stop_result]() {
+            stop_result = midi5.stop_and_quiesce();
+            stop_done.store(true, std::memory_order_release);
+        });
+
+        while ((ctx5->admission_state.load(std::memory_order_acquire) &
+                kestrel::platform_windows::WinMmCallbackContext::kAdmissionClosedBit) == 0ULL &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        require((ctx5->admission_state.load(std::memory_order_acquire) &
+                 kestrel::platform_windows::WinMmCallbackContext::kAdmissionClosedBit) != 0ULL,
+                "Shutdown closed admission bit while Callback #1 active");
+        require(!stop_done.load(std::memory_order_acquire) && ctx5->queue == &queue5,
+                "Shutdown must NOT complete or clear queue while Callback #1 is admitted");
+
+        // Callback #2 attempts admission after closure -> must be rejected immediately.
+        kestrel::platform_windows::dispatch_winmm_callback(
+            ctx5.get(),
+            kestrel::platform_windows::kMimData,
+            pack_short_midi(0x90U, 62U, 100U),
+            120U);
+        require(ctx5->messages_decoded.load(std::memory_order_acquire) == 0U,
+                "Rejected Callback #2 must not decode or access queue");
+
+        // Release Callback #1 -> shutdown completes and clears queue.
+        adm_barrier.release.store(true, std::memory_order_release);
+        cb1.join();
+        stopper.join();
+        require(stop_result && midi5.is_producer_quiesced(),
+                "Shutdown completes cleanly after Callback #1 exits");
+        require(ctx5->queue == nullptr && midi5.callback_context_for_test() == nullptr,
+                "Queue pointer detached only after all admitted callbacks exit");
+
+        kestrel::LiveMidiEvent ev{};
+        require(!queue5.try_pop(ev), "No events enqueued after enqueues_enabled=false");
     }
 
     // Callback during stop/reset + MIM_CLOSE delivered after close returns + late callback safety.
