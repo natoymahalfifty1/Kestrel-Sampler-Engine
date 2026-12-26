@@ -1,3 +1,4 @@
+#include "kestrel/platform_windows/host_diagnostics.hpp"
 #include "kestrel/platform_windows/wasapi_audio_device.hpp"
 #include "kestrel/platform_windows/winmm_midi_device.hpp"
 
@@ -185,6 +186,7 @@ struct MockWasapiState final {
     bool co_init_fail_control_thread{false};
     std::int32_t stop_client_hr{0};
     bool fail_wait_event{false};
+    std::atomic<int> inject_timeouts{0};
 
     int co_init_count{0};
     int co_uninit_count{0};
@@ -323,6 +325,13 @@ public:
         const std::uint32_t) noexcept override {
         if (state_->fail_wait_event) {
             return kestrel::platform_windows::WasapiEventWaitResult::Failed;
+        }
+        int prev_to = state_->inject_timeouts.load(std::memory_order_acquire);
+        while (prev_to > 0 &&
+               !state_->inject_timeouts.compare_exchange_weak(
+                   prev_to, prev_to - 1, std::memory_order_acq_rel)) {}
+        if (prev_to > 0) {
+            return kestrel::platform_windows::WasapiEventWaitResult::Timeout;
         }
         std::unique_lock<std::mutex> lk(state_->mtx);
         state_->cv.wait(lk, [&]() {
@@ -512,7 +521,8 @@ void test_wasapi_variable_packets_errors_and_mmcss() {
         dev.close();
 
         const auto tel = dev.telemetry_snapshot();
-        require(tel.audio_underrun_count == 1U, "BUFFER_TOO_LARGE must increment underrun count");
+        require(tel.buffer_too_large_count == 1U,
+                "BUFFER_TOO_LARGE must increment its own error counter, not a hardware-underrun counter");
         require(tel.device_invalidated &&
                     tel.last_error_code == kestrel::AudioDeviceErrorCode::DeviceInvalidated,
                 "DEVICE_INVALIDATED must be recorded atomically");
@@ -1160,6 +1170,214 @@ void test_wasapi_rpc_e_changed_mode_and_early_worker_exit() {
     }
 }
 
+void test_kestrel_win_host_cli_selection_and_diagnostics() {
+    // 1. CLI parsing: help, list, valid playback, and invalid/missing/conflicting args.
+    {
+        const char* argv_help[] = {"kestrel_win_host", "--help"};
+        const auto r = kestrel::platform_windows::parse_host_cli_args(2, argv_help);
+        require(r.ok && r.options.show_help, "--help must parse");
+        require(kestrel::platform_windows::format_host_cli_help("kestrel_win_host").find("--list-audio") !=
+                    std::string::npos,
+                "Help text must document --list-audio");
+    }
+    {
+        const char* argv_list[] = {"kestrel_win_host", "--list-audio", "--list-midi"};
+        const auto r = kestrel::platform_windows::parse_host_cli_args(3, argv_list);
+        require(r.ok && r.options.list_audio && r.options.list_midi, "--list-audio/--list-midi must parse");
+    }
+    {
+        const char* argv_missing_manifest[] = {"kestrel_win_host", "--audio-default", "--no-midi"};
+        require(!kestrel::platform_windows::parse_host_cli_args(3, argv_missing_manifest).ok,
+                "Missing --manifest must fail");
+    }
+    {
+        const char* argv_missing_audio[] = {"kestrel_win_host", "--manifest", "m.json", "--no-midi"};
+        require(!kestrel::platform_windows::parse_host_cli_args(4, argv_missing_audio).ok,
+                "Missing explicit audio device selection must fail");
+    }
+    {
+        const char* argv_conflict_audio[] = {
+            "kestrel_win_host", "--manifest", "m.json", "--audio-default", "--audio-device", "d0", "--no-midi"};
+        require(!kestrel::platform_windows::parse_host_cli_args(7, argv_conflict_audio).ok,
+                "Conflicting audio flags must fail");
+    }
+    {
+        const char* argv_conflict_midi[] = {
+            "kestrel_win_host", "--manifest", "m.json", "--audio-default", "--no-midi", "--midi-port", "0"};
+        require(!kestrel::platform_windows::parse_host_cli_args(7, argv_conflict_midi).ok,
+                "Conflicting MIDI flags must fail");
+    }
+    {
+        const char* argv_bad_block[] = {
+            "kestrel_win_host", "--manifest", "m.json", "--audio-default", "--no-midi", "--block-size", "99999"};
+        require(!kestrel::platform_windows::parse_host_cli_args(7, argv_bad_block).ok,
+                "Out-of-range --block-size must fail");
+    }
+    {
+        const char* argv_bad_flag[] = {"kestrel_win_host", "--unknown-flag"};
+        require(!kestrel::platform_windows::parse_host_cli_args(2, argv_bad_flag).ok,
+                "Unknown CLI flag must fail");
+    }
+    {
+        const char* argv_valid[] = {
+            "kestrel_win_host", "--manifest", "m.json", "--audio-device", "dev0",
+            "--midi-port", "0", "--block-size", "256", "--allow-degraded",
+            "--diag-interval-ms", "500", "--duration-sec", "10", "--csv", "diag.csv"};
+        const auto r = kestrel::platform_windows::parse_host_cli_args(
+            static_cast<int>(std::size(argv_valid)), argv_valid);
+        require(r.ok && r.options.manifest_path == "m.json" &&
+                    r.options.audio_device_id == "dev0" && r.options.midi_port_id == "0" &&
+                    r.options.max_block_size == 256U && r.options.allow_degraded_scheduling &&
+                    r.options.diag_interval_ms == 500U && r.options.duration_sec == 10U &&
+                    r.options.csv_path == "diag.csv",
+                "Valid full playback CLI args must parse");
+    }
+
+    // 2. Audio & MIDI selection validation (unique, default, missing, ambiguous).
+    {
+        const std::vector<kestrel::AudioDeviceInfo> devs = {
+            {"id0", "Speakers", true},
+            {"id1", "Headphones", false},
+        };
+        require(kestrel::platform_windows::select_audio_device(devs, "id1", false).ok,
+                "Explicit audio ID selection succeeds");
+        require(kestrel::platform_windows::select_audio_device(devs, "", true).selected.id == "id0",
+                "Default audio selection succeeds");
+        require(!kestrel::platform_windows::select_audio_device(devs, "missing", false).ok,
+                "Missing audio ID must fail");
+        const std::vector<kestrel::AudioDeviceInfo> dup_devs = {
+            {"dup", "A", true},
+            {"dup", "B", true},
+        };
+        require(!kestrel::platform_windows::select_audio_device(dup_devs, "dup", false).ok,
+                "Ambiguous audio ID must fail");
+        require(!kestrel::platform_windows::select_audio_device(dup_devs, "", true).ok,
+                "Ambiguous default audio must fail");
+    }
+    {
+        const std::vector<kestrel::MidiPortInfo> ports = {
+            {0U, "0", "USB Keyboard"},
+            {1U, "1", "Loopback"},
+        };
+        require(kestrel::platform_windows::select_midi_port(ports, "1").selected.port_index == 1U,
+                "MIDI selection by ID succeeds");
+        require(kestrel::platform_windows::select_midi_port(ports, "USB Keyboard").selected.port_index == 0U,
+                "MIDI selection by unique name succeeds");
+        require(!kestrel::platform_windows::select_midi_port(ports, "missing").ok,
+                "Missing MIDI port must fail");
+        const std::vector<kestrel::MidiPortInfo> dup_ports = {
+            {0U, "0", "SameName"},
+            {1U, "1", "SameName"},
+        };
+        require(!kestrel::platform_windows::select_midi_port(dup_ports, "SameName").ok,
+                "Ambiguous MIDI port name must fail");
+    }
+
+    // 3. Real WASAPI timing telemetry & diagnostics formatting.
+    {
+        TempDir dir("kse_win_host_diag");
+        auto session = make_test_session(dir, 512U);
+        auto st = std::make_shared<MockWasapiState>();
+        kestrel::platform_windows::WasapiAudioDevice dev(std::make_unique<MockWasapiBackend>(st));
+        kestrel::LiveHostConfig cfg;
+        kestrel::LiveMidiEventQueue queue;
+
+        require(dev.open(cfg, *session, queue).code == kestrel::AudioDeviceErrorCode::None, "Open diag");
+        require(dev.start().code == kestrel::AudioDeviceErrorCode::None, "Start diag");
+        st->inject_timeouts.store(2, std::memory_order_release);
+        st->push_packet({0U, 0, 0, 0});
+        st->push_packet({256U, 0, 0, 0});
+        st->wait_packets_done(2U);
+        require(dev.stop_and_quiesce(), "Stop diag");
+
+        const auto audio_tel = dev.telemetry_snapshot();
+        const auto timing_tel = dev.timing_telemetry_snapshot();
+        require(audio_tel.callback_count == 2U && timing_tel.sample_count == 2U,
+                "Timing telemetry sample_count must match callback_count");
+        require(timing_tel.wait_timeout_count == 2U && audio_tel.deadline_miss_count == 0U,
+                "WAIT_TIMEOUT must increment wait_timeout_count without classifying as deadline miss");
+        require(timing_tel.last_estimated_packet_duration_ns > 0U,
+                "Last packet duration must be exposed as an estimate separate from measured callback duration");
+        require(timing_tel.min_duration_ns <= timing_tel.max_duration_ns &&
+                    timing_tel.total_duration_ns >= timing_tel.max_duration_ns,
+                "Timing min/max/total invariants must hold");
+        std::uint64_t hist_sum = 0U;
+        for (const auto c : timing_tel.histogram_buckets) {
+            hist_sum += c;
+        }
+        require(hist_sum == 2U, "Histogram bucket sum must equal sample_count");
+
+        kestrel::MidiInputTelemetry midi_tel{};
+        midi_tel.messages_decoded = 4U;
+        midi_tel.messages_enqueued = 4U;
+        midi_tel.winmm_moredata_count = 1U;
+        const auto snap = kestrel::platform_windows::collect_host_diagnostics_snapshot(
+            1250ULL, dev.negotiated_buffer_frames(), audio_tel, timing_tel, midi_tel, 0U);
+        const std::string line = kestrel::platform_windows::format_diagnostics_line(snap);
+        const std::string summary = kestrel::platform_windows::format_diagnostics_summary(
+            snap, "dev0", "Mock Audio", "0", "Mock MIDI", "m.json",
+            kestrel::platform_windows::HostExitReason::DurationElapsed);
+        const std::string csv_hdr = kestrel::platform_windows::diagnostics_csv_header();
+        const std::string csv_row = kestrel::platform_windows::format_diagnostics_csv_row(snap);
+
+        require(line.find("cb=2") != std::string::npos &&
+                    line.find("wait_timeout=2") != std::string::npos &&
+                    line.find("est_pkt_us(last)=") != std::string::npos &&
+                    line.find("midi(dec/enq/more/ovf/err)=4/4/1/0/0") != std::string::npos,
+                "Formatted diagnostics line must include audio, wait_timeout, and MIDI counters");
+        require(summary.find("estimated buffer span:") != std::string::npos &&
+                    summary.find("not a confirmed HW DAC underrun") != std::string::npos &&
+                    summary.find("not classified as deadline miss") != std::string::npos &&
+                    summary.find("DurationElapsed") != std::string::npos,
+                "Summary must distinguish measured values, estimates, buffer-too-large errors, and SW timeouts");
+        require(csv_hdr.find("last_estimated_packet_duration_ns,over_estimated_packet_budget_count,buffer_too_large_count,wait_timeout_count") !=
+                    std::string::npos &&
+                    !csv_row.empty(),
+                "CSV header must use corrected column names");
+        dev.close();
+    }
+
+    // 4. Exit codes and separate default-endpoint-change vs active-endpoint-invalidation reporting.
+    {
+        require(kestrel::platform_windows::host_exit_code(
+                    kestrel::platform_windows::HostExitReason::ManualCtrlC) == 0 &&
+                kestrel::platform_windows::host_exit_code(
+                    kestrel::platform_windows::HostExitReason::DurationElapsed) == 0,
+                "Normal shutdown reasons return exit code 0");
+        require(kestrel::platform_windows::host_exit_code(
+                    kestrel::platform_windows::HostExitReason::EndpointInvalidated) != 0 &&
+                kestrel::platform_windows::host_exit_code(
+                    kestrel::platform_windows::HostExitReason::UnexpectedAudioTermination) != 0 &&
+                kestrel::platform_windows::host_exit_code(
+                    kestrel::platform_windows::HostExitReason::MidiRestartFailed) != 0 &&
+                kestrel::platform_windows::host_exit_code(
+                    kestrel::platform_windows::HostExitReason::ShutdownQuiescenceFailed) != 0,
+                "Error/unexpected/cleanup-failure shutdown reasons return nonzero exit codes");
+
+        kestrel::AudioOutputTelemetry def_only{};
+        def_only.default_device_changed = true;
+        def_only.device_invalidated = false;
+        const auto snap_def = kestrel::platform_windows::collect_host_diagnostics_snapshot(
+            100ULL, 480U, def_only, {}, {}, 0U);
+        const std::string line_def = kestrel::platform_windows::format_diagnostics_line(snap_def);
+        require(line_def.find("[DEFAULT_ENDPOINT_CHANGED]") != std::string::npos &&
+                    line_def.find("[ACTIVE_ENDPOINT_INVALIDATED]") == std::string::npos,
+                "Default endpoint change must be reported separately from active invalidation");
+
+        kestrel::AudioOutputTelemetry inv_only{};
+        inv_only.device_invalidated = true;
+        inv_only.default_device_changed = false;
+        const auto snap_inv = kestrel::platform_windows::collect_host_diagnostics_snapshot(
+            200ULL, 480U, inv_only, {}, {}, 0U);
+        const std::string sum_inv = kestrel::platform_windows::format_diagnostics_summary(
+            snap_inv, "dev0", "Mock", "", "", "m.json",
+            kestrel::platform_windows::HostExitReason::EndpointInvalidated);
+        require(sum_inv.find("manual restart/reselection required") != std::string::npos &&
+                    sum_inv.find("Default Endpoint Changed: false") != std::string::npos,
+                "Endpoint invalidation must report manual restart/reselection without claiming auto-recovery");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1172,6 +1390,7 @@ int main() {
         test_wasapi_format_negotiation_branches();
         test_winmm_open_start_failure_rollback_and_retry();
         test_wasapi_rpc_e_changed_mode_and_early_worker_exit();
+        test_kestrel_win_host_cli_selection_and_diagnostics();
         std::cout << "kestrel_platform_windows_tests: PASS\n";
         return 0;
     } catch (const std::exception& ex) {

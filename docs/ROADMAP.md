@@ -63,8 +63,8 @@
 ## KSE-007 — Live Windows Host and MIDI
 - [x] **KSE-007a** — Portable `SpscRingBuffer` (non-wrapping generation recovery & `UINT64_MAX` fail-closed disablement), `LiveMidiEvent`, `SamplerSession` (rejecting live convolution, `base_phase_increment_` sidecar preserving 48-byte `SampleCursor`), and shared live/offline `offline_renderer` path (accepted and merged via PR #37, commit `54137c54cdd53c0bd0e0e050220ff19f37ad1ad6`).
 - [x] **KSE-007b** — `VoiceEngine` channel pitch-bend state + `SamplerSession` coordination (`±2` st default, asymmetric 14-bit normalization), `NoteOn` vel `0` -> `NoteOff`, `CC120` All Sound Off, `CC123` All Notes Off (accepted and merged via PR #38, commit `c38f14fb9bdf864e68588d6a54d81f98e928fb43`).
-- [ ] **KSE-007c** — `kestrel_platform_windows`: WASAPI Shared Mode + MMCSS (`Pro Audio` -> `Audio` -> degraded) + `IMidiInputDevice` (`WinMM` initial backend) + `LiveSessionController` (implemented; pending independent review).
-- [ ] **KSE-007d** — `kestrel_win_host` CLI host, live device latency/xrun diagnostics, and user device listening acceptance.
+- [x] **KSE-007c** — `kestrel_platform_windows`: WASAPI Shared Mode + MMCSS (`Pro Audio` -> `Audio` -> degraded) + `IMidiInputDevice` (`WinMM` initial backend) + `LiveSessionController` (accepted and merged via PR #39, merge commit `2af1b44c06b7631106643826488b469ffbde28e5`).
+- [ ] **KSE-007d** — `kestrel_win_host` CLI host, live device latency/xrun diagnostics, and user device listening acceptance (implementation in progress).
 
 ## KSE-008 — Instrument Browser and Mixer UI
 - Grouped instrument browser.

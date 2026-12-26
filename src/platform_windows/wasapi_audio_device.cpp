@@ -15,6 +15,7 @@
 #include <functiondiscoverykeys_devpkey.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <new>
 
@@ -589,6 +590,17 @@ AudioDeviceError WasapiAudioDevice::open(
     last_platform_error_.store(0, std::memory_order_relaxed);
     device_invalidated_.store(false, std::memory_order_relaxed);
     default_device_changed_.store(false, std::memory_order_relaxed);
+    timing_sample_count_.store(0U, std::memory_order_relaxed);
+    timing_last_ns_.store(0U, std::memory_order_relaxed);
+    timing_min_ns_.store(std::numeric_limits<std::uint64_t>::max(), std::memory_order_relaxed);
+    timing_max_ns_.store(0U, std::memory_order_relaxed);
+    timing_total_ns_.store(0U, std::memory_order_relaxed);
+    timing_last_estimated_packet_duration_ns_.store(0U, std::memory_order_relaxed);
+    timing_over_budget_count_.store(0U, std::memory_order_relaxed);
+    timing_wait_timeout_count_.store(0U, std::memory_order_relaxed);
+    for (auto& b : timing_histogram_) {
+        b.store(0U, std::memory_order_relaxed);
+    }
     return AudioDeviceError{};
 }
 
@@ -772,7 +784,7 @@ AudioOutputTelemetry WasapiAudioDevice::telemetry_snapshot() const noexcept {
     AudioOutputTelemetry t;
     t.callback_count = callback_count_.load(std::memory_order_relaxed);
     t.rendered_frames = rendered_frames_.load(std::memory_order_relaxed);
-    t.audio_underrun_count = audio_underrun_count_.load(std::memory_order_relaxed);
+    t.buffer_too_large_count = buffer_too_large_count_.load(std::memory_order_relaxed);
     t.deadline_miss_count = deadline_miss_count_.load(std::memory_order_relaxed);
     t.device_notification_count = device_notification_count_.load(std::memory_order_relaxed);
     t.mmcss_status = static_cast<MmcssStatus>(mmcss_status_.load(std::memory_order_acquire));
@@ -782,6 +794,25 @@ AudioOutputTelemetry WasapiAudioDevice::telemetry_snapshot() const noexcept {
     t.device_invalidated = device_invalidated_.load(std::memory_order_acquire);
     t.default_device_changed = default_device_changed_.load(std::memory_order_acquire);
     return t;
+}
+
+WasapiCallbackTimingTelemetry WasapiAudioDevice::timing_telemetry_snapshot() const noexcept {
+    WasapiCallbackTimingTelemetry tt;
+    tt.sample_count = timing_sample_count_.load(std::memory_order_relaxed);
+    tt.last_duration_ns = timing_last_ns_.load(std::memory_order_relaxed);
+    const std::uint64_t raw_min = timing_min_ns_.load(std::memory_order_relaxed);
+    tt.min_duration_ns = (tt.sample_count == 0U || raw_min == std::numeric_limits<std::uint64_t>::max())
+        ? 0U
+        : raw_min;
+    tt.max_duration_ns = timing_max_ns_.load(std::memory_order_relaxed);
+    tt.total_duration_ns = timing_total_ns_.load(std::memory_order_relaxed);
+    tt.last_estimated_packet_duration_ns = timing_last_estimated_packet_duration_ns_.load(std::memory_order_relaxed);
+    tt.over_estimated_packet_budget_count = timing_over_budget_count_.load(std::memory_order_relaxed);
+    tt.wait_timeout_count = timing_wait_timeout_count_.load(std::memory_order_relaxed);
+    for (std::size_t i = 0U; i < tt.histogram_buckets.size(); ++i) {
+        tt.histogram_buckets[i] = timing_histogram_[i].load(std::memory_order_relaxed);
+    }
+    return tt;
 }
 
 void WasapiAudioDevice::on_default_device_changed() noexcept {
@@ -882,7 +913,7 @@ void WasapiAudioDevice::audio_thread_main() noexcept {
             break;
         }
         if (wait_res == WasapiEventWaitResult::Timeout) {
-            deadline_miss_count_.fetch_add(1U, std::memory_order_relaxed);
+            timing_wait_timeout_count_.fetch_add(1U, std::memory_order_relaxed);
             continue;
         }
         if (wait_res == WasapiEventWaitResult::Failed) {
@@ -893,6 +924,8 @@ void WasapiAudioDevice::audio_thread_main() noexcept {
         if (stop_requested_.load(std::memory_order_acquire)) {
             break;
         }
+
+        const auto cb_start = std::chrono::steady_clock::now();
 
         std::uint32_t padding = 0U;
         const std::int32_t pad_hr = backend_->get_current_padding(padding);
@@ -909,7 +942,7 @@ void WasapiAudioDevice::audio_thread_main() noexcept {
         float* interleaved = nullptr;
         const std::int32_t gb_hr = backend_->get_buffer(available, interleaved);
         if (gb_hr == kHresultAudclntEBufferTooLarge) {
-            audio_underrun_count_.fetch_add(1U, std::memory_order_relaxed);
+            buffer_too_large_count_.fetch_add(1U, std::memory_order_relaxed);
             continue;
         }
         if (gb_hr != kHresultOk || interleaved == nullptr) {
@@ -944,6 +977,45 @@ void WasapiAudioDevice::audio_thread_main() noexcept {
             record_platform_error(rb_hr);
             break;
         }
+
+        const auto cb_end = std::chrono::steady_clock::now();
+        const std::uint64_t cb_ns = static_cast<std::uint64_t>(
+            std::max<std::int64_t>(
+                0,
+                std::chrono::duration_cast<std::chrono::nanoseconds>(cb_end - cb_start).count()));
+        const std::uint64_t packet_duration_ns =
+            (static_cast<std::uint64_t>(available) * 1000000000ULL) / 48000ULL;
+
+        timing_last_estimated_packet_duration_ns_.store(packet_duration_ns, std::memory_order_relaxed);
+        timing_last_ns_.store(cb_ns, std::memory_order_relaxed);
+        timing_total_ns_.fetch_add(cb_ns, std::memory_order_relaxed);
+        timing_sample_count_.fetch_add(1U, std::memory_order_relaxed);
+        if (packet_duration_ns > 0U && cb_ns > packet_duration_ns) {
+            timing_over_budget_count_.fetch_add(1U, std::memory_order_relaxed);
+        }
+        {
+            std::uint64_t prev_min = timing_min_ns_.load(std::memory_order_relaxed);
+            while (cb_ns < prev_min &&
+                   !timing_min_ns_.compare_exchange_weak(
+                       prev_min, cb_ns, std::memory_order_relaxed)) {}
+            std::uint64_t prev_max = timing_max_ns_.load(std::memory_order_relaxed);
+            while (cb_ns > prev_max &&
+                   !timing_max_ns_.compare_exchange_weak(
+                       prev_max, cb_ns, std::memory_order_relaxed)) {}
+        }
+        std::size_t bucket = 5U;
+        if (cb_ns < 250000ULL) {
+            bucket = 0U;
+        } else if (cb_ns < 500000ULL) {
+            bucket = 1U;
+        } else if (cb_ns < 1000000ULL) {
+            bucket = 2U;
+        } else if (cb_ns < 2000000ULL) {
+            bucket = 3U;
+        } else if (cb_ns < 5000000ULL) {
+            bucket = 4U;
+        }
+        timing_histogram_[bucket].fetch_add(1U, std::memory_order_relaxed);
 
         callback_count_.fetch_add(1U, std::memory_order_relaxed);
         rendered_frames_.fetch_add(available, std::memory_order_relaxed);

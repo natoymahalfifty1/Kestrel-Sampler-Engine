@@ -55,6 +55,39 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
+  linux-compiler-matrix:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - compiler: gcc
+            cxx: g++
+          - compiler: clang
+            cxx: clang++
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Clang
+        if: matrix.compiler == 'clang'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+      - name: Clean Release Configure
+        run: cmake -S . -B build-${{ matrix.compiler }} -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+      - name: Clean Release Build
+        run: cmake --build build-${{ matrix.compiler }} --parallel
+      - name: Full CTest
+        run: ctest --test-dir build-${{ matrix.compiler }} --output-on-failure
+      - name: Public Header Self-Containment
+        env:
+          CXX: ${{ matrix.cxx }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r header; do
+            printf '#include "%s"\nint main() { return 0; }\n' "${header#include/}" > /tmp/kse_header_check.cpp
+            "$CXX" -std=c++20 -Wall -Wextra -Wpedantic -Werror -I include -fsyntax-only /tmp/kse_header_check.cpp
+          done < <(find include/kestrel -type f -name '*.hpp' | sort)
+
   windows-build-and-test:
     runs-on: windows-latest
     steps:
@@ -65,3 +98,8 @@ jobs:
         run: cmake --build build-win --config Release --parallel
       - name: Test
         run: ctest --test-dir build-win -C Release --output-on-failure
+      - name: Windows Host CLI Smoke Tests
+        run: |
+          ./build-win/Release/kestrel_win_host.exe --help
+          ./build-win/Release/kestrel_win_host.exe --list-audio
+          ./build-win/Release/kestrel_win_host.exe --list-midi

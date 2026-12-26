@@ -2,8 +2,10 @@
 
 #include "kestrel/platform_audio.hpp"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <thread>
@@ -91,6 +93,22 @@ public:
     virtual void mmcss_revert(void* handle) noexcept = 0;
 };
 
+/// Windows-platform real-time callback timing & latency distribution telemetry.
+/// All fields are populated on the audio thread via lock-free atomics and
+/// read off-RT via WasapiAudioDevice::timing_telemetry_snapshot().
+struct WasapiCallbackTimingTelemetry final {
+    std::uint64_t sample_count{0U};
+    std::uint64_t last_duration_ns{0U};
+    std::uint64_t min_duration_ns{0U};
+    std::uint64_t max_duration_ns{0U};
+    std::uint64_t total_duration_ns{0U};
+    std::uint64_t last_estimated_packet_duration_ns{0U};
+    std::uint64_t over_estimated_packet_budget_count{0U};
+    std::uint64_t wait_timeout_count{0U};
+    // Buckets: <250us, 250-500us, 500-1000us, 1-2ms, 2-5ms, >=5ms
+    std::array<std::uint64_t, 6U> histogram_buckets{};
+};
+
 /// Event-driven Shared-Mode WASAPI audio output device (48 kHz Float32 Stereo).
 class WasapiAudioDevice final : public IAudioOutputDevice, private IWasapiNotificationSink {
 public:
@@ -127,6 +145,7 @@ public:
     }
     [[nodiscard]] std::uint32_t negotiated_buffer_frames() const noexcept override;
     [[nodiscard]] AudioOutputTelemetry telemetry_snapshot() const noexcept override;
+    [[nodiscard]] WasapiCallbackTimingTelemetry timing_telemetry_snapshot() const noexcept;
 
 private:
     void on_default_device_changed() noexcept override;
@@ -175,13 +194,23 @@ private:
     // Atomic RT telemetry (read off-RT via telemetry_snapshot()).
     std::atomic<std::uint64_t> callback_count_{0U};
     std::atomic<std::uint64_t> rendered_frames_{0U};
-    std::atomic<std::uint64_t> audio_underrun_count_{0U};
+    std::atomic<std::uint64_t> buffer_too_large_count_{0U};
     std::atomic<std::uint64_t> deadline_miss_count_{0U};
     std::atomic<std::uint64_t> device_notification_count_{0U};
     std::atomic<std::int32_t> last_platform_error_{0};
     std::atomic<std::uint8_t> last_error_code_{static_cast<std::uint8_t>(AudioDeviceErrorCode::None)};
     std::atomic<bool> device_invalidated_{false};
     std::atomic<bool> default_device_changed_{false};
+
+    std::atomic<std::uint64_t> timing_sample_count_{0U};
+    std::atomic<std::uint64_t> timing_last_ns_{0U};
+    std::atomic<std::uint64_t> timing_min_ns_{std::numeric_limits<std::uint64_t>::max()};
+    std::atomic<std::uint64_t> timing_max_ns_{0U};
+    std::atomic<std::uint64_t> timing_total_ns_{0U};
+    std::atomic<std::uint64_t> timing_last_estimated_packet_duration_ns_{0U};
+    std::atomic<std::uint64_t> timing_over_budget_count_{0U};
+    std::atomic<std::uint64_t> timing_wait_timeout_count_{0U};
+    std::array<std::atomic<std::uint64_t>, 6U> timing_histogram_{};
 };
 
 } // namespace kestrel::platform_windows
