@@ -87,6 +87,14 @@ static_assert(
     std::is_same_v<decltype(VoiceFilterState::voice_id), VoiceId>,
     "VoiceFilterState::voice_id must match authoritative kestrel::VoiceId");
 
+/// Computes the unbent baseline phase_increment for a VoiceSnapshot using the
+/// authoritative 48 kHz output contract (asset sample rate, semitone offset, tuning cents).
+/// Allocation-free, lock-free, and noexcept.
+[[nodiscard]] PlaybackErrorCode compute_base_phase_increment(
+    const VoiceSnapshot& snapshot,
+    const SampleBank& bank,
+    double& out_phase_increment) noexcept;
+
 /// Initializes cursor from an active VoiceSnapshot and immutable SampleBank
 /// for the fixed 48 kHz offline output contract.
 /// Allocation-free, lock-free, and noexcept.

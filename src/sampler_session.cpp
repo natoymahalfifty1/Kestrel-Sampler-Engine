@@ -178,6 +178,7 @@ SamplerSessionCreateResult SamplerSession::create_internal(
         const std::size_t max_voices = session->engine_->max_voices();
         session->cursors_.resize(max_voices);
         session->base_phase_increment_.resize(max_voices, 0.0);
+        session->base_phase_increment_voice_ids_.resize(max_voices, 0U);
         if (config.filter_config.enabled) {
             session->filter_states_.resize(max_voices);
         }
@@ -282,12 +283,30 @@ bool SamplerSession::apply_live_event(
 }
 
 void SamplerSession::sync_base_phase_increment_slots() noexcept {
-    const std::size_t count = std::min(cursors_.size(), base_phase_increment_.size());
+    const std::size_t count = std::min(
+        base_phase_increment_.size(),
+        base_phase_increment_voice_ids_.size());
     for (std::size_t i = 0U; i < count; ++i) {
-        if (cursors_[i].voice_id == 0U) {
+        const VoiceId current_id = engine_->slot_voice_id(i);
+        if (current_id == 0U) {
             base_phase_increment_[i] = 0.0;
-        } else {
-            base_phase_increment_[i] = cursors_[i].phase_increment;
+            base_phase_increment_voice_ids_[i] = 0U;
+        } else if (current_id != base_phase_increment_voice_ids_[i]) {
+            const std::optional<VoiceSnapshot> snap = engine_->voice_snapshot_at_slot(i);
+            if (snap.has_value() && snap->active && snap->voice_id == current_id) {
+                double inc = 0.0;
+                if (compute_base_phase_increment(*snap, *samples_, inc) ==
+                    PlaybackErrorCode::None) {
+                    base_phase_increment_[i] = inc;
+                    base_phase_increment_voice_ids_[i] = current_id;
+                } else {
+                    base_phase_increment_[i] = 0.0;
+                    base_phase_increment_voice_ids_[i] = 0U;
+                }
+            } else {
+                base_phase_increment_[i] = 0.0;
+                base_phase_increment_voice_ids_[i] = 0U;
+            }
         }
     }
 }
@@ -376,11 +395,49 @@ bool SamplerSession::render_subblock(
     return true;
 }
 
-bool SamplerSession::render_block(
-    const std::span<const LiveMidiEvent> events,
+bool SamplerSession::sync_queue_generation(
+    LiveMidiEventQueue& event_queue,
+    RenderBlockTelemetry& telemetry) noexcept {
+    const std::uint64_t observed_gen = event_queue.producer_generation();
+    const bool disabled = event_queue.is_source_disabled();
+    if (disabled) {
+        bool any_sustain = false;
+        for (std::uint8_t ch = 0U; ch < static_cast<std::uint8_t>(kMidiChannelCount); ++ch) {
+            if (engine_->is_sustain_down(ch)) {
+                any_sustain = true;
+                break;
+            }
+        }
+        const bool had_active_state =
+            (event_queue.consumer_generation() != observed_gen) ||
+            (engine_->active_voice_count() > 0U) ||
+            (engine_->sustain_pending_count() > 0U) ||
+            any_sustain;
+        telemetry.source_disabled = true;
+        if (had_active_state) {
+            reset_voices_and_sustain();
+            event_queue.set_consumer_generation(observed_gen);
+            ++telemetry.overflow_recoveries;
+            return true;
+        }
+        return false;
+    }
+    if (observed_gen != event_queue.consumer_generation()) {
+        reset_voices_and_sustain();
+        event_queue.set_consumer_generation(observed_gen);
+        ++telemetry.overflow_recoveries;
+        return true;
+    }
+    return false;
+}
+
+bool SamplerSession::render_block_with_queue_internal(
+    LiveMidiEventQueue* const event_queue,
+    const std::span<const LiveMidiEvent> span_events,
     const std::span<float> out_left,
     const std::span<float> out_right,
-    RenderBlockTelemetry& telemetry) noexcept {
+    RenderBlockTelemetry& telemetry,
+    const RenderConcurrencyTestHook* const hook) noexcept {
     telemetry = RenderBlockTelemetry{};
 
     if (out_left.size() != out_right.size() || out_left.empty() ||
@@ -396,6 +453,62 @@ bool SamplerSession::render_block(
     const std::uint64_t block_start = current_frame_;
     const std::uint64_t block_end = block_start + static_cast<std::uint64_t>(total_frames);
 
+    std::span<const LiveMidiEvent> events = span_events;
+    if (event_queue != nullptr) {
+        (void)sync_queue_generation(*event_queue, telemetry);
+
+        std::size_t drained_count = 0U;
+        std::size_t inspected = 0U;
+        while (inspected < kMaxEventsPerRenderBlock) {
+            if (sync_queue_generation(*event_queue, telemetry)) {
+                telemetry.stale_events_discarded += drained_count;
+                drained_count = 0U;
+            }
+
+            LiveMidiEvent ev{};
+            if (!event_queue->try_peek(ev)) {
+                break;
+            }
+            ++inspected;
+
+            const std::uint64_t active_gen = event_queue->consumer_generation();
+            if (ev.generation < active_gen) {
+                event_queue->pop_discard();
+                ++telemetry.stale_events_discarded;
+                continue;
+            }
+            if (ev.generation > active_gen) {
+                reset_voices_and_sustain();
+                event_queue->set_consumer_generation(ev.generation);
+                ++telemetry.overflow_recoveries;
+                telemetry.stale_events_discarded += drained_count;
+                drained_count = 0U;
+                continue;
+            }
+            if (event_queue->is_source_disabled()) {
+                event_queue->pop_discard();
+                ++telemetry.stale_events_discarded;
+                telemetry.source_disabled = true;
+                continue;
+            }
+            if (ev.target_frame >= block_end) {
+                break;
+            }
+
+            event_queue->pop_discard();
+            drained_events_[drained_count++] = ev;
+        }
+
+        if (hook != nullptr && hook->on_stage != nullptr) {
+            hook->on_stage(
+                RenderConcurrencyStage::AfterDrainBeforeFirstEvent,
+                drained_count,
+                hook->user_data);
+        }
+
+        events = std::span<const LiveMidiEvent>(drained_events_.data(), drained_count);
+    }
+
     std::size_t event_idx = 0U;
     std::uint64_t pos_frame = block_start;
     std::size_t out_offset = 0U;
@@ -408,6 +521,33 @@ bool SamplerSession::render_block(
             if (clamped_frame > pos_frame) {
                 break;
             }
+
+            if (event_queue != nullptr) {
+                if (hook != nullptr && hook->on_stage != nullptr) {
+                    hook->on_stage(
+                        RenderConcurrencyStage::BeforeEventValidation,
+                        event_idx,
+                        hook->user_data);
+                }
+
+                // Event-dispatch linearization point: validate live queue generation
+                // and source_disabled_ immediately before applying this staged event.
+                const bool recovery_triggered =
+                    sync_queue_generation(*event_queue, telemetry);
+                const bool stale_or_disabled =
+                    recovery_triggered ||
+                    event_queue->is_source_disabled() ||
+                    (events[event_idx].generation != event_queue->consumer_generation());
+                if (stale_or_disabled) {
+                    if (event_queue->is_source_disabled()) {
+                        telemetry.source_disabled = true;
+                    }
+                    telemetry.stale_events_discarded += (events.size() - event_idx);
+                    event_idx = events.size();
+                    break;
+                }
+            }
+
             if (!apply_live_event(events[event_idx], telemetry)) {
                 zero_output_spans(out_left, out_right);
                 return false;
@@ -415,8 +555,23 @@ bool SamplerSession::render_block(
             ++telemetry.events_processed;
             ++event_idx;
         }
+
+        sync_base_phase_increment_slots();
         telemetry.peak_active_voices =
             std::max(telemetry.peak_active_voices, engine_->active_voice_count());
+
+        if (event_queue != nullptr) {
+            if (hook != nullptr && hook->on_stage != nullptr) {
+                hook->on_stage(
+                    RenderConcurrencyStage::AfterEventCommitBeforeSegmentRender,
+                    event_idx,
+                    hook->user_data);
+            }
+            if (sync_queue_generation(*event_queue, telemetry)) {
+                telemetry.stale_events_discarded += (events.size() - event_idx);
+                event_idx = events.size();
+            }
+        }
 
         std::uint64_t next_frame = block_end;
         if (event_idx < events.size() &&
@@ -434,12 +589,20 @@ bool SamplerSession::render_block(
             return false;
         }
 
+        if (event_queue != nullptr && hook != nullptr && hook->on_stage != nullptr) {
+            hook->on_stage(
+                RenderConcurrencyStage::DuringAudioSegment,
+                event_idx,
+                hook->user_data);
+        }
+
         out_offset += chunk;
         pos_frame = next_frame;
     }
 
     current_frame_ = block_end;
     telemetry.rendered_frames = total_frames;
+    sync_base_phase_increment_slots();
     telemetry.active_voices = engine_->active_voice_count();
     telemetry.peak_active_voices =
         std::max(telemetry.peak_active_voices, telemetry.active_voices);
@@ -447,116 +610,21 @@ bool SamplerSession::render_block(
 }
 
 bool SamplerSession::render_block(
+    const std::span<const LiveMidiEvent> events,
+    const std::span<float> out_left,
+    const std::span<float> out_right,
+    RenderBlockTelemetry& telemetry) noexcept {
+    return render_block_with_queue_internal(
+        nullptr, events, out_left, out_right, telemetry, nullptr);
+}
+
+bool SamplerSession::render_block(
     LiveMidiEventQueue& event_queue,
     const std::span<float> out_left,
     const std::span<float> out_right,
     RenderBlockTelemetry& telemetry) noexcept {
-    telemetry = RenderBlockTelemetry{};
-
-    if (out_left.size() != out_right.size() || out_left.empty() ||
-        out_left.size() > config_.max_block_size) {
-        if (out_left.size() == out_right.size() && !out_left.empty()) {
-            zero_output_spans(out_left, out_right);
-        }
-        telemetry.error_code = SamplerSessionErrorCode::InvalidConfig;
-        return false;
-    }
-
-    const std::uint64_t block_end =
-        current_frame_ + static_cast<std::uint64_t>(out_left.size());
-
-    auto sync_generation = [&](const std::uint64_t observed_gen,
-                               const bool disabled) noexcept -> bool {
-        if (disabled) {
-            telemetry.source_disabled = true;
-            if (event_queue.consumer_generation() != observed_gen ||
-                engine_->active_voice_count() > 0U) {
-                reset_voices_and_sustain();
-                event_queue.set_consumer_generation(observed_gen);
-                ++telemetry.overflow_recoveries;
-            }
-            return true;
-        }
-        if (observed_gen != event_queue.consumer_generation()) {
-            reset_voices_and_sustain();
-            event_queue.set_consumer_generation(observed_gen);
-            ++telemetry.overflow_recoveries;
-            return true;
-        }
-        return false;
-    };
-
-    (void)sync_generation(
-        event_queue.producer_generation(),
-        event_queue.is_source_disabled());
-
-    std::size_t drained_count = 0U;
-    std::size_t inspected = 0U;
-
-    while (inspected < kMaxEventsPerRenderBlock) {
-        if (sync_generation(
-                event_queue.producer_generation(),
-                event_queue.is_source_disabled())) {
-            telemetry.stale_events_discarded += drained_count;
-            drained_count = 0U;
-        }
-
-        LiveMidiEvent ev{};
-        if (!event_queue.try_peek(ev)) {
-            break;
-        }
-        ++inspected;
-
-        const std::uint64_t active_gen = event_queue.consumer_generation();
-        if (ev.generation < active_gen) {
-            event_queue.pop_discard();
-            ++telemetry.stale_events_discarded;
-            continue;
-        }
-        if (ev.generation > active_gen) {
-            reset_voices_and_sustain();
-            event_queue.set_consumer_generation(ev.generation);
-            ++telemetry.overflow_recoveries;
-            telemetry.stale_events_discarded += drained_count;
-            drained_count = 0U;
-            // Re-evaluate this event against the updated generation on next pass.
-            continue;
-        }
-        if (event_queue.is_source_disabled()) {
-            event_queue.pop_discard();
-            ++telemetry.stale_events_discarded;
-            telemetry.source_disabled = true;
-            continue;
-        }
-        if (ev.target_frame >= block_end) {
-            break;
-        }
-
-        event_queue.pop_discard();
-        drained_events_[drained_count++] = ev;
-    }
-
-    // Immediate pre-render recheck (R4 Section 6.3).
-    if (sync_generation(
-            event_queue.producer_generation(),
-            event_queue.is_source_disabled())) {
-        telemetry.stale_events_discarded += drained_count;
-        drained_count = 0U;
-    }
-
-    RenderBlockTelemetry render_telemetry{};
-    const bool ok = render_block(
-        std::span<const LiveMidiEvent>(drained_events_.data(), drained_count),
-        out_left,
-        out_right,
-        render_telemetry);
-
-    render_telemetry.stale_events_discarded += telemetry.stale_events_discarded;
-    render_telemetry.overflow_recoveries += telemetry.overflow_recoveries;
-    render_telemetry.source_disabled =
-        render_telemetry.source_disabled || telemetry.source_disabled;
-    telemetry = render_telemetry;
-    return ok;
+    return render_block_with_queue_internal(
+        &event_queue, {}, out_left, out_right, telemetry, nullptr);
 }
 
 bool SamplerSession::apply_events(
@@ -568,6 +636,7 @@ bool SamplerSession::apply_events(
         }
         ++telemetry.events_processed;
     }
+    sync_base_phase_increment_slots();
     telemetry.active_voices = engine_->active_voice_count();
     telemetry.peak_active_voices =
         std::max(telemetry.peak_active_voices, telemetry.active_voices);
@@ -613,6 +682,7 @@ void SamplerSession::reset_voices_and_sustain() noexcept {
         const SustainResult unused = engine_->set_sustain(ch, 0U);
         (void)unused;
     }
+    sync_base_phase_increment_slots();
 }
 
 std::size_t SamplerSession::max_voices() const noexcept {

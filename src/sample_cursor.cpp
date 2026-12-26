@@ -273,6 +273,41 @@ PlaybackErrorCode evaluate_velocity_gain(
     return PlaybackErrorCode::None;
 }
 
+PlaybackErrorCode compute_base_phase_increment(
+    const VoiceSnapshot& snapshot,
+    const SampleBank& bank,
+    double& out_phase_increment) noexcept {
+    if (!snapshot.active || snapshot.voice_id == 0U) {
+        return PlaybackErrorCode::InvalidCursorState;
+    }
+
+    const ZoneAssetBinding* binding = bank.zone_binding(snapshot.zone.zone_index);
+    if (binding == nullptr) {
+        return PlaybackErrorCode::InvalidSampleBounds;
+    }
+
+    const BoundedSampleAsset* asset = nullptr;
+    const PlaybackErrorCode validate_err = validate_binding_and_asset(
+        bank, snapshot.zone.zone_index, binding->asset_index, binding, asset);
+    if (validate_err != PlaybackErrorCode::None) {
+        return validate_err;
+    }
+
+    const double semitones =
+        static_cast<double>(snapshot.zone.semitone_offset) +
+        static_cast<double>(snapshot.zone.tuning_cents) / 100.0;
+    const double phase_increment =
+        (static_cast<double>(asset->sample_rate) /
+         static_cast<double>(kOfflineOutputSampleRate)) *
+        std::exp2(semitones / 12.0);
+    if (!std::isfinite(phase_increment) || phase_increment < 0.0) {
+        return PlaybackErrorCode::InvalidCursorState;
+    }
+
+    out_phase_increment = phase_increment;
+    return PlaybackErrorCode::None;
+}
+
 PlaybackErrorCode initialize_sample_cursor(
     SampleCursor& cursor,
     const VoiceSnapshot& snapshot,
@@ -306,13 +341,12 @@ PlaybackErrorCode initialize_sample_cursor(
     }
 
     const double position_frames = static_cast<double>(binding->sample_start);
-    const double semitones =
-        static_cast<double>(snapshot.zone.semitone_offset) +
-        static_cast<double>(snapshot.zone.tuning_cents) / 100.0;
-    const double phase_increment =
-        (static_cast<double>(asset->sample_rate) /
-         static_cast<double>(kOfflineOutputSampleRate)) *
-        std::exp2(semitones / 12.0);
+    double phase_increment = 0.0;
+    const PlaybackErrorCode inc_err =
+        compute_base_phase_increment(snapshot, bank, phase_increment);
+    if (inc_err != PlaybackErrorCode::None) {
+        return inc_err;
+    }
 
     // Exact F-07 precision contract:
     // Bypass preserves the exact legacy float expression with no extra arithmetic.

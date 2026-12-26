@@ -82,6 +82,41 @@ KESTREL_NOINLINE void operator delete[](void* ptr, std::size_t) noexcept {
     std::free(ptr);
 }
 
+namespace kestrel {
+
+struct SamplerSessionTestAccess final {
+    using Stage = SamplerSession::RenderConcurrencyStage;
+    using Hook = SamplerSession::RenderConcurrencyTestHook;
+
+    static bool render_block_with_hook(
+        SamplerSession& session,
+        LiveMidiEventQueue& queue,
+        const std::span<float> out_left,
+        const std::span<float> out_right,
+        RenderBlockTelemetry& telemetry,
+        const Hook& hook) noexcept {
+        return session.render_block_with_queue_internal(
+            &queue, {}, out_left, out_right, telemetry, &hook);
+    }
+
+    static bool is_sustain_down(
+        const SamplerSession& session,
+        const std::uint8_t ch) noexcept {
+        return session.engine_->is_sustain_down(ch);
+    }
+
+    static void mutate_cursor_phase_increment_for_test(
+        SamplerSession& session,
+        const std::size_t slot,
+        const double value) noexcept {
+        if (slot < session.cursors_.size()) {
+            session.cursors_[slot].phase_increment = value;
+        }
+    }
+};
+
+} // namespace kestrel
+
 namespace {
 
 static_assert(
@@ -692,6 +727,443 @@ void test_live_offline_parity_suite() {
         steal_cfg);
 }
 
+void trigger_queue_overflow(
+    kestrel::LiveMidiEventQueue& queue,
+    const std::uint64_t frame) noexcept {
+    // Fill remaining capacity so the next push overflows deterministically.
+    while (queue.push(make_live_event(frame, kestrel::LiveMidiEventType::NoteOn, 0U, 72U, 64U)) ==
+           kestrel::SpscPushStatus::Ok) {
+    }
+}
+
+void test_deterministic_spsc_dispatch_interleavings() {
+    TestInstrument inst = make_test_instrument("kse007a_interleaving_test");
+    kestrel::SamplerSessionConfig cfg;
+    cfg.max_block_size = 128U;
+    cfg.voice_config.max_voices = 8U;
+    cfg.voice_config.default_envelope = {1.0F, 50.0F, 0.8F, 50.0F};
+
+    std::vector<float> left(128U, 0.0F);
+    std::vector<float> right(128U, 0.0F);
+
+    using Stage = kestrel::SamplerSessionTestAccess::Stage;
+    using Hook = kestrel::SamplerSessionTestAccess::Hook;
+
+    // 1. Overflow AFTER queue draining but BEFORE first staged event is dispatched.
+    {
+        auto ses_res = kestrel::SamplerSession::create(inst.manifest, inst.bank, cfg);
+        require(ses_res.ok(), "Session create 1");
+        kestrel::SamplerSession& session = *ses_res.session;
+        kestrel::LiveMidiEventQueue queue;
+
+        require(queue.push(make_live_event(0U, kestrel::LiveMidiEventType::SustainPedal, 0U, 64U, 127U)) ==
+                    kestrel::SpscPushStatus::Ok,
+                "Push sustain");
+        require(queue.push(make_live_event(0U, kestrel::LiveMidiEventType::NoteOn, 0U, 60U, 100U)) ==
+                    kestrel::SpscPushStatus::Ok,
+                "Push NoteOn");
+
+        struct HookCtx final {
+            kestrel::LiveMidiEventQueue* q{nullptr};
+            bool fired{false};
+        } ctx{&queue, false};
+
+        Hook hook;
+        hook.user_data = &ctx;
+        hook.on_stage = [](const Stage stage, const std::size_t, void* ud) noexcept {
+            auto* c = static_cast<HookCtx*>(ud);
+            if (!c->fired && stage == Stage::AfterDrainBeforeFirstEvent) {
+                c->fired = true;
+                trigger_queue_overflow(*c->q, 0U);
+            }
+        };
+
+        kestrel::RenderBlockTelemetry tel{};
+        {
+            ScopedNoAllocations guard;
+            require(kestrel::SamplerSessionTestAccess::render_block_with_hook(
+                        session, queue, left, right, tel, hook),
+                    "Render 1 must succeed");
+            require(guard.count() == 0U, "Zero allocations in hook render 1");
+        }
+        require(ctx.fired, "Hook 1 must have fired");
+        require(tel.events_processed == 0U, "Scenario 1: no staged event may be applied");
+        require(tel.stale_events_discarded >= 2U, "Scenario 1: both staged events must be discarded");
+        require(tel.overflow_recoveries >= 1U, "Scenario 1: recovery must trigger");
+        require(session.active_voice_count() == 0U, "Scenario 1: zero active voices");
+        require(!kestrel::SamplerSessionTestAccess::is_sustain_down(session, 0U),
+                "Scenario 1: sustain must be false");
+        require(compute_rms(left) == 0.0 && compute_rms(right) == 0.0,
+                "Scenario 1: output must be silence");
+    }
+
+    // 2. Overflow BETWEEN two staged events (event 0 committed, overflow before event 1).
+    {
+        auto ses_res = kestrel::SamplerSession::create(inst.manifest, inst.bank, cfg);
+        require(ses_res.ok(), "Session create 2");
+        kestrel::SamplerSession& session = *ses_res.session;
+        kestrel::LiveMidiEventQueue queue;
+
+        require(queue.push(make_live_event(0U, kestrel::LiveMidiEventType::SustainPedal, 0U, 64U, 127U)) ==
+                    kestrel::SpscPushStatus::Ok,
+                "Push event 0");
+        require(queue.push(make_live_event(0U, kestrel::LiveMidiEventType::NoteOn, 0U, 60U, 100U)) ==
+                    kestrel::SpscPushStatus::Ok,
+                "Push event 1");
+        require(queue.push(make_live_event(0U, kestrel::LiveMidiEventType::NoteOn, 0U, 64U, 100U)) ==
+                    kestrel::SpscPushStatus::Ok,
+                "Push event 2");
+
+        struct HookCtx final {
+            kestrel::LiveMidiEventQueue* q{nullptr};
+            bool fired{false};
+        } ctx{&queue, false};
+
+        Hook hook;
+        hook.user_data = &ctx;
+        hook.on_stage = [](const Stage stage, const std::size_t index, void* ud) noexcept {
+            auto* c = static_cast<HookCtx*>(ud);
+            if (!c->fired && stage == Stage::BeforeEventValidation && index == 1U) {
+                c->fired = true;
+                trigger_queue_overflow(*c->q, 0U);
+            }
+        };
+
+        kestrel::RenderBlockTelemetry tel{};
+        require(kestrel::SamplerSessionTestAccess::render_block_with_hook(
+                    session, queue, left, right, tel, hook),
+                "Render 2 must succeed");
+        require(ctx.fired, "Hook 2 must have fired");
+        require(tel.events_processed == 1U, "Scenario 2: only event 0 committed before overflow");
+        require(tel.stale_events_discarded >= 2U, "Scenario 2: events 1 & 2 must be discarded");
+        require(tel.overflow_recoveries >= 1U, "Scenario 2: recovery must trigger");
+        require(session.active_voice_count() == 0U, "Scenario 2: voices reset");
+        require(!kestrel::SamplerSessionTestAccess::is_sustain_down(session, 0U),
+                "Scenario 2: sustain reset");
+        require(compute_rms(left) == 0.0 && compute_rms(right) == 0.0,
+                "Scenario 2: output silence after recovery");
+    }
+
+    // 3. Overflow IMMEDIATELY BEFORE event 0's generation validation.
+    {
+        auto ses_res = kestrel::SamplerSession::create(inst.manifest, inst.bank, cfg);
+        require(ses_res.ok(), "Session create 3");
+        kestrel::SamplerSession& session = *ses_res.session;
+        kestrel::LiveMidiEventQueue queue;
+
+        require(queue.push(make_live_event(0U, kestrel::LiveMidiEventType::NoteOn, 0U, 60U, 100U)) ==
+                    kestrel::SpscPushStatus::Ok,
+                "Push event 0");
+
+        struct HookCtx final {
+            kestrel::LiveMidiEventQueue* q{nullptr};
+            bool fired{false};
+        } ctx{&queue, false};
+
+        Hook hook;
+        hook.user_data = &ctx;
+        hook.on_stage = [](const Stage stage, const std::size_t index, void* ud) noexcept {
+            auto* c = static_cast<HookCtx*>(ud);
+            if (!c->fired && stage == Stage::BeforeEventValidation && index == 0U) {
+                c->fired = true;
+                trigger_queue_overflow(*c->q, 0U);
+            }
+        };
+
+        kestrel::RenderBlockTelemetry tel{};
+        require(kestrel::SamplerSessionTestAccess::render_block_with_hook(
+                    session, queue, left, right, tel, hook),
+                "Render 3 must succeed");
+        require(ctx.fired, "Hook 3 must have fired");
+        require(tel.events_processed == 0U, "Scenario 3: event 0 must not be applied");
+        require(tel.stale_events_discarded >= 1U, "Scenario 3: event 0 discarded");
+        require(tel.overflow_recoveries >= 1U, "Scenario 3: recovery triggered");
+        require(session.active_voice_count() == 0U, "Scenario 3: 0 active voices");
+        require(compute_rms(left) == 0.0, "Scenario 3: silence");
+    }
+
+    // 4. Overflow AFTER event committed, WHILE its audio segment is being rendered.
+    //    Recovery must complete within 1 render buffer period (next audio callback).
+    {
+        auto ses_res = kestrel::SamplerSession::create(inst.manifest, inst.bank, cfg);
+        require(ses_res.ok(), "Session create 4");
+        kestrel::SamplerSession& session = *ses_res.session;
+        kestrel::LiveMidiEventQueue queue;
+
+        require(queue.push(make_live_event(0U, kestrel::LiveMidiEventType::SustainPedal, 0U, 64U, 127U)) ==
+                    kestrel::SpscPushStatus::Ok,
+                "Push sustain");
+        require(queue.push(make_live_event(0U, kestrel::LiveMidiEventType::NoteOn, 0U, 60U, 100U)) ==
+                    kestrel::SpscPushStatus::Ok,
+                "Push NoteOn");
+
+        struct HookCtx final {
+            kestrel::LiveMidiEventQueue* q{nullptr};
+            bool fired{false};
+        } ctx{&queue, false};
+
+        Hook hook;
+        hook.user_data = &ctx;
+        hook.on_stage = [](const Stage stage, const std::size_t, void* ud) noexcept {
+            auto* c = static_cast<HookCtx*>(ud);
+            if (!c->fired && stage == Stage::DuringAudioSegment) {
+                c->fired = true;
+                trigger_queue_overflow(*c->q, 128U);
+            }
+        };
+
+        kestrel::RenderBlockTelemetry tel0{};
+        require(kestrel::SamplerSessionTestAccess::render_block_with_hook(
+                    session, queue, left, right, tel0, hook),
+                "Render 4 block 0 must succeed");
+        require(ctx.fired, "Hook 4 must have fired");
+        require(tel0.events_processed == 2U, "Scenario 4: in-flight events committed for block 0");
+
+        // Next callback (1 buffer period later) must immediately recover before rendering.
+        kestrel::RenderBlockTelemetry tel1{};
+        require(session.render_block(queue, left, right, tel1), "Render 4 block 1 must succeed");
+        require(tel1.overflow_recoveries >= 1U, "Scenario 4: recovery on next block (<=1 period)");
+        require(tel1.events_processed == 0U, "Scenario 4: stale events must not replay");
+        require(session.active_voice_count() == 0U, "Scenario 4: voices reset within 1 period");
+        require(!kestrel::SamplerSessionTestAccess::is_sustain_down(session, 0U),
+                "Scenario 4: sustain reset within 1 period");
+        require(compute_rms(left) == 0.0 && compute_rms(right) == 0.0,
+                "Scenario 4: recovered block must output silence");
+    }
+
+    // 5. Source disablement (UINT64_MAX exhaustion) DURING event processing.
+    {
+        auto ses_res = kestrel::SamplerSession::create(inst.manifest, inst.bank, cfg);
+        require(ses_res.ok(), "Session create 5");
+        kestrel::SamplerSession& session = *ses_res.session;
+        kestrel::LiveMidiEventQueue queue;
+        require(queue.reset_after_quiescence(true, true, std::numeric_limits<std::uint64_t>::max()),
+                "Seed UINT64_MAX");
+        require(queue.push(make_live_event(0U, kestrel::LiveMidiEventType::SustainPedal, 0U, 64U, 127U)) ==
+                    kestrel::SpscPushStatus::Ok,
+                "Push sustain");
+        require(queue.push(make_live_event(0U, kestrel::LiveMidiEventType::NoteOn, 0U, 60U, 100U)) ==
+                    kestrel::SpscPushStatus::Ok,
+                "Push NoteOn");
+
+        struct HookCtx final {
+            kestrel::LiveMidiEventQueue* q{nullptr};
+            bool fired{false};
+        } ctx{&queue, false};
+
+        Hook hook;
+        hook.user_data = &ctx;
+        hook.on_stage = [](const Stage stage, const std::size_t index, void* ud) noexcept {
+            auto* c = static_cast<HookCtx*>(ud);
+            if (!c->fired && stage == Stage::BeforeEventValidation && index == 1U) {
+                c->fired = true;
+                trigger_queue_overflow(*c->q, 0U); // Hits UINT64_MAX -> GenerationExhausted
+            }
+        };
+
+        kestrel::RenderBlockTelemetry tel{};
+        require(kestrel::SamplerSessionTestAccess::render_block_with_hook(
+                    session, queue, left, right, tel, hook),
+                "Render 5 must succeed");
+        require(ctx.fired, "Hook 5 must have fired");
+        require(tel.source_disabled, "Scenario 5: source_disabled must be true");
+        require(session.active_voice_count() == 0U, "Scenario 5: voices reset");
+        require(!kestrel::SamplerSessionTestAccess::is_sustain_down(session, 0U),
+                "Scenario 5: sustain reset");
+        require(tel.stale_events_discarded >= 1U, "Scenario 5: staged NoteOn discarded");
+    }
+}
+
+void test_base_phase_increment_ownership() {
+    TempDir dir("kse007a_base_inc_test");
+    std::vector<float> sine_44k(44100U, 0.0F);
+    for (std::size_t i = 0U; i < sine_44k.size(); ++i) {
+        const double ph = 2.0 * 3.14159265358979323846 * 440.0 * static_cast<double>(i) / 44100.0;
+        sine_44k[i] = static_cast<float>(0.25 * std::sin(ph));
+    }
+    write_float32_wav(dir.path / "tone44k.wav", 44100U, 1U, sine_44k);
+
+    kestrel::InstrumentManifest manifest;
+    manifest.schema_version = 1U;
+    manifest.instrument.id = "base_inc_inst";
+    kestrel::GroupDefinition grp;
+    grp.id = "g0";
+    grp.name = "g0";
+    manifest.groups.push_back(grp);
+
+    // Zone A: key 60, root 60, tuning +25 cents.
+    kestrel::ZoneDefinition z_a;
+    z_a.id = "z_a";
+    z_a.group_id = "g0";
+    z_a.key_low = 60U;
+    z_a.key_high = 60U;
+    z_a.root_key = 60U;
+    z_a.velocity_low = 1U;
+    z_a.velocity_high = 127U;
+    z_a.tuning_cents = 25.0F;
+    z_a.sample_path = "tone44k.wav";
+    z_a.sample_rate = 44100U;
+    z_a.channel_count = static_cast<std::uint16_t>(1U);
+    z_a.frame_count = 44100U;
+    z_a.sample_start = 0U;
+    z_a.sample_end = 44100U;
+    manifest.zones.push_back(z_a);
+
+    // Zone B: key 67, root 60 (+7 semitones), tuning -10 cents.
+    kestrel::ZoneDefinition z_b = z_a;
+    z_b.id = "z_b";
+    z_b.key_low = 67U;
+    z_b.key_high = 67U;
+    z_b.tuning_cents = -10.0F;
+    manifest.zones.push_back(z_b);
+
+    auto bank_res = kestrel::load_sample_bank(manifest, dir.path);
+    require(bank_res.ok(), "load_sample_bank must succeed");
+    auto bank = std::make_shared<kestrel::SampleBank>(std::move(*bank_res.bank));
+
+    kestrel::SamplerSessionConfig cfg;
+    cfg.max_block_size = 128U;
+    cfg.voice_config.max_voices = 1U; // Force voice stealing on single slot 0!
+    cfg.voice_config.default_envelope = {1.0F, 10.0F, 1.0F, 5.0F};
+    auto ses_res = kestrel::SamplerSession::create(manifest, bank, cfg);
+    require(ses_res.ok(), "Session create must succeed");
+    kestrel::SamplerSession& session = *ses_res.session;
+
+    std::vector<float> left(128U, 0.0F);
+    std::vector<float> right(128U, 0.0F);
+    kestrel::RenderBlockTelemetry tel{};
+
+    // 1. Trigger Zone A on slot 0.
+    const double expected_a = (44100.0 / 48000.0) * std::exp2(0.25 / 12.0);
+    const kestrel::LiveMidiEvent ev_a[] = {
+        make_live_event(0U, kestrel::LiveMidiEventType::NoteOn, 0U, 60U, 100U),
+    };
+    require(session.render_block(ev_a, left, right, tel), "Render Zone A");
+    const kestrel::VoiceId vid_a = session.base_phase_increment_voice_id_for_slot(0U);
+    require(vid_a != 0U, "Slot 0 must record VoiceId A");
+    require(std::fabs(session.base_phase_increment_for_slot(0U) - expected_a) < 1e-12,
+            "Slot 0 must record exact base_phase_increment for Zone A");
+
+    // 2. Mutate cursor's mutable phase_increment; repeated block for same VoiceId MUST NOT overwrite sidecar!
+    kestrel::SamplerSessionTestAccess::mutate_cursor_phase_increment_for_test(session, 0U, 99.0);
+    require(session.render_block({}, left, right, tel), "Render repeated block");
+    require(session.base_phase_increment_voice_id_for_slot(0U) == vid_a,
+            "VoiceId must remain A");
+    require(std::fabs(session.base_phase_increment_for_slot(0U) - expected_a) < 1e-12,
+            "Sidecar must NEVER be overwritten from mutable cursor.phase_increment");
+
+    // 3. Steal slot 0 with Zone B -> sidecar MUST recalculate to Zone B's baseline!
+    const double expected_b = (44100.0 / 48000.0) * std::exp2((7.0 - 0.10) / 12.0);
+    const kestrel::LiveMidiEvent ev_b[] = {
+        make_live_event(session.current_frame(), kestrel::LiveMidiEventType::NoteOn, 0U, 67U, 100U),
+    };
+    require(session.render_block(ev_b, left, right, tel), "Render stolen Zone B");
+    const kestrel::VoiceId vid_b = session.base_phase_increment_voice_id_for_slot(0U);
+    require(vid_b != 0U && vid_b != vid_a, "Slot 0 must record new VoiceId B after steal");
+    require(std::fabs(session.base_phase_increment_for_slot(0U) - expected_b) < 1e-12,
+            "Stolen slot must recalculate exact Zone B baseline without inheriting Zone A");
+
+    // 4. Release Zone B and render until idle -> sidecar MUST clear to 0.0 / VoiceId 0.
+    const kestrel::LiveMidiEvent ev_off[] = {
+        make_live_event(session.current_frame(), kestrel::LiveMidiEventType::NoteOff, 0U, 67U, 0U),
+    };
+    require(session.render_block(ev_off, left, right, tel), "Render NoteOff");
+    for (int i = 0; i < 10 && session.active_voice_count() > 0U; ++i) {
+        require(session.render_block({}, left, right, tel), "Render release tail");
+    }
+    require(session.active_voice_count() == 0U, "Voice must become idle");
+    require(session.base_phase_increment_voice_id_for_slot(0U) == 0U,
+            "Inactive slot must clear cached VoiceId");
+    require(session.base_phase_increment_for_slot(0U) == 0.0,
+            "Inactive slot must clear cached base_phase_increment");
+}
+
+void test_offline_boundary_and_regression_audit() {
+    TestInstrument inst = make_test_instrument("kse007a_offline_audit");
+
+    // 1. Duplicate-frame events, frame 0, block boundary (128), before/after boundary (127, 129),
+    //    and EOT exactly on block boundary (256 frames = 256 ticks @ 120 BPM? No: @120 BPM, 480 PPQN,
+    //    1 tick = 0.5ms / 24 frames? Wait: 60s / (120 * 480) = 1/960 s/tick = 50 frames/tick!
+    //    So 480 PPQN @ 120 BPM = 50 frames/tick -> 128 frames is not integer ticks, so use PPQN=480,
+    //    tempo=500000 -> 1 tick = 50 frames; use block_size=100 so 100=2 ticks, 200=4 ticks!).
+    kestrel::MidiSequence seq;
+    seq.ppqn = 480U;
+    seq.tempo_events.push_back(kestrel::MidiTempoEvent{0U, 500000U}); // 50 frames/tick
+    seq.end_tick = 4U; // 200 frames = exact multiple of block_size=100
+
+    auto mk_ev = [](const std::uint64_t tick,
+                    const std::uint64_t sidx,
+                    const kestrel::MidiEventType type,
+                    const std::uint8_t d1,
+                    const std::uint8_t d2) {
+        kestrel::MidiEvent e;
+        e.tick = tick;
+        e.track_index = 0U;
+        e.sequence_in_track = sidx;
+        e.type = type;
+        e.channel = 0U;
+        e.data1 = d1;
+        e.data2 = d2;
+        return e;
+    };
+
+    seq.events.push_back(mk_ev(0U, 0U, kestrel::MidiEventType::NoteOn, 60U, 100U));
+    seq.events.push_back(mk_ev(0U, 1U, kestrel::MidiEventType::NoteOn, 64U, 100U)); // duplicate frame 0
+    seq.events.push_back(mk_ev(2U, 2U, kestrel::MidiEventType::NoteOff, 60U, 0U)); // exact boundary frame 100
+    seq.events.push_back(mk_ev(4U, 3U, kestrel::MidiEventType::NoteOn, 67U, 100U)); // exact EOT frame 200
+
+    kestrel::OfflineRenderConfig cfg;
+    cfg.block_size = 100U;
+    cfg.voice_config.default_envelope = {1.0F, 10.0F, 1.0F, 20.0F};
+    cfg.auto_all_notes_off_at_eot = true;
+
+    const auto res_eot_on = kestrel::render_midi_to_buffer(inst.manifest, *inst.bank, seq, cfg);
+    require(res_eot_on.ok(), "EOT-on-boundary render must succeed");
+    require(res_eot_on.report->eot_frame == 200U, "EOT frame must be 200");
+    require(!res_eot_on.report->tail_budget_exhausted, "Auto EOT release must finish within tail budget");
+
+    // 2. auto_all_notes_off_at_eot = false with tight max_tail_frames -> tail_budget_exhausted.
+    kestrel::OfflineRenderConfig cfg_no_eot = cfg;
+    cfg_no_eot.auto_all_notes_off_at_eot = false;
+    cfg_no_eot.max_tail_frames = 300U;
+    const auto res_eot_off = kestrel::render_midi_to_buffer(inst.manifest, *inst.bank, seq, cfg_no_eot);
+    require(res_eot_off.ok(), "auto_all_notes_off_at_eot=false render must succeed");
+    require(res_eot_off.report->tail_budget_exhausted, "Held voice must exhaust 300-frame tail");
+    require(res_eot_off.report->rendered_frames == 500U, "Rendered frames must equal 200 + 300");
+
+    // 3. Offline convolution still succeeds in render_midi_to_buffer while rejected in SamplerSession::create.
+    kestrel::ConvolutionIrRegistry registry;
+    kestrel::ConvolutionIrSource ir_src;
+    ir_src.interleaved_samples.assign(64U, 0.0F);
+    ir_src.interleaved_samples[0] = 1.0F;
+    ir_src.sample_rate = 48000U;
+    ir_src.channel_count = 1U;
+    ir_src.layout = kestrel::IrChannelLayout::Mono;
+    auto ir_res = kestrel::prepare_impulse_response(ir_src, registry);
+    require(ir_res.ok(), "IR prepare must succeed");
+
+    kestrel::OfflineRenderConfig conv_cfg = cfg;
+    conv_cfg.bus_config.enabled = true;
+    kestrel::BusDefinition src_bus;
+    src_bus.id = "bus_1";
+    conv_cfg.bus_config.buses.push_back(src_bus);
+    kestrel::AuxBusDefinition aux_bus;
+    aux_bus.processing.id = "aux_rev";
+    aux_bus.convolution.enabled = true;
+    aux_bus.convolution.ir = ir_res.ir;
+    conv_cfg.bus_config.aux_buses.push_back(aux_bus);
+    kestrel::AuxSendDefinition send_def;
+    send_def.id = "s1";
+    send_def.source_bus_id = "bus_1";
+    send_def.destination_aux_id = "aux_rev";
+    conv_cfg.bus_config.aux_sends.push_back(send_def);
+
+    const auto conv_res = kestrel::render_midi_to_buffer(inst.manifest, *inst.bank, seq, conv_cfg);
+    require(conv_res.ok(), "Offline convolution render must remain supported");
+    require(conv_res.report->rendered_frames > conv_res.report->eot_frame,
+            "Offline convolution must render tail frames");
+}
+
 } // namespace
 
 int main() {
@@ -699,7 +1171,10 @@ int main() {
         test_creation_lifetime_and_live_convolution_rejection();
         test_rt_no_allocations_and_subblock_events();
         test_spsc_overflow_recovery_in_session();
+        test_deterministic_spsc_dispatch_interleavings();
+        test_base_phase_increment_ownership();
         test_live_offline_parity_suite();
+        test_offline_boundary_and_regression_audit();
         std::cout << "kestrel_sampler_session_tests: PASS\n";
         return 0;
     } catch (const std::exception& ex) {

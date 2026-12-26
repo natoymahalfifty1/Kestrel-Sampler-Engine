@@ -154,8 +154,31 @@ public:
         return base_phase_increment_.size();
     }
 
+    /// Returns the cached unbent base phase increment for `slot` (0.0 if inactive or out of range).
+    [[nodiscard]] double base_phase_increment_for_slot(const std::size_t slot) const noexcept {
+        return (slot < base_phase_increment_.size()) ? base_phase_increment_[slot] : 0.0;
+    }
+
+    /// Returns the VoiceId associated with `base_phase_increment_for_slot(slot)` (0 if inactive).
+    [[nodiscard]] VoiceId base_phase_increment_voice_id_for_slot(const std::size_t slot) const noexcept {
+        return (slot < base_phase_increment_voice_ids_.size()) ? base_phase_increment_voice_ids_[slot] : 0U;
+    }
+
 private:
     friend struct OfflineSessionAccess;
+    friend struct SamplerSessionTestAccess;
+
+    enum class RenderConcurrencyStage : std::uint8_t {
+        AfterDrainBeforeFirstEvent = 0,
+        BeforeEventValidation,
+        AfterEventCommitBeforeSegmentRender,
+        DuringAudioSegment,
+    };
+
+    struct RenderConcurrencyTestHook final {
+        void (*on_stage)(RenderConcurrencyStage stage, std::size_t index, void* user_data) noexcept{nullptr};
+        void* user_data{nullptr};
+    };
 
     SamplerSession() = default;
 
@@ -164,6 +187,18 @@ private:
         std::shared_ptr<const SampleBank> samples,
         const SamplerSessionConfig& config,
         bool allow_convolution);
+
+    [[nodiscard]] bool render_block_with_queue_internal(
+        LiveMidiEventQueue* event_queue,
+        std::span<const LiveMidiEvent> span_events,
+        std::span<float> out_left,
+        std::span<float> out_right,
+        RenderBlockTelemetry& telemetry,
+        const RenderConcurrencyTestHook* hook) noexcept;
+
+    [[nodiscard]] bool sync_queue_generation(
+        LiveMidiEventQueue& event_queue,
+        RenderBlockTelemetry& telemetry) noexcept;
 
     [[nodiscard]] bool apply_live_event(
         const LiveMidiEvent& ev,
@@ -188,6 +223,7 @@ private:
 
     std::vector<SampleCursor> cursors_;
     std::vector<double> base_phase_increment_;
+    std::vector<VoiceId> base_phase_increment_voice_ids_;
     std::vector<VoiceFilterState> filter_states_;
     std::vector<float> env_scratch_;
     std::vector<float> block_left_;
