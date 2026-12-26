@@ -1,3 +1,4 @@
+#include "kestrel/platform_windows/host_diagnostics.hpp"
 #include "kestrel/platform_windows/wasapi_audio_device.hpp"
 #include "kestrel/platform_windows/winmm_midi_device.hpp"
 
@@ -1160,6 +1161,161 @@ void test_wasapi_rpc_e_changed_mode_and_early_worker_exit() {
     }
 }
 
+void test_kestrel_win_host_cli_selection_and_diagnostics() {
+    // 1. CLI parsing: help, list, valid playback, and invalid/missing/conflicting args.
+    {
+        const char* argv_help[] = {"kestrel_win_host", "--help"};
+        const auto r = kestrel::platform_windows::parse_host_cli_args(2, argv_help);
+        require(r.ok && r.options.show_help, "--help must parse");
+        require(kestrel::platform_windows::format_host_cli_help("kestrel_win_host").find("--list-audio") !=
+                    std::string::npos,
+                "Help text must document --list-audio");
+    }
+    {
+        const char* argv_list[] = {"kestrel_win_host", "--list-audio", "--list-midi"};
+        const auto r = kestrel::platform_windows::parse_host_cli_args(3, argv_list);
+        require(r.ok && r.options.list_audio && r.options.list_midi, "--list-audio/--list-midi must parse");
+    }
+    {
+        const char* argv_missing_manifest[] = {"kestrel_win_host", "--audio-default", "--no-midi"};
+        require(!kestrel::platform_windows::parse_host_cli_args(3, argv_missing_manifest).ok,
+                "Missing --manifest must fail");
+    }
+    {
+        const char* argv_missing_audio[] = {"kestrel_win_host", "--manifest", "m.json", "--no-midi"};
+        require(!kestrel::platform_windows::parse_host_cli_args(4, argv_missing_audio).ok,
+                "Missing explicit audio device selection must fail");
+    }
+    {
+        const char* argv_conflict_audio[] = {
+            "kestrel_win_host", "--manifest", "m.json", "--audio-default", "--audio-device", "d0", "--no-midi"};
+        require(!kestrel::platform_windows::parse_host_cli_args(7, argv_conflict_audio).ok,
+                "Conflicting audio flags must fail");
+    }
+    {
+        const char* argv_conflict_midi[] = {
+            "kestrel_win_host", "--manifest", "m.json", "--audio-default", "--no-midi", "--midi-port", "0"};
+        require(!kestrel::platform_windows::parse_host_cli_args(7, argv_conflict_midi).ok,
+                "Conflicting MIDI flags must fail");
+    }
+    {
+        const char* argv_bad_block[] = {
+            "kestrel_win_host", "--manifest", "m.json", "--audio-default", "--no-midi", "--block-size", "99999"};
+        require(!kestrel::platform_windows::parse_host_cli_args(7, argv_bad_block).ok,
+                "Out-of-range --block-size must fail");
+    }
+    {
+        const char* argv_bad_flag[] = {"kestrel_win_host", "--unknown-flag"};
+        require(!kestrel::platform_windows::parse_host_cli_args(2, argv_bad_flag).ok,
+                "Unknown CLI flag must fail");
+    }
+    {
+        const char* argv_valid[] = {
+            "kestrel_win_host", "--manifest", "m.json", "--audio-device", "dev0",
+            "--midi-port", "0", "--block-size", "256", "--allow-degraded",
+            "--diag-interval-ms", "500", "--duration-sec", "10", "--csv", "diag.csv"};
+        const auto r = kestrel::platform_windows::parse_host_cli_args(
+            static_cast<int>(std::size(argv_valid)), argv_valid);
+        require(r.ok && r.options.manifest_path == "m.json" &&
+                    r.options.audio_device_id == "dev0" && r.options.midi_port_id == "0" &&
+                    r.options.max_block_size == 256U && r.options.allow_degraded_scheduling &&
+                    r.options.diag_interval_ms == 500U && r.options.duration_sec == 10U &&
+                    r.options.csv_path == "diag.csv",
+                "Valid full playback CLI args must parse");
+    }
+
+    // 2. Audio & MIDI selection validation (unique, default, missing, ambiguous).
+    {
+        const std::vector<kestrel::AudioDeviceInfo> devs = {
+            {"id0", "Speakers", true},
+            {"id1", "Headphones", false},
+        };
+        require(kestrel::platform_windows::select_audio_device(devs, "id1", false).ok,
+                "Explicit audio ID selection succeeds");
+        require(kestrel::platform_windows::select_audio_device(devs, "", true).selected.id == "id0",
+                "Default audio selection succeeds");
+        require(!kestrel::platform_windows::select_audio_device(devs, "missing", false).ok,
+                "Missing audio ID must fail");
+        const std::vector<kestrel::AudioDeviceInfo> dup_devs = {
+            {"dup", "A", true},
+            {"dup", "B", true},
+        };
+        require(!kestrel::platform_windows::select_audio_device(dup_devs, "dup", false).ok,
+                "Ambiguous audio ID must fail");
+        require(!kestrel::platform_windows::select_audio_device(dup_devs, "", true).ok,
+                "Ambiguous default audio must fail");
+    }
+    {
+        const std::vector<kestrel::MidiPortInfo> ports = {
+            {0U, "0", "USB Keyboard"},
+            {1U, "1", "Loopback"},
+        };
+        require(kestrel::platform_windows::select_midi_port(ports, "1").selected.port_index == 1U,
+                "MIDI selection by ID succeeds");
+        require(kestrel::platform_windows::select_midi_port(ports, "USB Keyboard").selected.port_index == 0U,
+                "MIDI selection by unique name succeeds");
+        require(!kestrel::platform_windows::select_midi_port(ports, "missing").ok,
+                "Missing MIDI port must fail");
+        const std::vector<kestrel::MidiPortInfo> dup_ports = {
+            {0U, "0", "SameName"},
+            {1U, "1", "SameName"},
+        };
+        require(!kestrel::platform_windows::select_midi_port(dup_ports, "SameName").ok,
+                "Ambiguous MIDI port name must fail");
+    }
+
+    // 3. Real WASAPI timing telemetry & diagnostics formatting.
+    {
+        TempDir dir("kse_win_host_diag");
+        auto session = make_test_session(dir, 512U);
+        auto st = std::make_shared<MockWasapiState>();
+        kestrel::platform_windows::WasapiAudioDevice dev(std::make_unique<MockWasapiBackend>(st));
+        kestrel::LiveHostConfig cfg;
+        kestrel::LiveMidiEventQueue queue;
+
+        require(dev.open(cfg, *session, queue).code == kestrel::AudioDeviceErrorCode::None, "Open diag");
+        require(dev.start().code == kestrel::AudioDeviceErrorCode::None, "Start diag");
+        st->push_packet({0U, 0, 0, 0});
+        st->push_packet({256U, 0, 0, 0});
+        st->wait_packets_done(2U);
+        require(dev.stop_and_quiesce(), "Stop diag");
+
+        const auto audio_tel = dev.telemetry_snapshot();
+        const auto timing_tel = dev.timing_telemetry_snapshot();
+        require(audio_tel.callback_count == 2U && timing_tel.sample_count == 2U,
+                "Timing telemetry sample_count must match callback_count");
+        require(timing_tel.min_duration_ns <= timing_tel.max_duration_ns &&
+                    timing_tel.total_duration_ns >= timing_tel.max_duration_ns,
+                "Timing min/max/total invariants must hold");
+        std::uint64_t hist_sum = 0U;
+        for (const auto c : timing_tel.histogram_buckets) {
+            hist_sum += c;
+        }
+        require(hist_sum == 2U, "Histogram bucket sum must equal sample_count");
+
+        kestrel::MidiInputTelemetry midi_tel{};
+        midi_tel.messages_decoded = 4U;
+        midi_tel.messages_enqueued = 4U;
+        midi_tel.winmm_moredata_count = 1U;
+        const auto snap = kestrel::platform_windows::collect_host_diagnostics_snapshot(
+            1250ULL, dev.negotiated_buffer_frames(), audio_tel, timing_tel, midi_tel, 0U);
+        const std::string line = kestrel::platform_windows::format_diagnostics_line(snap);
+        const std::string summary = kestrel::platform_windows::format_diagnostics_summary(
+            snap, "dev0", "Mock Audio", "0", "Mock MIDI", "m.json");
+        const std::string csv_hdr = kestrel::platform_windows::diagnostics_csv_header();
+        const std::string csv_row = kestrel::platform_windows::format_diagnostics_csv_row(snap);
+
+        require(line.find("cb=2") != std::string::npos && line.find("midi(dec/enq/more/ovf/err)=4/4/1/0/0") != std::string::npos,
+                "Formatted diagnostics line must include audio and MIDI counters");
+        require(summary.find("estimated period:") != std::string::npos &&
+                    summary.find("AUDCLNT_E_BUFFER_TOO_LARGE") != std::string::npos &&
+                    summary.find("WAIT_TIMEOUT") != std::string::npos,
+                "Summary must distinguish measured values, estimates, HW underruns, and SW timeouts");
+        require(!csv_hdr.empty() && !csv_row.empty(), "CSV header and row must be non-empty");
+        dev.close();
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1172,6 +1328,7 @@ int main() {
         test_wasapi_format_negotiation_branches();
         test_winmm_open_start_failure_rollback_and_retry();
         test_wasapi_rpc_e_changed_mode_and_early_worker_exit();
+        test_kestrel_win_host_cli_selection_and_diagnostics();
         std::cout << "kestrel_platform_windows_tests: PASS\n";
         return 0;
     } catch (const std::exception& ex) {

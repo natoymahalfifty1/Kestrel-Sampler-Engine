@@ -49,6 +49,7 @@ endif()
 
 if(WIN32)
     add_library(kestrel_platform_windows
+        src/platform_windows/host_diagnostics.cpp
         src/platform_windows/wasapi_audio_device.cpp
         src/platform_windows/winmm_midi_device.cpp
     )
@@ -69,6 +70,17 @@ if(WIN32)
         target_compile_options(kestrel_platform_windows PRIVATE /W4 /WX /permissive-)
     else()
         target_compile_options(kestrel_platform_windows PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+
+    add_executable(kestrel_win_host
+        src/platform_windows/win_host_main.cpp
+    )
+    target_link_libraries(kestrel_win_host PRIVATE kestrel_platform_windows)
+    target_compile_features(kestrel_win_host PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(kestrel_win_host PRIVATE /W4 /WX /permissive-)
+    else()
+        target_compile_options(kestrel_win_host PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
 endif()
 

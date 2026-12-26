@@ -65,3 +65,8 @@ jobs:
         run: cmake --build build-win --config Release --parallel
       - name: Test
         run: ctest --test-dir build-win -C Release --output-on-failure
+      - name: Windows Host CLI Smoke Tests
+        run: |
+          ./build-win/Release/kestrel_win_host.exe --help
+          ./build-win/Release/kestrel_win_host.exe --list-audio
+          ./build-win/Release/kestrel_win_host.exe --list-midi
