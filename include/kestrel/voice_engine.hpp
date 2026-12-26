@@ -140,6 +140,14 @@ struct AllNotesOffResult final {
     std::size_t affected_count{0U};
 };
 
+struct ChannelAllNotesOffResult final {
+    VoiceEventStatus status{VoiceEventStatus::Ok};
+    std::size_t affected_count{0U};
+    std::size_t release_trigger_spawned_count{0U};
+    bool release_trigger_stolen{false};
+    bool release_trigger_id_exhausted{false};
+};
+
 struct VoiceSnapshot final {
     bool active{false};
     VoiceId voice_id{0U};
@@ -152,6 +160,7 @@ struct VoiceSnapshot final {
     bool is_one_shot{false};
     EnvelopeStage stage{EnvelopeStage::Idle};
     float envelope_level{0.0F};
+    double pitch_ratio{1.0};
     VoiceZoneSnapshot zone{};
 };
 
@@ -191,6 +200,26 @@ public:
 
     /// Real-time safe (no allocation, no locks, bounded O(max_voices)).
     [[nodiscard]] AllNotesOffResult channel_all_notes_off(std::uint8_t channel) noexcept;
+
+    /// MIDI CC120 All Sound Off: immediately stops all active voices on `channel`,
+    /// clears `channel` sustain state and deferred flags, and does NOT trigger
+    /// release articulations or affect other channels.
+    /// Real-time safe (no allocation, no locks, bounded O(max_voices)).
+    [[nodiscard]] AllNotesOffResult channel_all_sound_off(std::uint8_t channel) noexcept;
+
+    /// MIDI CC123 All Notes Off: applies normal note-off semantics to all active
+    /// non-releasing non-one-shot voices on `channel`, respecting CC64 sustain
+    /// and configured release articulations without affecting other channels.
+    /// Real-time safe (no allocation, no locks, bounded O(max_voices)).
+    [[nodiscard]] ChannelAllNotesOffResult channel_cc123_all_notes_off(std::uint8_t channel) noexcept;
+
+    /// Real-time safe (no allocation, no locks, bounded O(1)).
+    [[nodiscard]] VoiceEventStatus set_pitch_bend(
+        std::uint8_t channel,
+        double pitch_ratio) noexcept;
+
+    /// Real-time safe (no allocation, no locks, bounded O(1)).
+    [[nodiscard]] double channel_pitch_ratio(std::uint8_t channel) const noexcept;
 
     /// Real-time safe (no allocation, no locks, bounded O(max_voices)).
     [[nodiscard]] std::size_t all_notes_off() noexcept;
@@ -280,6 +309,7 @@ private:
     CompiledEnvelope compiled_adsr_{};
     CompiledOneShotEnvelope compiled_one_shot_{};
     std::array<bool, kMidiChannelCount> sustain_down_{};
+    std::array<double, kMidiChannelCount> channel_pitch_ratio_{};
     std::vector<VoiceSlot> voices_;
     std::vector<PendingRelease> pending_releases_;
     VoiceId next_voice_id_{1U};

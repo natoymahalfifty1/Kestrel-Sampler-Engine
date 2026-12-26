@@ -163,6 +163,7 @@ VoiceEngineCreateResult VoiceEngine::create(const VoiceEngineConfig& config) {
     engine.config_ = config;
     engine.compiled_adsr_ = adsr;
     engine.compiled_one_shot_ = one_shot;
+    engine.channel_pitch_ratio_.fill(1.0);
     engine.voices_.resize(config.max_voices);
     engine.pending_releases_.resize(config.max_voices);
 
@@ -591,6 +592,90 @@ AllNotesOffResult VoiceEngine::channel_all_notes_off(const std::uint8_t channel)
     return AllNotesOffResult{VoiceEventStatus::Ok, affected};
 }
 
+AllNotesOffResult VoiceEngine::channel_all_sound_off(const std::uint8_t channel) noexcept {
+    if (channel >= kMidiChannelCount) {
+        return AllNotesOffResult{VoiceEventStatus::InvalidInput, 0U};
+    }
+
+    sustain_down_[channel] = false;
+    std::size_t terminated = 0U;
+    for (VoiceSlot& slot : voices_) {
+        if (slot.active && slot.channel == channel) {
+            slot = VoiceSlot{};
+            ++terminated;
+        }
+    }
+    return AllNotesOffResult{VoiceEventStatus::Ok, terminated};
+}
+
+ChannelAllNotesOffResult VoiceEngine::channel_cc123_all_notes_off(
+    const std::uint8_t channel) noexcept {
+    if (channel >= kMidiChannelCount) {
+        return ChannelAllNotesOffResult{VoiceEventStatus::InvalidInput, 0U, 0U, false, false};
+    }
+
+    std::size_t affected = 0U;
+    std::size_t pending_count = 0U;
+    const bool sustain_held = sustain_down_[channel];
+
+    for (VoiceSlot& slot : voices_) {
+        if (slot.active &&
+            slot.channel == channel &&
+            slot.stage != EnvelopeStage::Idle &&
+            slot.stage != EnvelopeStage::Release &&
+            !slot.is_one_shot) {
+            if (sustain_held) {
+                slot.sustain_deferred = true;
+            } else {
+                if (slot.has_release_zone) {
+                    pending_releases_[pending_count++] = PendingRelease{
+                        slot.channel, slot.midi_key, slot.note_on_velocity, slot.release_zone
+                    };
+                }
+                trigger_slot_release(slot);
+            }
+            ++affected;
+        }
+    }
+
+    std::size_t spawned_count = 0U;
+    bool stolen = false;
+    bool id_exhausted = false;
+    for (std::size_t i = 0U; i < pending_count; ++i) {
+        const ReleaseSpawnOutcome rel_out = spawn_release_voice(pending_releases_[i]);
+        if (rel_out.voice_id.has_value()) {
+            ++spawned_count;
+        }
+        if (rel_out.stolen.has_value()) {
+            stolen = true;
+        }
+        if (rel_out.id_exhausted) {
+            id_exhausted = true;
+        }
+    }
+
+    return ChannelAllNotesOffResult{
+        VoiceEventStatus::Ok, affected, spawned_count, stolen, id_exhausted
+    };
+}
+
+VoiceEventStatus VoiceEngine::set_pitch_bend(
+    const std::uint8_t channel,
+    const double pitch_ratio) noexcept {
+    if (channel >= kMidiChannelCount || !std::isfinite(pitch_ratio) || pitch_ratio <= 0.0) {
+        return VoiceEventStatus::InvalidInput;
+    }
+    channel_pitch_ratio_[channel] = pitch_ratio;
+    return VoiceEventStatus::Ok;
+}
+
+double VoiceEngine::channel_pitch_ratio(const std::uint8_t channel) const noexcept {
+    if (channel >= kMidiChannelCount) {
+        return 1.0;
+    }
+    return channel_pitch_ratio_[channel];
+}
+
 std::size_t VoiceEngine::all_notes_off() noexcept {
     sustain_down_.fill(false);
     std::size_t affected = 0U;
@@ -843,6 +928,7 @@ VoiceSnapshot VoiceEngine::make_snapshot(
         slot.is_one_shot,
         slot.stage,
         slot.envelope_level,
+        channel_pitch_ratio(slot.channel),
         slot.zone
     };
 }

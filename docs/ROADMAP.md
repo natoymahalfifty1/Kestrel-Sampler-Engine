@@ -61,8 +61,8 @@
 - [x] DSP-007 — Partitioned Convolution Reverb (accepted 2026-12-25 after implementation across PR #32/#33/#34/#35/#36; DSP-007e benchmark evidence, 15-file reproducible listening pack, 26/26 Release CTest on MSVC/GCC/Clang, CI #169, independent PCM signal-quality checks, and the user's explicit acceptance of delegated objective signal-quality review. Human playback audition was not performed or claimed; the user explicitly accepted this alternative basis for this milestone).
 
 ## KSE-007 — Live Windows Host and MIDI
-- [ ] **KSE-007a** — Portable `SpscRingBuffer` (non-wrapping generation recovery & `UINT64_MAX` fail-closed disablement), `LiveMidiEvent`, `SamplerSession` (rejecting live convolution, `base_phase_increment_` sidecar preserving 48-byte `SampleCursor`), and shared live/offline `offline_renderer` path (implemented; pending independent review).
-- [ ] **KSE-007b** — `VoiceEngine` channel pitch-bend state + `SamplerSession` coordination (`±2` st default, asymmetric 14-bit normalization), `NoteOn` vel `0` -> `NoteOff`, `CC120` All Sound Off, `CC123` All Notes Off.
+- [x] **KSE-007a** — Portable `SpscRingBuffer` (non-wrapping generation recovery & `UINT64_MAX` fail-closed disablement), `LiveMidiEvent`, `SamplerSession` (rejecting live convolution, `base_phase_increment_` sidecar preserving 48-byte `SampleCursor`), and shared live/offline `offline_renderer` path (accepted and merged via PR #37, commit `54137c54cdd53c0bd0e0e050220ff19f37ad1ad6`).
+- [ ] **KSE-007b** — `VoiceEngine` channel pitch-bend state + `SamplerSession` coordination (`±2` st default, asymmetric 14-bit normalization), `NoteOn` vel `0` -> `NoteOff`, `CC120` All Sound Off, `CC123` All Notes Off (implemented; pending independent review).
 - [ ] **KSE-007c** — `kestrel_platform_windows`: WASAPI Shared Mode + MMCSS (`Pro Audio` -> `Audio` -> degraded) + `IMidiInputDevice` (`WinMM` initial backend).
 - [ ] **KSE-007d** — `kestrel_win_host` CLI host, live device latency/xrun diagnostics, and user device listening acceptance.
 

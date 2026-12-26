@@ -947,6 +947,101 @@ void test_bounded_zone_selector_note_on_integration() {
             "bounded select() and note_on(BoundedZoneSelector) must perform zero allocations");
 }
 
+void test_pitch_bend_and_cc120_cc123() {
+    const auto sel = make_test_selector(true, true);
+    kestrel::VoiceEngineConfig cfg;
+    cfg.max_voices = 8U;
+    cfg.default_envelope = {1.0F, 10.0F, 1.0F, 20.0F};
+    cfg.trigger_release_articulation = true;
+    cfg.release_articulation_envelope = {0.0F, 15.0F};
+    auto eng_res = kestrel::VoiceEngine::create(cfg);
+    require(eng_res.ok(), "VoiceEngine::create must succeed");
+    auto& engine = *eng_res.engine;
+
+    ScopedNoAllocations guard;
+
+    // 1. Default pitch_ratio is 1.0 on all channels; invalid channel/ratio rejected.
+    for (std::uint8_t ch = 0U; ch < 16U; ++ch) {
+        require(engine.channel_pitch_ratio(ch) == 1.0, "Default channel pitch ratio must be 1.0");
+    }
+    require(engine.set_pitch_bend(16U, 1.0) == kestrel::VoiceEventStatus::InvalidInput,
+            "Channel >= 16 must be rejected");
+    require(engine.set_pitch_bend(0U, 0.0) == kestrel::VoiceEventStatus::InvalidInput,
+            "Non-positive pitch ratio must be rejected");
+    require(engine.set_pitch_bend(0U, -1.0) == kestrel::VoiceEventStatus::InvalidInput,
+            "Negative pitch ratio must be rejected");
+    require(engine.set_pitch_bend(0U, std::numeric_limits<double>::quiet_NaN()) ==
+                kestrel::VoiceEventStatus::InvalidInput,
+            "NaN pitch ratio must be rejected");
+
+    // 2. Per-channel pitch bend isolation & VoiceSnapshot::pitch_ratio inheritance.
+    require(engine.set_pitch_bend(0U, 1.125) == kestrel::VoiceEventStatus::Ok,
+            "Valid set_pitch_bend on ch 0 must succeed");
+    require(engine.channel_pitch_ratio(0U) == 1.125, "Ch 0 pitch ratio mismatch");
+    require(engine.channel_pitch_ratio(1U) == 1.0, "Ch 1 pitch ratio must remain 1.0");
+
+    const auto n0 = engine.note_on(sel, 0U, 60U, 100U);
+    const auto n1 = engine.note_on(sel, 1U, 62U, 100U);
+    require(n0.status == kestrel::VoiceEventStatus::Ok && n1.status == kestrel::VoiceEventStatus::Ok,
+            "NoteOn on ch 0 and ch 1 must succeed");
+    const auto snap0 = engine.voice_snapshot_by_id(n0.voice_id);
+    const auto snap1 = engine.voice_snapshot_by_id(n1.voice_id);
+    require(snap0.has_value() && snap0->pitch_ratio == 1.125,
+            "VoiceSnapshot on ch 0 must inherit 1.125");
+    require(snap1.has_value() && snap1->pitch_ratio == 1.0,
+            "VoiceSnapshot on ch 1 must remain 1.0");
+
+    // 3. CC120 All Sound Off on ch 0: immediate stop, clears sustain/deferred,
+    //    NO release articulation, leaves ch 1 and pitch bend untouched.
+    (void)engine.set_sustain(0U, 127U);
+    (void)engine.note_off(0U, 60U); // Deferred by sustain
+    const auto cc120 = engine.channel_all_sound_off(0U);
+    require(cc120.status == kestrel::VoiceEventStatus::Ok && cc120.affected_count == 1U,
+            "CC120 must terminate ch 0 voice");
+    require(!engine.is_sustain_down(0U), "CC120 must clear ch 0 sustain");
+    require(!engine.voice_snapshot_by_id(n0.voice_id).has_value(),
+            "CC120 must immediately deactivate ch 0 voice");
+    require(engine.active_voice_count() == 1U,
+            "CC120 must NOT spawn release articulation and must NOT stop ch 1");
+    require(engine.voice_snapshot_by_id(n1.voice_id).has_value(),
+            "Ch 1 voice must remain active after CC120 on ch 0");
+    require(engine.channel_pitch_ratio(0U) == 1.125 && engine.channel_pitch_ratio(1U) == 1.0,
+            "CC120 must not reset pitch bend state");
+
+    // 4. CC123 All Notes Off on ch 1 with sustain down: defers release until pedal-up,
+    //    then spawns release articulation on pedal-up.
+    (void)engine.set_sustain(1U, 127U);
+    const auto cc123_sus = engine.channel_cc123_all_notes_off(1U);
+    require(cc123_sus.status == kestrel::VoiceEventStatus::Ok && cc123_sus.affected_count == 1U,
+            "CC123 must mark ch 1 voice");
+    const auto snap1_def = engine.voice_snapshot_by_id(n1.voice_id);
+    require(snap1_def.has_value() && snap1_def->sustain_deferred &&
+                snap1_def->stage != kestrel::EnvelopeStage::Release,
+            "CC123 under CC64 sustain must defer release");
+    require(cc123_sus.release_trigger_spawned_count == 0U,
+            "CC123 under sustain must not spawn release articulation yet");
+
+    const auto ped_up = engine.set_sustain(1U, 0U);
+    require(ped_up.released_count == 1U && ped_up.release_trigger_spawned_count == 1U,
+            "Pedal-up after CC123 must release deferred voice and spawn release articulation");
+    const auto snap1_rel = engine.voice_snapshot_by_id(n1.voice_id);
+    require(snap1_rel.has_value() && snap1_rel->stage == kestrel::EnvelopeStage::Release,
+            "Deferred ch 1 voice must enter Release on pedal-up");
+
+    // 5. CC123 without sustain: immediate normal release + release articulation on ch 0,
+    //    leaving ch 1 untouched.
+    const auto n0b = engine.note_on(sel, 0U, 64U, 100U);
+    require(n0b.status == kestrel::VoiceEventStatus::Ok, "NoteOn ch 0");
+    const auto cc123_nosus = engine.channel_cc123_all_notes_off(0U);
+    require(cc123_nosus.status == kestrel::VoiceEventStatus::Ok &&
+                cc123_nosus.affected_count == 1U &&
+                cc123_nosus.release_trigger_spawned_count == 1U,
+            "CC123 without sustain must enter Release and spawn release articulation");
+
+    require(g_allocation_count.load() == 0U,
+            "Pitch Bend, CC120, and CC123 in VoiceEngine must perform zero allocations");
+}
+
 } // namespace
 
 int main() {
@@ -962,6 +1057,7 @@ int main() {
         test_uint64_max_identity_exhaustion();
         test_slot_voice_id_and_advance_slot_envelope();
         test_bounded_zone_selector_note_on_integration();
+        test_pitch_bend_and_cc120_cc123();
         std::cout << "All VoiceEngine tests passed (0 real-time allocations).\n";
         return 0;
     } catch (const std::exception& error) {
