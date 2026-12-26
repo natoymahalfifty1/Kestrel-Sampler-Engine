@@ -1,6 +1,6 @@
 # Kestrel Sampler Engine — Canonical Project Ledger
 
-**Revision:** 1.1  
+**Revision:** 1.2  
 **Updated:** 2026-12-26 (Asia/Manila)  
 **Status:** Active — canonical continuity and decision record  
 **Repository:** `natoymahalfifty1/Kestrel-Sampler-Engine`
@@ -68,19 +68,22 @@ A passing unit test, non-zero render, or successful GUI startup is not proof of 
 | DSP-001b WindowedSinc32 | Blueprint accepted | Design acceptance recorded. |
 | DSP-002 velocity response | Plan revised | Discrete sample-layer selection differs from amplitude velocity curve. |
 | DSP-003 SVF filters | Implemented and formally accepted 2026-12-21 | 21 SVF tests across MSVC/GCC/Clang; 18 CTest suites at milestone; exact golden regression; 144-row benchmark. Known LP performance limit at 512 active stereo voices. |
-| DSP-004 group/bus routing | Implementation authorized; PR #26 previously recorded open | Schema v1, optional buses, API precedence; 8 buses, 256 groups, 16 MiB logical scratch; aux sends deferred to DSP-006. Re-check live status. |
+| DSP-004 group/bus routing | Implemented and merged via PR #26 on 2026-12-21 | Schema v1, optional buses, API precedence; 8 buses, 256 groups, 16 MiB logical scratch; per-group/per-bus SVF. |
 | DSP-005a parametric EQ | Implementation authorized after R6 acceptance | Bus/master EQ. |
-| DSP-005b compressor | Not authorized in prior state | Do not implement without fresh authorization. |
+| DSP-005b compressor | Implemented and merged via PR #29 on 2026-12-22 | Peak-only Bus + Master dynamics compressor per accepted DSP-005 R6 design. |
 | DSP-006 auxiliary sends | Design R2.1 accepted and implementation authorized 2026-12-22 | Reviewable phases and regression tests. |
 | DSP-007 convolution | PR #36 merged 2026-12-25; DSP-007e accepted | Objective QA passed; user explicitly said no human listening audition occurred. |
 
 ## 5. KSE-007 milestone and PR state
 
+### KSE-005 IMP-011
+- PR #21 `KSE-005 IMP-011: Controlled Golden Reference Renders and Listening Package` is confirmed merged on 2026-12-20. The PR body contains a stale status sentence saying pending formal acceptance/merge; use the actual merged GitHub state and completion evidence, not that stale sentence.
+
 ### 007a / 007b / 007c
 Recorded accepted and merged:
 - 007a PR #37 head `84d48a2e73f1c47841c7aa1b6077b88b0e1a7a16`; merge `54137c54cdd53c0bd0e0e050220ff19f37ad1ad6`.
 - 007b PR #38 head `ca65204357c0346b486cd5661949b083b33408a6`; merge `c38f14fb9bdf864e68588d6a54d81f98e928fb43`.
-- 007c PR #39 head `3a373f97ce8f9ba2089d54996798879cfaf4f1f9`; merge `2af1b44c06b7631106643826488b469ffbde28e5`.
+- 007c PR #39 head `3a373f97ce8f9ba2089d54996798879cfaf4f1f9`; merge `2af1b44c06b7631106643826488b469ffbde28e5` (merged 2026-12-26).
 
 ### 007d
 - Authorized scope: Windows Host CLI, WASAPI live audio, WinMM MIDI input, callback diagnostics/telemetry, documentation and physical Windows verification.
@@ -96,6 +99,12 @@ Recorded accepted and merged:
 - User's human listening report: Kestrel CFX sound was very far from Synthage, sounded like raw Kontakt samples / synthesized rather than the full piano. This is a listening observation; diagnosis still requires controlled A/B renders.
 
 Strict format policy: preserve exact 48 kHz requirement. Do not silently enable WASAPI `AUTOCONVERTPCM` or alter conversion policy without explicit user acceptance.
+
+### Current live GitHub snapshot (verified 2026-12-26)
+- PR #40 KSE-007d remains OPEN and DRAFT; do not merge until remaining verification and formal user acceptance.
+- PR #41 adds this Ledger and remains OPEN pending review/merge. The Ledger is currently on branch `docs/kse-project-ledger`, not yet part of `main`.
+- Confirmed merged history includes PR #21 (KSE-005 IMP-011), #26 (DSP-004), #28 (DSP-005a), #29 (DSP-005b), #36 (DSP-007e), and #37–#39 (KSE-007a–c).
+- The repository `docs/ROADMAP.md` is stale in several places: it still marks IMP-011 pending, KSE-007c pending, and omits or misstates later merged DSP work. Do not use its unchecked boxes as current truth without reconciling against merged PRs.
 
 ## 6. Synthage evidence set
 
@@ -230,7 +239,21 @@ Evidence is from Kontakt Edit Mode screenshots and Antigravity forensic report. 
 
 **Current immediate next action:** Complete Gate A using the corrected fixture, then Gate B screenshot/settings audit. Do not start a new DSP feature merely because it exists in the parity gap list.
 
-## 11. Ledger update protocol
+## 11. Current overall project assessment
+
+- **Sampler/DSP core:** mature foundation; KSE-001 through KSE-006 implementation work is substantially complete, including offline rendering and advanced DSP modules.
+- **Live Windows host:** in progress at KSE-007d; 007a–007c are merged. PR #40 remains Draft and unmerged.
+- **Synthage CFX Premium parity:** not near completion. The current corrected physical harness fixture still covers only a small MIDI-60 test subset; full 88-key/9-layer playback, exact KSP/damper behavior, amplifier and modulation parity, and the full effects/sends chain have not been demonstrated. Live convolution is disabled in the KSE-007 path; delay and master limiter parity remain gaps; full-bank DFD streaming is missing.
+- **Product UI and Android backend:** KSE-008 and KSE-009 remain future roadmap phases, not completed deliverables.
+- Therefore, engineering foundation is strong, but end-to-end product completion and the primary audible Synthage parity goal remain materially unfinished.
+
+## 12. Repository documentation reconciliation backlog
+
+- Reconcile `docs/ROADMAP.md` against actual merged PR history. In particular, update IMP-011, DSP-004, DSP-005a/b, DSP-006, DSP-007 and KSE-007a/b/c status rows.
+- Update stale README.md current-status language that still describes KSE-001 as in progress.
+- Keep this Ledger canonical; after reconciliation, the roadmap should be a navigational summary rather than a competing source of truth.
+
+## 13. Ledger update protocol
 
 Every meaningful KSE task must end with a ledger update containing:
 - Revision and date.
