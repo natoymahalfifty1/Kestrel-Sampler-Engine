@@ -54,3 +54,14 @@ jobs:
           path: golden-artifacts/listening_dsp007_convolution/
           retention-days: 30
           if-no-files-found: error
+
+  windows-build-and-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build-win -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build-win --config Release --parallel
+      - name: Test
+        run: ctest --test-dir build-win -C Release --output-on-failure

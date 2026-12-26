@@ -11,6 +11,7 @@
 #include "kestrel/zone_selector.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -158,6 +159,11 @@ public:
         return current_frame_;
     }
 
+    /// Thread-safe acquire load of the engine's latest rendered frame position.
+    [[nodiscard]] std::uint64_t published_frame() const noexcept {
+        return published_frame_.load(std::memory_order_acquire);
+    }
+
     [[nodiscard]] bool has_pending_tail() const noexcept;
     [[nodiscard]] std::uint64_t max_pending_convolution_tail_frames() const noexcept;
 
@@ -247,6 +253,7 @@ private:
     std::array<LiveMidiEvent, kMaxEventsPerRenderBlock> drained_events_{};
 
     std::uint64_t current_frame_{0U};
+    std::atomic<std::uint64_t> published_frame_{0U};
 };
 
 } // namespace kestrel
