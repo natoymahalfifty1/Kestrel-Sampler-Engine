@@ -639,7 +639,7 @@ ChannelAllNotesOffResult VoiceEngine::channel_cc123_all_notes_off(
     }
 
     std::size_t spawned_count = 0U;
-    bool stolen = false;
+    std::size_t stolen_count = 0U;
     bool id_exhausted = false;
     for (std::size_t i = 0U; i < pending_count; ++i) {
         const ReleaseSpawnOutcome rel_out = spawn_release_voice(pending_releases_[i]);
@@ -647,7 +647,7 @@ ChannelAllNotesOffResult VoiceEngine::channel_cc123_all_notes_off(
             ++spawned_count;
         }
         if (rel_out.stolen.has_value()) {
-            stolen = true;
+            ++stolen_count;
         }
         if (rel_out.id_exhausted) {
             id_exhausted = true;
@@ -655,7 +655,7 @@ ChannelAllNotesOffResult VoiceEngine::channel_cc123_all_notes_off(
     }
 
     return ChannelAllNotesOffResult{
-        VoiceEventStatus::Ok, affected, spawned_count, stolen, id_exhausted
+        VoiceEventStatus::Ok, affected, spawned_count, stolen_count, id_exhausted
     };
 }
 

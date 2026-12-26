@@ -144,6 +144,7 @@ public:
         std::uint64_t& voice_id_exhausted_count) noexcept;
 
     /// Resets all active voices and channel sustain state immediately (panic).
+    /// Preserves per-channel pitch-bend state per KSE-007 R4 recovery semantics.
     /// Allocation-free, lock-free, and noexcept.
     void reset_voices_and_sustain() noexcept;
 

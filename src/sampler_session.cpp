@@ -335,9 +335,7 @@ bool SamplerSession::apply_live_event(
             telemetry.error_code = SamplerSessionErrorCode::VoiceEventFailed;
             return false;
         }
-        if (res.release_trigger_stolen) {
-            ++telemetry.stolen_voice_count;
-        }
+        telemetry.stolen_voice_count += res.release_trigger_stolen_count;
         if (res.release_trigger_id_exhausted) {
             ++telemetry.voice_id_exhausted_count;
         }

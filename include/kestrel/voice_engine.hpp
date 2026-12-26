@@ -144,7 +144,7 @@ struct ChannelAllNotesOffResult final {
     VoiceEventStatus status{VoiceEventStatus::Ok};
     std::size_t affected_count{0U};
     std::size_t release_trigger_spawned_count{0U};
-    bool release_trigger_stolen{false};
+    std::size_t release_trigger_stolen_count{0U};
     bool release_trigger_id_exhausted{false};
 };
 
@@ -224,6 +224,8 @@ public:
     /// Real-time safe (no allocation, no locks, bounded O(max_voices)).
     [[nodiscard]] std::size_t all_notes_off() noexcept;
 
+    /// Terminates all active voices and clears sustain state across all channels.
+    /// Preserves per-channel pitch-bend state (not Reset All Controllers).
     /// Real-time safe (no allocation, no locks, bounded O(max_voices)).
     [[nodiscard]] std::size_t panic() noexcept;
 
