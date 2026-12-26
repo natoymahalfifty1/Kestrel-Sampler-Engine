@@ -595,6 +595,7 @@ AudioDeviceError WasapiAudioDevice::open(
     timing_min_ns_.store(std::numeric_limits<std::uint64_t>::max(), std::memory_order_relaxed);
     timing_max_ns_.store(0U, std::memory_order_relaxed);
     timing_total_ns_.store(0U, std::memory_order_relaxed);
+    timing_last_estimated_packet_duration_ns_.store(0U, std::memory_order_relaxed);
     timing_over_budget_count_.store(0U, std::memory_order_relaxed);
     timing_wait_timeout_count_.store(0U, std::memory_order_relaxed);
     for (auto& b : timing_histogram_) {
@@ -783,7 +784,7 @@ AudioOutputTelemetry WasapiAudioDevice::telemetry_snapshot() const noexcept {
     AudioOutputTelemetry t;
     t.callback_count = callback_count_.load(std::memory_order_relaxed);
     t.rendered_frames = rendered_frames_.load(std::memory_order_relaxed);
-    t.audio_underrun_count = audio_underrun_count_.load(std::memory_order_relaxed);
+    t.buffer_too_large_count = buffer_too_large_count_.load(std::memory_order_relaxed);
     t.deadline_miss_count = deadline_miss_count_.load(std::memory_order_relaxed);
     t.device_notification_count = device_notification_count_.load(std::memory_order_relaxed);
     t.mmcss_status = static_cast<MmcssStatus>(mmcss_status_.load(std::memory_order_acquire));
@@ -805,6 +806,7 @@ WasapiCallbackTimingTelemetry WasapiAudioDevice::timing_telemetry_snapshot() con
         : raw_min;
     tt.max_duration_ns = timing_max_ns_.load(std::memory_order_relaxed);
     tt.total_duration_ns = timing_total_ns_.load(std::memory_order_relaxed);
+    tt.last_estimated_packet_duration_ns = timing_last_estimated_packet_duration_ns_.load(std::memory_order_relaxed);
     tt.over_estimated_packet_budget_count = timing_over_budget_count_.load(std::memory_order_relaxed);
     tt.wait_timeout_count = timing_wait_timeout_count_.load(std::memory_order_relaxed);
     for (std::size_t i = 0U; i < tt.histogram_buckets.size(); ++i) {
@@ -940,7 +942,7 @@ void WasapiAudioDevice::audio_thread_main() noexcept {
         float* interleaved = nullptr;
         const std::int32_t gb_hr = backend_->get_buffer(available, interleaved);
         if (gb_hr == kHresultAudclntEBufferTooLarge) {
-            audio_underrun_count_.fetch_add(1U, std::memory_order_relaxed);
+            buffer_too_large_count_.fetch_add(1U, std::memory_order_relaxed);
             continue;
         }
         if (gb_hr != kHresultOk || interleaved == nullptr) {
@@ -984,6 +986,7 @@ void WasapiAudioDevice::audio_thread_main() noexcept {
         const std::uint64_t packet_duration_ns =
             (static_cast<std::uint64_t>(available) * 1000000000ULL) / 48000ULL;
 
+        timing_last_estimated_packet_duration_ns_.store(packet_duration_ns, std::memory_order_relaxed);
         timing_last_ns_.store(cb_ns, std::memory_order_relaxed);
         timing_total_ns_.fetch_add(cb_ns, std::memory_order_relaxed);
         timing_sample_count_.fetch_add(1U, std::memory_order_relaxed);

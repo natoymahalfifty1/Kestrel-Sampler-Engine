@@ -102,6 +102,7 @@ struct WasapiCallbackTimingTelemetry final {
     std::uint64_t min_duration_ns{0U};
     std::uint64_t max_duration_ns{0U};
     std::uint64_t total_duration_ns{0U};
+    std::uint64_t last_estimated_packet_duration_ns{0U};
     std::uint64_t over_estimated_packet_budget_count{0U};
     std::uint64_t wait_timeout_count{0U};
     // Buckets: <250us, 250-500us, 500-1000us, 1-2ms, 2-5ms, >=5ms
@@ -193,7 +194,7 @@ private:
     // Atomic RT telemetry (read off-RT via telemetry_snapshot()).
     std::atomic<std::uint64_t> callback_count_{0U};
     std::atomic<std::uint64_t> rendered_frames_{0U};
-    std::atomic<std::uint64_t> audio_underrun_count_{0U};
+    std::atomic<std::uint64_t> buffer_too_large_count_{0U};
     std::atomic<std::uint64_t> deadline_miss_count_{0U};
     std::atomic<std::uint64_t> device_notification_count_{0U};
     std::atomic<std::int32_t> last_platform_error_{0};
@@ -206,6 +207,7 @@ private:
     std::atomic<std::uint64_t> timing_min_ns_{std::numeric_limits<std::uint64_t>::max()};
     std::atomic<std::uint64_t> timing_max_ns_{0U};
     std::atomic<std::uint64_t> timing_total_ns_{0U};
+    std::atomic<std::uint64_t> timing_last_estimated_packet_duration_ns_{0U};
     std::atomic<std::uint64_t> timing_over_budget_count_{0U};
     std::atomic<std::uint64_t> timing_wait_timeout_count_{0U};
     std::array<std::atomic<std::uint64_t>, 6U> timing_histogram_{};

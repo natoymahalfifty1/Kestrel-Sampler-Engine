@@ -377,8 +377,9 @@ std::string format_diagnostics_line(const HostDiagnosticsSnapshot& snap) {
         << " cb=" << snap.audio.callback_count
         << " frames=" << snap.audio.rendered_frames
         << " cb_us(last/avg/max)=" << last_us << "/" << avg_us << "/" << max_us
+        << " est_pkt_us(last)=" << (static_cast<double>(snap.timing.last_estimated_packet_duration_ns) / 1000.0)
         << " over_est_pkt_budget=" << snap.timing.over_estimated_packet_budget_count
-        << " buf_too_large=" << snap.audio.audio_underrun_count
+        << " buffer_too_large=" << snap.audio.buffer_too_large_count
         << " wait_timeout=" << snap.timing.wait_timeout_count
         << " mmcss=" << mmcss_status_name(snap.audio.mmcss_status)
         << " midi(dec/enq/more/ovf/err)="
@@ -430,6 +431,9 @@ std::string format_diagnostics_summary(
         << " (rendered_frames=" << snap.audio.rendered_frames << ")\n"
         << "Callback Duration (us):   min=" << min_us
         << " avg=" << avg_us << " max=" << max_us << " last=" << last_us << "\n"
+        << "Last Est. Packet (us):    "
+        << (static_cast<double>(snap.timing.last_estimated_packet_duration_ns) / 1000.0)
+        << " (available frames / 48 kHz; estimate only)\n"
         << "Latency Histogram (us):   <250=" << snap.timing.histogram_buckets[0]
         << " 250-500=" << snap.timing.histogram_buckets[1]
         << " 500-1000=" << snap.timing.histogram_buckets[2]
@@ -438,7 +442,7 @@ std::string format_diagnostics_summary(
         << " >=5000=" << snap.timing.histogram_buckets[5] << "\n"
         << "Over Est. Packet Budget:  " << snap.timing.over_estimated_packet_budget_count
         << " (estimated: measured callback duration > packet audio duration)\n"
-        << "Buffer-Too-Large Errors:  " << snap.audio.audio_underrun_count
+        << "Buffer-Too-Large Errors:  " << snap.audio.buffer_too_large_count
         << " (AUDCLNT_E_BUFFER_TOO_LARGE; GetBuffer space error, not a confirmed HW DAC underrun)\n"
         << "Wait Timeouts (SW):       " << snap.timing.wait_timeout_count
         << " (WAIT_TIMEOUT on audio event wait; not classified as deadline miss)\n"
@@ -461,7 +465,7 @@ std::string format_diagnostics_summary(
 
 std::string diagnostics_csv_header() {
     return "elapsed_ms,negotiated_buffer_frames,estimated_buffer_duration_ms,"
-           "callback_count,rendered_frames,last_cb_ns,min_cb_ns,max_cb_ns,total_cb_ns,"
+           "callback_count,rendered_frames,last_cb_ns,min_cb_ns,max_cb_ns,total_cb_ns,last_estimated_packet_duration_ns,"
            "over_estimated_packet_budget_count,buffer_too_large_count,wait_timeout_count,"
            "deadline_miss_count,device_notification_count,device_invalidated,default_device_changed,"
            "mmcss_status,mmcss_last_error,last_error_code,last_platform_error,"
@@ -481,6 +485,7 @@ std::string format_diagnostics_csv_row(const HostDiagnosticsSnapshot& snap) {
         << snap.timing.min_duration_ns << ","
         << snap.timing.max_duration_ns << ","
         << snap.timing.total_duration_ns << ","
+        << snap.timing.last_estimated_packet_duration_ns << ","
         << snap.timing.over_estimated_packet_budget_count << ","
         << snap.audio.audio_underrun_count << ","
         << snap.timing.wait_timeout_count << ","

@@ -521,7 +521,8 @@ void test_wasapi_variable_packets_errors_and_mmcss() {
         dev.close();
 
         const auto tel = dev.telemetry_snapshot();
-        require(tel.audio_underrun_count == 1U, "BUFFER_TOO_LARGE must increment underrun count");
+        require(tel.buffer_too_large_count == 1U,
+                "BUFFER_TOO_LARGE must increment its own error counter, not a hardware-underrun counter");
         require(tel.device_invalidated &&
                     tel.last_error_code == kestrel::AudioDeviceErrorCode::DeviceInvalidated,
                 "DEVICE_INVALIDATED must be recorded atomically");
@@ -1295,6 +1296,8 @@ void test_kestrel_win_host_cli_selection_and_diagnostics() {
                 "Timing telemetry sample_count must match callback_count");
         require(timing_tel.wait_timeout_count == 2U && audio_tel.deadline_miss_count == 0U,
                 "WAIT_TIMEOUT must increment wait_timeout_count without classifying as deadline miss");
+        require(timing_tel.last_estimated_packet_duration_ns > 0U,
+                "Last packet duration must be exposed as an estimate separate from measured callback duration");
         require(timing_tel.min_duration_ns <= timing_tel.max_duration_ns &&
                     timing_tel.total_duration_ns >= timing_tel.max_duration_ns,
                 "Timing min/max/total invariants must hold");
@@ -1319,6 +1322,7 @@ void test_kestrel_win_host_cli_selection_and_diagnostics() {
 
         require(line.find("cb=2") != std::string::npos &&
                     line.find("wait_timeout=2") != std::string::npos &&
+                    line.find("est_pkt_us(last)=") != std::string::npos &&
                     line.find("midi(dec/enq/more/ovf/err)=4/4/1/0/0") != std::string::npos,
                 "Formatted diagnostics line must include audio, wait_timeout, and MIDI counters");
         require(summary.find("estimated buffer span:") != std::string::npos &&
@@ -1326,7 +1330,7 @@ void test_kestrel_win_host_cli_selection_and_diagnostics() {
                     summary.find("not classified as deadline miss") != std::string::npos &&
                     summary.find("DurationElapsed") != std::string::npos,
                 "Summary must distinguish measured values, estimates, buffer-too-large errors, and SW timeouts");
-        require(csv_hdr.find("over_estimated_packet_budget_count,buffer_too_large_count,wait_timeout_count") !=
+        require(csv_hdr.find("last_estimated_packet_duration_ns,over_estimated_packet_budget_count,buffer_too_large_count,wait_timeout_count") !=
                     std::string::npos &&
                     !csv_row.empty(),
                 "CSV header must use corrected column names");
