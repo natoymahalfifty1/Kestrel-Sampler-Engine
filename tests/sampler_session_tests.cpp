@@ -1241,36 +1241,65 @@ void test_dense_same_frame_offline_events() {
     seq.tempo_events.push_back(kestrel::MidiTempoEvent{0U, 500000U}); // 50 frames/tick
     seq.end_tick = 4U; // 200 frames
 
-    auto mk_ev = [](const std::uint64_t tick,
-                    const std::uint64_t sidx,
-                    const kestrel::MidiEventType type,
-                    const std::uint8_t d1,
-                    const std::uint8_t d2) {
-        kestrel::MidiEvent e;
-        e.tick = tick;
-        e.track_index = 0U;
-        e.sequence_in_track = sidx;
-        e.type = type;
-        e.channel = 0U;
-        e.data1 = d1;
-        e.data2 = d2;
-        return e;
+    std::vector<kestrel::LiveMidiEvent> frame_zero_events;
+    std::uint64_t seq_idx = 0U;
+    auto append_frame_zero_event = [&](const kestrel::MidiEventType type,
+                                       const std::uint8_t d1,
+                                       const std::uint8_t d2) {
+        kestrel::MidiEvent midi_event;
+        midi_event.tick = 0U;
+        midi_event.track_index = 0U;
+        midi_event.sequence_in_track = seq_idx++;
+        midi_event.type = type;
+        midi_event.channel = 0U;
+        midi_event.data1 = d1;
+        midi_event.data2 = d2;
+        seq.events.push_back(midi_event);
+
+        kestrel::LiveMidiEvent live_event;
+        live_event.target_frame = 0U;
+        live_event.generation = 1U;
+        live_event.channel = 0U;
+        live_event.data1 = d1;
+        live_event.data2 = d2;
+        switch (type) {
+            case kestrel::MidiEventType::NoteOn:
+                live_event.type = kestrel::LiveMidiEventType::NoteOn;
+                break;
+            case kestrel::MidiEventType::NoteOff:
+                live_event.type = kestrel::LiveMidiEventType::NoteOff;
+                break;
+            case kestrel::MidiEventType::SustainPedal:
+                live_event.type = kestrel::LiveMidiEventType::SustainPedal;
+                break;
+        }
+        frame_zero_events.push_back(live_event);
     };
 
-    // 300 events all at tick 0 (frame 0): alternating NoteOn/NoteOff pairs + CC64,
-    // ending with CC64=127 -> NoteOn(60, 100) -> NoteOff(60, 0) (deferred by CC64!).
-    // If any of the last 3 events were dropped or reordered, note 60 would either not
-    // sound or release immediately instead of sustaining until tick 2 (frame 100).
-    std::uint64_t seq_idx = 0U;
+    // 296 alternating NoteOn/NoteOff events fill the first 296 positions.
+    // The final four events deliberately cross the 256-event batch boundary:
+    // sustain-up -> sustain-down -> NoteOn(60) -> NoteOff(60).
+    // The final NoteOff must be deferred by sustain until the frame-100 pedal-up.
     for (int i = 0; i < 148; ++i) {
-        seq.events.push_back(mk_ev(0U, seq_idx++, kestrel::MidiEventType::NoteOn, 62U, 80U));
-        seq.events.push_back(mk_ev(0U, seq_idx++, kestrel::MidiEventType::NoteOff, 62U, 0U));
+        append_frame_zero_event(kestrel::MidiEventType::NoteOn, 62U, 80U);
+        append_frame_zero_event(kestrel::MidiEventType::NoteOff, 62U, 0U);
     }
-    seq.events.push_back(mk_ev(0U, seq_idx++, kestrel::MidiEventType::SustainPedal, 64U, 127U));
-    seq.events.push_back(mk_ev(0U, seq_idx++, kestrel::MidiEventType::NoteOn, 60U, 110U));
-    seq.events.push_back(mk_ev(0U, seq_idx++, kestrel::MidiEventType::NoteOff, 60U, 0U));
-    // Release CC64 at tick 2 (frame 100)
-    seq.events.push_back(mk_ev(2U, seq_idx++, kestrel::MidiEventType::SustainPedal, 64U, 0U));
+    append_frame_zero_event(kestrel::MidiEventType::SustainPedal, 64U, 0U);
+    append_frame_zero_event(kestrel::MidiEventType::SustainPedal, 64U, 127U);
+    append_frame_zero_event(kestrel::MidiEventType::NoteOn, 60U, 110U);
+    append_frame_zero_event(kestrel::MidiEventType::NoteOff, 60U, 0U);
+    require(frame_zero_events.size() == 300U,
+            "Dense fixture must contain exactly 300 events at frame 0");
+
+    kestrel::MidiEvent pedal_up;
+    pedal_up.tick = 2U; // frame 100
+    pedal_up.track_index = 0U;
+    pedal_up.sequence_in_track = seq_idx++;
+    pedal_up.type = kestrel::MidiEventType::SustainPedal;
+    pedal_up.channel = 0U;
+    pedal_up.data1 = 64U;
+    pedal_up.data2 = 0U;
+    seq.events.push_back(pedal_up);
 
     kestrel::OfflineRenderConfig cfg;
     cfg.block_size = 128U;
@@ -1282,16 +1311,76 @@ void test_dense_same_frame_offline_events() {
     require(dense_res.report->rendered_frames > 200U,
             "Sustained voice from dense frame-0 batch must render past EOT");
 
-    // Verify exact same-frame semantics against a reference sequence without the canceled NoteOn/Off pairs
-    //? Wait: stolen_voice_count differs if max_voices=8? Actually all 148 pairs NoteOn/NoteOff on key 62
-    // happen at frame 0 before any audio renders, leaving only the 1 sustained voice on key 60!
-    // Check that non-zero audio is produced throughout [0, 200).
-    double sum_sq = 0.0;
-    const float* l = dense_res.buffer->channel_data(0U);
-    for (std::size_t f = 10U; f < 100U; ++f) {
-        sum_sq += static_cast<double>(l[f]) * static_cast<double>(l[f]);
+    // Independent reference: apply the exact 300-event frame in explicit <=256 batches,
+    // render [0, 100), apply the frame-100 pedal-up, then render [100, 200).
+    // This checks both sides of the offline batching boundary against the same ordered stream.
+    kestrel::SamplerSessionConfig session_cfg;
+    session_cfg.max_block_size = cfg.block_size;
+    session_cfg.voice_config = cfg.voice_config;
+    auto reference_session_result =
+        kestrel::SamplerSession::create(inst.manifest, inst.bank, session_cfg);
+    require(reference_session_result.ok(), "Reference SamplerSession creation must succeed");
+    kestrel::SamplerSession& reference_session = *reference_session_result.session;
+
+    std::uint64_t reference_stolen_voice_count = 0U;
+    for (std::size_t offset = 0U; offset < frame_zero_events.size();) {
+        const std::size_t batch_count = std::min<std::size_t>(
+            kestrel::kMaxEventsPerRenderBlock, frame_zero_events.size() - offset);
+        kestrel::RenderBlockTelemetry batch_telemetry{};
+        const auto batch = std::span<const kestrel::LiveMidiEvent>(
+            frame_zero_events.data() + offset, batch_count);
+        require(reference_session.apply_events(batch, batch_telemetry),
+                "Reference event batch must apply successfully");
+        require(batch_telemetry.events_processed == batch_count,
+                "Reference must apply every event in each bounded batch");
+        reference_stolen_voice_count += batch_telemetry.stolen_voice_count;
+        offset += batch_count;
     }
-    require(sum_sq > 0.01, "Sustained note from >256 same-frame batch must produce audio");
+
+    std::vector<float> reference_left(200U, 0.0F);
+    std::vector<float> reference_right(200U, 0.0F);
+    kestrel::RenderBlockTelemetry render_telemetry{};
+    require(reference_session.render_block(
+                {}, std::span<float>(reference_left.data(), 100U),
+                std::span<float>(reference_right.data(), 100U), render_telemetry),
+            "Reference render before frame-100 pedal-up must succeed");
+
+    const kestrel::LiveMidiEvent pedal_up_live = make_live_event(
+        100U, kestrel::LiveMidiEventType::SustainPedal, 0U, 64U, 0U);
+    kestrel::RenderBlockTelemetry pedal_telemetry{};
+    require(reference_session.apply_events(
+                std::span<const kestrel::LiveMidiEvent>(&pedal_up_live, 1U), pedal_telemetry),
+            "Reference frame-100 pedal-up must apply");
+    require(pedal_telemetry.events_processed == 1U,
+            "Reference must apply the frame-100 pedal-up exactly once");
+
+    render_telemetry = kestrel::RenderBlockTelemetry{};
+    require(reference_session.render_block(
+                {}, std::span<float>(reference_left.data() + 100U, 100U),
+                std::span<float>(reference_right.data() + 100U, 100U), render_telemetry),
+            "Reference render after frame-100 pedal-up must succeed");
+
+    require(dense_res.report->stolen_voice_count == reference_stolen_voice_count,
+            "Offline batching must preserve voice-steal effects of all 300 ordered events");
+
+    const float* dense_left = dense_res.buffer->channel_data(0U);
+    const float* dense_right = dense_res.buffer->channel_data(1U);
+    for (std::size_t frame = 0U; frame < 200U; ++frame) {
+        require(std::bit_cast<std::uint32_t>(dense_left[frame]) ==
+                    std::bit_cast<std::uint32_t>(reference_left[frame]),
+                "Dense offline left channel must match the ordered-batch reference bit-for-bit");
+        require(std::bit_cast<std::uint32_t>(dense_right[frame]) ==
+                    std::bit_cast<std::uint32_t>(reference_right[frame]),
+                "Dense offline right channel must match the ordered-batch reference bit-for-bit");
+    }
+
+    double sum_sq = 0.0;
+    for (std::size_t frame = 10U; frame < 100U; ++frame) {
+        sum_sq += static_cast<double>(dense_left[frame]) *
+            static_cast<double>(dense_left[frame]);
+    }
+    require(sum_sq > 0.01,
+            "Sustain-deferred note from the final events must produce audio before frame 100");
 }
 
 } // namespace
