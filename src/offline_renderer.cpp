@@ -295,6 +295,34 @@ template <typename EmitFn>
         const std::span<float> left_span(block_left.data(), chunk);
         const std::span<float> right_span(block_right.data(), chunk);
 
+        // If a single offline frame contains more than kMaxEventsPerRenderBlock events,
+        // apply them in bounded batches in exact order before rendering the audio segment,
+        // preserving the real-time 256-event bound on render_block() without dropping events.
+        if (block_events.size() > kMaxEventsPerRenderBlock) {
+            std::size_t batch_offset = 0U;
+            while (batch_offset < block_events.size()) {
+                const std::size_t batch_count = std::min<std::size_t>(
+                    kMaxEventsPerRenderBlock,
+                    block_events.size() - batch_offset);
+                RenderBlockTelemetry ev_tel{};
+                if (!session.apply_events(
+                        std::span<const LiveMidiEvent>(
+                            block_events.data() + batch_offset, batch_count),
+                        ev_tel)) {
+                    return map_session_error(
+                        SamplerSessionError{ev_tel.error_code, "SamplerSession event error"});
+                }
+                report.stolen_voice_count += ev_tel.stolen_voice_count;
+                report.no_zone_match_count += ev_tel.no_zone_match_count;
+                report.ambiguous_zone_count += ev_tel.ambiguous_zone_count;
+                report.voice_id_exhausted_count += ev_tel.voice_id_exhausted_count;
+                report.peak_active_voices =
+                    std::max(report.peak_active_voices, ev_tel.peak_active_voices);
+                batch_offset += batch_count;
+            }
+            block_events.clear();
+        }
+
         RenderBlockTelemetry telemetry{};
         if (!session.render_block(block_events, left_span, right_span, telemetry)) {
             return map_session_error(

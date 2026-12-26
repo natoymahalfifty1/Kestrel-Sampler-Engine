@@ -449,6 +449,14 @@ bool SamplerSession::render_block_with_queue_internal(
         return false;
     }
 
+    if (event_queue == nullptr && span_events.size() > kMaxEventsPerRenderBlock) {
+        if (out_left.size() == out_right.size() && !out_left.empty()) {
+            zero_output_spans(out_left, out_right);
+        }
+        telemetry.error_code = SamplerSessionErrorCode::InvalidConfig;
+        return false;
+    }
+
     const std::size_t total_frames = out_left.size();
     const std::uint64_t block_start = current_frame_;
     const std::uint64_t block_end = block_start + static_cast<std::uint64_t>(total_frames);

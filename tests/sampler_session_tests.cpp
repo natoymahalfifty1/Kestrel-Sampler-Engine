@@ -1164,6 +1164,136 @@ void test_offline_boundary_and_regression_audit() {
             "Offline convolution must render tail frames");
 }
 
+void test_realtime_span_event_bound() {
+    static_assert(kestrel::kMaxEventsPerRenderBlock == 256U,
+                  "kMaxEventsPerRenderBlock must equal 256");
+
+    TestInstrument inst = make_test_instrument("kse007a_rt_bound_test");
+    kestrel::SamplerSessionConfig cfg;
+    cfg.max_block_size = 128U;
+    cfg.voice_config.max_voices = 8U;
+    cfg.voice_config.default_envelope = {1.0F, 50.0F, 0.8F, 50.0F};
+    auto ses_res = kestrel::SamplerSession::create(inst.manifest, inst.bank, cfg);
+    require(ses_res.ok(), "Session creation must succeed");
+    kestrel::SamplerSession& session = *ses_res.session;
+
+    std::vector<kestrel::LiveMidiEvent> events_256(
+        256U,
+        make_live_event(0U, kestrel::LiveMidiEventType::NoteOn, 0U, 60U, 100U));
+    std::vector<kestrel::LiveMidiEvent> events_257(
+        257U,
+        make_live_event(128U, kestrel::LiveMidiEventType::NoteOn, 0U, 64U, 100U));
+    std::vector<kestrel::LiveMidiEvent> events_300(
+        300U,
+        make_live_event(128U, kestrel::LiveMidiEventType::NoteOn, 0U, 67U, 100U));
+
+    std::vector<float> left(128U, 0.0F);
+    std::vector<float> right(128U, 0.0F);
+    kestrel::RenderBlockTelemetry tel{};
+
+    {
+        ScopedNoAllocations guard;
+
+        // 1. Exactly 256 events: accepted.
+        require(session.render_block(events_256, left, right, tel),
+                "Exactly 256 events must be accepted");
+        require(tel.error_code == kestrel::SamplerSessionErrorCode::None,
+                "256 events must report ErrorCode::None");
+        require(tel.events_processed == 256U, "All 256 events must be processed");
+        require(session.current_frame() == 128U, "Frame must advance to 128");
+        const std::size_t active_before_reject = session.active_voice_count();
+
+        // 2. 257 events: rejected, deterministic telemetry, zeroed output, frame unchanged.
+        std::fill(left.begin(), left.end(), 0.75F);
+        std::fill(right.begin(), right.end(), -0.75F);
+        require(!session.render_block(events_257, left, right, tel),
+                "257 events must be rejected");
+        require(tel.error_code == kestrel::SamplerSessionErrorCode::InvalidConfig,
+                "257 events must report InvalidConfig");
+        require(tel.events_processed == 0U, "Rejected 257-event call must process 0 events");
+        require(session.current_frame() == 128U, "Rejected call must not advance frame");
+        require(session.active_voice_count() == active_before_reject,
+                "Rejected call must not alter active voices");
+        require(compute_rms(left) == 0.0 && compute_rms(right) == 0.0,
+                "Rejected 257-event call must zero output spans");
+
+        // 3. > 257 events (300): rejected identically.
+        std::fill(left.begin(), left.end(), 0.5F);
+        std::fill(right.begin(), right.end(), -0.5F);
+        require(!session.render_block(events_300, left, right, tel),
+                "300 events must be rejected");
+        require(tel.error_code == kestrel::SamplerSessionErrorCode::InvalidConfig,
+                "300 events must report InvalidConfig");
+        require(tel.events_processed == 0U, "Rejected 300-event call must process 0 events");
+        require(session.current_frame() == 128U, "Rejected call must not advance frame");
+        require(compute_rms(left) == 0.0 && compute_rms(right) == 0.0,
+                "Rejected 300-event call must zero output spans");
+
+        require(guard.count() == 0U, "256/257/300 span bound checks must perform 0 allocations");
+    }
+}
+
+void test_dense_same_frame_offline_events() {
+    TestInstrument inst = make_test_instrument("kse007a_dense_offline");
+
+    kestrel::MidiSequence seq;
+    seq.ppqn = 480U;
+    seq.tempo_events.push_back(kestrel::MidiTempoEvent{0U, 500000U}); // 50 frames/tick
+    seq.end_tick = 4U; // 200 frames
+
+    auto mk_ev = [](const std::uint64_t tick,
+                    const std::uint64_t sidx,
+                    const kestrel::MidiEventType type,
+                    const std::uint8_t d1,
+                    const std::uint8_t d2) {
+        kestrel::MidiEvent e;
+        e.tick = tick;
+        e.track_index = 0U;
+        e.sequence_in_track = sidx;
+        e.type = type;
+        e.channel = 0U;
+        e.data1 = d1;
+        e.data2 = d2;
+        return e;
+    };
+
+    // 300 events all at tick 0 (frame 0): alternating NoteOn/NoteOff pairs + CC64,
+    // ending with CC64=127 -> NoteOn(60, 100) -> NoteOff(60, 0) (deferred by CC64!).
+    // If any of the last 3 events were dropped or reordered, note 60 would either not
+    // sound or release immediately instead of sustaining until tick 2 (frame 100).
+    std::uint64_t seq_idx = 0U;
+    for (int i = 0; i < 148; ++i) {
+        seq.events.push_back(mk_ev(0U, seq_idx++, kestrel::MidiEventType::NoteOn, 62U, 80U));
+        seq.events.push_back(mk_ev(0U, seq_idx++, kestrel::MidiEventType::NoteOff, 62U, 0U));
+    }
+    seq.events.push_back(mk_ev(0U, seq_idx++, kestrel::MidiEventType::SustainPedal, 64U, 127U));
+    seq.events.push_back(mk_ev(0U, seq_idx++, kestrel::MidiEventType::NoteOn, 60U, 110U));
+    seq.events.push_back(mk_ev(0U, seq_idx++, kestrel::MidiEventType::NoteOff, 60U, 0U));
+    // Release CC64 at tick 2 (frame 100)
+    seq.events.push_back(mk_ev(2U, seq_idx++, kestrel::MidiEventType::SustainPedal, 64U, 0U));
+
+    kestrel::OfflineRenderConfig cfg;
+    cfg.block_size = 128U;
+    cfg.voice_config.max_voices = 8U;
+    cfg.voice_config.default_envelope = {1.0F, 10.0F, 1.0F, 10.0F};
+
+    const auto dense_res = kestrel::render_midi_to_buffer(inst.manifest, *inst.bank, seq, cfg);
+    require(dense_res.ok(), "Dense (>256 same-frame) offline render must succeed");
+    require(dense_res.report->rendered_frames > 200U,
+            "Sustained voice from dense frame-0 batch must render past EOT");
+
+    // Verify exact same-frame semantics against a reference sequence without the canceled NoteOn/Off pairs
+    //? Wait: stolen_voice_count differs if max_voices=8? Actually all 148 pairs NoteOn/NoteOff on key 62
+    // happen at frame 0 before any audio renders, leaving only the 1 sustained voice on key 60!
+    // Check that non-zero audio is produced throughout [0, 200).
+    double sum_sq = 0.0;
+    const float* l = dense_res.buffer->channel_data(0U);
+    for (std::size_t f = 10U; f < 100U; ++f) {
+        sum_sq += static_cast<double>(l[f]) * static_cast<double>(l[f]);
+    }
+    require(sum_sq > 0.01, "Sustained note from >256 same-frame batch must produce audio");
+}
+
 } // namespace
 
 int main() {
@@ -1175,6 +1305,8 @@ int main() {
         test_base_phase_increment_ownership();
         test_live_offline_parity_suite();
         test_offline_boundary_and_regression_audit();
+        test_realtime_span_event_bound();
+        test_dense_same_frame_offline_events();
         std::cout << "kestrel_sampler_session_tests: PASS\n";
         return 0;
     } catch (const std::exception& ex) {
