@@ -359,13 +359,15 @@ bool WinMmMidiInputDevice::stop_and_quiesce() noexcept {
         is_open_ = false;
     }
 
-    // 3. Wait for final MIM_CLOSE notification AND all active callbacks to complete.
+    // 3. Wait for all active callbacks to complete (bounded).
+    // Note: MIM_CLOSE is recorded as telemetry when observed, but is not forced
+    // as a teardown gate because WinMM does not guarantee cross-thread prologue
+    // exclusion solely via MIM_CLOSE.
     if (ctx_) {
         const auto deadline =
             std::chrono::steady_clock::now() +
             std::chrono::milliseconds(quiesce_timeout_ms_);
-        while (!ctx_->device_closed_seen.load(std::memory_order_acquire) ||
-               ctx_->active_dispatches.load(std::memory_order_acquire) != 0U) {
+        while (ctx_->active_dispatches.load(std::memory_order_acquire) != 0U) {
             if (std::chrono::steady_clock::now() >= deadline) {
                 producer_quiesced_.store(false, std::memory_order_release);
                 return false;
@@ -383,7 +385,10 @@ bool WinMmMidiInputDevice::stop_and_quiesce() noexcept {
     if (ctx_) {
         last_telemetry_ = ctx_->snapshot_telemetry();
         ctx_->queue = nullptr;
-        ctx_.reset();
+        // Retain the WinMmCallbackContext in the zero-allocation intrusive list so
+        // any OS/driver thread that entered winmm_proc() before active_dispatches++
+        // or after midiInClose() can never dereference a freed context.
+        retain_unquiesced_context(std::move(ctx_));
     }
 
     queue_ = nullptr;
@@ -413,8 +418,7 @@ bool WinMmMidiInputDevice::is_producer_quiesced() const noexcept {
     if (!producer_quiesced_.load(std::memory_order_acquire)) {
         return false;
     }
-    if (ctx_ && (!ctx_->device_closed_seen.load(std::memory_order_acquire) ||
-                ctx_->active_dispatches.load(std::memory_order_acquire) != 0U)) {
+    if (ctx_ && ctx_->active_dispatches.load(std::memory_order_acquire) != 0U) {
         return false;
     }
     return true;
