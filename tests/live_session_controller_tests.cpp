@@ -92,6 +92,7 @@ struct MockAudio final : public kestrel::IAudioOutputDevice {
     bool fail_open{false};
     bool fail_start{false};
     bool quiesce_ok{true};
+    int fail_quiesce_countdown{-1};
     bool stop_hr_ok{true};
     bool running{false};
     bool quiesced{true};
@@ -119,8 +120,14 @@ struct MockAudio final : public kestrel::IAudioOutputDevice {
     bool stop_and_quiesce() noexcept override {
         if (log) log->push_back("audio_stop");
         running = false;
-        quiesced = quiesce_ok;
-        return quiesce_ok && stop_hr_ok;
+        bool q = quiesce_ok;
+        if (fail_quiesce_countdown == 0) {
+            q = false;
+        } else if (fail_quiesce_countdown > 0) {
+            --fail_quiesce_countdown;
+        }
+        quiesced = q;
+        return q && stop_hr_ok;
     }
     void close() noexcept override {
         if (log) log->push_back("audio_close");
@@ -137,6 +144,7 @@ struct MockMidi final : public kestrel::IMidiInputDevice {
     bool fail_open{false};
     bool fail_start{false};
     bool quiesce_ok{true};
+    int fail_quiesce_countdown{-1};
     bool open_state{false};
     bool running{false};
     bool quiesced{true};
@@ -164,8 +172,14 @@ struct MockMidi final : public kestrel::IMidiInputDevice {
         if (log) log->push_back("midi_stop");
         open_state = false;
         running = false;
-        quiesced = quiesce_ok;
-        return quiesce_ok;
+        bool q = quiesce_ok;
+        if (fail_quiesce_countdown == 0) {
+            q = false;
+        } else if (fail_quiesce_countdown > 0) {
+            --fail_quiesce_countdown;
+        }
+        quiesced = q;
+        return q;
     }
     void set_enqueues_enabled(const bool enabled) noexcept override {
         enqueues = enabled;
@@ -332,7 +346,87 @@ void test_startup_shutdown_and_restart_lifecycle() {
                 "Rollback must NOT close audio while consumer is not quiescent");
     }
     midi.fail_open = false;
+    midi.fail_start = false;
     audio.quiesce_ok = true;
+
+    // 10. Post-reset restart_midi_source() failure matrix:
+    //     ensure clean rollback vs RollbackFailed when cleanup fails.
+    {
+        // (a) Audio restart fails (clean rollback).
+        require(ctrl.start(cfg).code == kestrel::LiveControllerErrorCode::None, "Start for matrix");
+        audio.fail_start = true;
+        const auto e1 = ctrl.restart_midi_source(cfg);
+        require(e1.code == kestrel::LiveControllerErrorCode::AudioStartFailed &&
+                    !ctrl.is_running() && !midi.enqueues,
+                "AudioStartFailed on restart audio failure with clean rollback");
+
+        // (b) Audio restart fails AND audio cleanup fails -> RollbackFailed.
+        audio.fail_quiesce_countdown = 1;
+        const auto e2 = ctrl.restart_midi_source(cfg);
+        require(e2.code == kestrel::LiveControllerErrorCode::RollbackFailed &&
+                    !ctrl.is_running() && !midi.enqueues,
+                "RollbackFailed when audio restart and audio cleanup both fail");
+        audio.fail_quiesce_countdown = -1;
+        audio.fail_start = false;
+
+        // (c) MIDI open fails after audio restart (clean rollback).
+        midi.fail_open = true;
+        const auto e3 = ctrl.restart_midi_source(cfg);
+        require(e3.code == kestrel::LiveControllerErrorCode::MidiOpenFailed &&
+                    !ctrl.is_running() && !midi.enqueues,
+                "MidiOpenFailed on restart MIDI open failure with clean rollback");
+
+        // (d) MIDI open fails AND MIDI cleanup fails -> RollbackFailed.
+        midi.fail_quiesce_countdown = 1;
+        const auto e4 = ctrl.restart_midi_source(cfg);
+        require(e4.code == kestrel::LiveControllerErrorCode::RollbackFailed &&
+                    !ctrl.is_running() && !midi.enqueues,
+                "RollbackFailed when MIDI open and MIDI cleanup fail");
+        midi.fail_quiesce_countdown = -1;
+
+        // (e) MIDI open fails AND audio cleanup fails -> RollbackFailed.
+        audio.fail_quiesce_countdown = 1;
+        const auto e5 = ctrl.restart_midi_source(cfg);
+        require(e5.code == kestrel::LiveControllerErrorCode::RollbackFailed &&
+                    !ctrl.is_running() && !midi.enqueues,
+                "RollbackFailed when MIDI open and audio cleanup fail");
+        audio.fail_quiesce_countdown = -1;
+        midi.fail_open = false;
+
+        // (f) MIDI start fails after MIDI open (clean rollback).
+        midi.fail_start = true;
+        const auto e6 = ctrl.restart_midi_source(cfg);
+        require(e6.code == kestrel::LiveControllerErrorCode::MidiStartFailed &&
+                    !ctrl.is_running() && !midi.enqueues,
+                "MidiStartFailed on restart MIDI start failure with clean rollback");
+
+        // (g) MIDI start fails AND MIDI cleanup fails -> RollbackFailed.
+        midi.fail_quiesce_countdown = 1;
+        const auto e7 = ctrl.restart_midi_source(cfg);
+        require(e7.code == kestrel::LiveControllerErrorCode::RollbackFailed &&
+                    !ctrl.is_running() && !midi.enqueues,
+                "RollbackFailed when MIDI start and MIDI cleanup fail");
+        midi.fail_quiesce_countdown = -1;
+
+        // (h) MIDI start fails AND audio cleanup fails -> RollbackFailed.
+        audio.fail_quiesce_countdown = 1;
+        const auto e8 = ctrl.restart_midi_source(cfg);
+        require(e8.code == kestrel::LiveControllerErrorCode::RollbackFailed &&
+                    !ctrl.is_running() && !midi.enqueues,
+                "RollbackFailed when MIDI start and audio cleanup fail");
+
+        // (i) MIDI start fails AND BOTH MIDI and audio cleanups fail -> RollbackFailed.
+        midi.fail_quiesce_countdown = 1;
+        audio.fail_quiesce_countdown = 1;
+        const auto e9 = ctrl.restart_midi_source(cfg);
+        require(e9.code == kestrel::LiveControllerErrorCode::RollbackFailed &&
+                    !ctrl.is_running() && !midi.enqueues,
+                "RollbackFailed when MIDI start and both cleanups fail");
+        midi.fail_quiesce_countdown = -1;
+        audio.fail_quiesce_countdown = -1;
+        midi.fail_start = false;
+        require(ctrl.stop().code == kestrel::LiveControllerErrorCode::None, "Final stop");
+    }
 }
 
 } // namespace

@@ -182,11 +182,13 @@ struct MockWasapiState final {
     bool audio_fallback_ok{true};
     std::uint32_t mmcss_err_code{1314U};
     std::int32_t co_init_hr{0};
+    bool co_init_fail_control_thread{false};
     std::int32_t stop_client_hr{0};
     bool fail_wait_event{false};
 
     int co_init_count{0};
     int co_uninit_count{0};
+    int open_client_count{0};
     int mmcss_revert_count{0};
     bool client_started{false};
     bool client_released{false};
@@ -231,7 +233,10 @@ public:
 
     std::int32_t co_initialize_mta() noexcept override {
         const int call_idx = state_->co_init_count++;
-        if (call_idx >= 1) {
+        if (state_->co_init_fail_control_thread && call_idx == 0) {
+            return state_->co_init_hr;
+        }
+        if (!state_->co_init_fail_control_thread && call_idx >= 1) {
             return state_->co_init_hr;
         }
         return kestrel::platform_windows::kHresultOk;
@@ -246,6 +251,7 @@ public:
         const std::string&,
         kestrel::platform_windows::IWasapiNotificationSink* sink,
         std::uint32_t& out_buffer_frames) override {
+        ++state_->open_client_count;
         state_->notif_sink = sink;
         state_->client_released = false;
         state_->stop_signaled = false;
@@ -520,6 +526,7 @@ public:
     std::uint64_t qpc_freq{10000000ULL};
     std::uint64_t qpc_counter{1000ULL};
     bool stopped_closed{false};
+    std::uint32_t stop_reset_close_err{0U};
     std::shared_ptr<kestrel::platform_windows::WinMmCallbackContext> ctx;
 
     std::vector<kestrel::MidiPortInfo> enumerate_ports() override {
@@ -536,8 +543,13 @@ public:
     std::uint32_t start_port() override {
         return start_fail ? 1U : 0U;
     }
-    void stop_reset_close_port() noexcept override {
+    std::uint32_t stop_reset_close_port() noexcept override {
+        if (stop_reset_close_err != 0U) {
+            return stop_reset_close_err;
+        }
         stopped_closed = true;
+        ctx.reset();
+        return 0U;
     }
     std::uint64_t query_qpc_frequency() noexcept override { return qpc_freq; }
     std::uint64_t query_qpc_counter() noexcept override { return qpc_counter; }
@@ -653,51 +665,93 @@ void test_winmm_callback_lifetime_and_quiescence() {
         pack_short_midi(0x90U, 60U, 100U),
         100U);
 
-    // Timeout / stuck in-flight callback path: retain_unquiesced_context keeps ctx alive.
+    // Deterministic barrier through the ACTUAL dispatch_winmm_callback() path:
+    // pause inside dispatch, destroy WinMmMidiInputDevice, then release callback.
     {
+        struct BarrierState final {
+            std::atomic<bool> entered{false};
+            std::atomic<bool> release{false};
+        } barrier;
+
         auto backend2 = std::make_unique<MockWinMmBackend>();
         auto* raw_backend2 = backend2.get();
         std::shared_ptr<kestrel::platform_windows::WinMmCallbackContext> stuck_ctx;
-        std::atomic<bool> in_callback{false};
-        std::atomic<bool> release_callback{false};
         std::thread cb_thread;
+        kestrel::LiveMidiEventQueue queue2;
 
         {
             kestrel::platform_windows::WinMmMidiInputDevice midi2(std::move(backend2));
-            kestrel::LiveMidiEventQueue queue2;
             require(midi2.open("0", queue2).code == kestrel::MidiDeviceErrorCode::None, "Open2");
             require(midi2.start().code == kestrel::MidiDeviceErrorCode::None, "Start2");
+            midi2.set_enqueues_enabled(true);
             stuck_ctx = raw_backend2->ctx;
 
-            cb_thread = std::thread([stuck_ctx, &in_callback, &release_callback]() {
-                stuck_ctx->active_dispatches.fetch_add(1U, std::memory_order_acq_rel);
-                in_callback.store(true, std::memory_order_release);
-                while (!release_callback.load(std::memory_order_acquire)) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            stuck_ctx->hook_user_data = &barrier;
+            stuck_ctx->on_before_dispatch = [](void* const ud) noexcept {
+                auto* b = static_cast<BarrierState*>(ud);
+                b->entered.store(true, std::memory_order_release);
+                while (!b->release.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
                 }
-                stuck_ctx->active_dispatches.fetch_sub(1U, std::memory_order_acq_rel);
+            };
+
+            cb_thread = std::thread([stuck_ctx]() {
+                kestrel::platform_windows::dispatch_winmm_callback(
+                    stuck_ctx.get(),
+                    kestrel::platform_windows::kMimData,
+                    pack_short_midi(0x90U, 62U, 100U),
+                    200U);
             });
 
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-            while (!in_callback.load(std::memory_order_acquire) &&
+            while (!barrier.entered.load(std::memory_order_acquire) &&
                    std::chrono::steady_clock::now() < deadline) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
-            require(in_callback.load(std::memory_order_acquire), "Simulated in-flight callback started");
+            require(barrier.entered.load(std::memory_order_acquire), "Real callback entered barrier");
+
             midi2.set_quiesce_timeout_ms_for_test(5U);
-            require(!midi2.stop_and_quiesce(), "stop_and_quiesce must fail closed on timeout");
+            require(!midi2.stop_and_quiesce(), "stop_and_quiesce must fail closed while real callback is paused");
             require(!midi2.is_producer_quiesced(), "is_producer_quiesced must be false on timeout");
+            // Destroy midi2 while real callback is still paused at the barrier.
         }
 
-        release_callback.store(true, std::memory_order_release);
+        barrier.release.store(true, std::memory_order_release);
         cb_thread.join();
+
+        kestrel::LiveMidiEvent dropped{};
+        require(!queue2.try_pop(dropped),
+                "Paused callback released after teardown must not enqueue into queue");
 
         // Dispatch after destruction on unquiesced-retained context must also remain safe.
         kestrel::platform_windows::dispatch_winmm_callback(
             stuck_ctx.get(),
             kestrel::platform_windows::kMimData,
-            pack_short_midi(0x90U, 62U, 100U),
-            200U);
+            pack_short_midi(0x90U, 64U, 100U),
+            210U);
+    }
+
+    // Independent stop/reset/close failures: never discard handle/context or claim quiescence.
+    for (const std::uint32_t err_code : {1U, 2U, 3U}) {
+        auto backend3 = std::make_unique<MockWinMmBackend>();
+        auto* raw_backend3 = backend3.get();
+        kestrel::platform_windows::WinMmMidiInputDevice midi3(std::move(backend3));
+        kestrel::LiveMidiEventQueue queue3;
+
+        require(midi3.open("0", queue3).code == kestrel::MidiDeviceErrorCode::None, "Open3");
+        require(midi3.start().code == kestrel::MidiDeviceErrorCode::None, "Start3");
+
+        raw_backend3->stop_reset_close_err = err_code;
+        require(!midi3.stop_and_quiesce(), "stop_and_quiesce must fail when stop/reset/close fails");
+        require(!midi3.is_producer_quiesced(), "is_producer_quiesced must remain false on close error");
+        require(!raw_backend3->stopped_closed && raw_backend3->ctx != nullptr,
+                "Context/handle must be preserved when close fails");
+
+        raw_backend3->stop_reset_close_err = 0U;
+        require(midi3.stop_and_quiesce(), "Retry stop_and_quiesce succeeds once close succeeds");
+        require(midi3.is_producer_quiesced(), "is_producer_quiesced becomes true after clean close");
+        require(raw_backend3->stopped_closed && raw_backend3->ctx == nullptr,
+                "Backend resources released only after clean close");
     }
 }
 
@@ -895,6 +949,65 @@ void test_winmm_open_start_failure_rollback_and_retry() {
     require(midi.stop_and_quiesce(), "Quiesce after retry");
 }
 
+void test_wasapi_rpc_e_changed_mode_and_early_worker_exit() {
+    TempDir dir("kse_win_wasapi_r2");
+    auto session = make_test_session(dir, 512U);
+
+    // 1. Control-thread RPC_E_CHANGED_MODE must fail closed without activating endpoint/client.
+    {
+        auto st = std::make_shared<MockWasapiState>();
+        st->co_init_fail_control_thread = true;
+        st->co_init_hr = kestrel::platform_windows::kHresultRpcEChangedMode;
+        kestrel::platform_windows::WasapiAudioDevice dev(std::make_unique<MockWasapiBackend>(st));
+        kestrel::LiveHostConfig cfg;
+        kestrel::LiveMidiEventQueue queue;
+
+        const auto open_err = dev.open(cfg, *session, queue);
+        require(open_err.code == kestrel::AudioDeviceErrorCode::InitializationFailed &&
+                    open_err.platform_code == kestrel::platform_windows::kHresultRpcEChangedMode,
+                "RPC_E_CHANGED_MODE must fail open() with InitializationFailed");
+        require(st->open_client_count == 0,
+                "open_shared_event_client must NOT be called on RPC_E_CHANGED_MODE");
+        require(st->co_uninit_count == 0,
+                "co_uninitialize must NOT be called when CoInitializeEx failed");
+        require(!dev.is_running() && dev.is_consumer_quiesced(),
+                "Failed open() must not publish running or non-quiesced state");
+    }
+
+    // 2. Early worker exit between startup readiness and Running publication must NOT publish running.
+    {
+        auto st = std::make_shared<MockWasapiState>();
+        st->fail_wait_event = true;
+        kestrel::platform_windows::WasapiAudioDevice dev(std::make_unique<MockWasapiBackend>(st));
+        kestrel::LiveHostConfig cfg;
+        kestrel::LiveMidiEventQueue queue;
+        require(dev.open(cfg, *session, queue).code == kestrel::AudioDeviceErrorCode::None,
+                "Open for early worker exit");
+
+        dev.set_before_running_publish_hook_for_test(
+            [](void* const ud) noexcept {
+                auto* d = static_cast<kestrel::platform_windows::WasapiAudioDevice*>(ud);
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                while (!d->is_consumer_quiesced() &&
+                       std::chrono::steady_clock::now() < deadline) {
+                    std::this_thread::yield();
+                }
+            },
+            &dev);
+
+        const auto start_err = dev.start();
+        require(start_err.code != kestrel::AudioDeviceErrorCode::None,
+                "start() must fail when worker already exited before Running publication");
+        require(!dev.is_running(),
+                "is_running() must NEVER become true after terminal worker exit");
+        require(dev.is_consumer_quiesced(),
+                "Consumer quiescence must be true after worker exit");
+        require(dev.telemetry_snapshot().last_error_code == kestrel::AudioDeviceErrorCode::BufferError,
+                "Worker error telemetry must be preserved");
+        dev.close();
+    }
+}
+
 } // namespace
 
 int main() {
@@ -906,6 +1019,7 @@ int main() {
         test_wasapi_com_failure_stop_failure_and_bounded_waits();
         test_wasapi_format_negotiation_branches();
         test_winmm_open_start_failure_rollback_and_retry();
+        test_wasapi_rpc_e_changed_mode_and_early_worker_exit();
         std::cout << "kestrel_platform_windows_tests: PASS\n";
         return 0;
     } catch (const std::exception& ex) {

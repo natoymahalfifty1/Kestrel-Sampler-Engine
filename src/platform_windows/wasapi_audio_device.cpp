@@ -549,7 +549,7 @@ AudioDeviceError WasapiAudioDevice::open(
     const std::int32_t com_hr = backend_->co_initialize_mta();
     if (com_hr == S_OK || com_hr == S_FALSE) {
         control_com_initialized_ = true;
-    } else if (com_hr != static_cast<std::int32_t>(RPC_E_CHANGED_MODE)) {
+    } else {
         return AudioDeviceError{
             AudioDeviceErrorCode::InitializationFailed,
             com_hr,
@@ -599,7 +599,7 @@ AudioDeviceError WasapiAudioDevice::start() {
             0,
             "WasapiAudioDevice must be opened before start()"};
     }
-    if (running_.load(std::memory_order_acquire)) {
+    if (is_running()) {
         return AudioDeviceError{
             AudioDeviceErrorCode::InvalidConfig,
             0,
@@ -632,6 +632,9 @@ AudioDeviceError WasapiAudioDevice::start() {
     }
 
     stop_requested_.store(false, std::memory_order_release);
+    worker_state_.store(WorkerState::Starting, std::memory_order_release);
+    activate_granted_.store(false, std::memory_order_release);
+    activate_aborted_.store(false, std::memory_order_release);
     startup_ready_.store(false, std::memory_order_release);
     startup_succeeded_.store(false, std::memory_order_release);
     mmcss_status_.store(static_cast<std::uint8_t>(MmcssStatus::NotAttempted), std::memory_order_release);
@@ -641,6 +644,7 @@ AudioDeviceError WasapiAudioDevice::start() {
     try {
         audio_thread_ = std::thread(&WasapiAudioDevice::audio_thread_main, this);
     } catch (...) {
+        worker_state_.store(WorkerState::Idle, std::memory_order_release);
         consumer_quiesced_.store(true, std::memory_order_release);
         return AudioDeviceError{
             AudioDeviceErrorCode::ThreadStartFailed,
@@ -654,6 +658,7 @@ AudioDeviceError WasapiAudioDevice::start() {
     }
 
     if (!startup_succeeded_.load(std::memory_order_acquire)) {
+        activate_aborted_.store(true, std::memory_order_release);
         stop_requested_.store(true, std::memory_order_release);
         backend_->signal_stop_event();
         if (audio_thread_.joinable()) {
@@ -676,6 +681,7 @@ AudioDeviceError WasapiAudioDevice::start() {
     const std::int32_t start_hr = backend_->start_client();
     if (start_hr != kHresultOk) {
         record_platform_error(start_hr);
+        activate_aborted_.store(true, std::memory_order_release);
         (void)stop_and_quiesce();
         return AudioDeviceError{
             AudioDeviceErrorCode::InitializationFailed,
@@ -683,11 +689,33 @@ AudioDeviceError WasapiAudioDevice::start() {
             "IAudioClient::Start() failed"};
     }
 
-    running_.store(true, std::memory_order_release);
+    activate_granted_.store(true, std::memory_order_release);
+    if (on_before_running_publish_for_test_ != nullptr) {
+        on_before_running_publish_for_test_(before_running_hook_ud_);
+    }
+
+    WorkerState expected = WorkerState::ReadyWaitActivate;
+    if (!worker_state_.compare_exchange_strong(
+            expected,
+            WorkerState::Running,
+            std::memory_order_acq_rel,
+            std::memory_order_acquire)) {
+        (void)stop_and_quiesce();
+        const auto err_code = static_cast<AudioDeviceErrorCode>(
+            last_error_code_.load(std::memory_order_acquire));
+        const std::int32_t plat_hr = last_platform_error_.load(std::memory_order_acquire);
+        return AudioDeviceError{
+            (err_code != AudioDeviceErrorCode::None)
+                ? err_code
+                : AudioDeviceErrorCode::InitializationFailed,
+            plat_hr,
+            "WASAPI audio worker exited before startup completed"};
+    }
     return AudioDeviceError{};
 }
 
 bool WasapiAudioDevice::stop_and_quiesce() noexcept {
+    activate_aborted_.store(true, std::memory_order_release);
     stop_requested_.store(true, std::memory_order_release);
     if (backend_) {
         backend_->signal_stop_event();
@@ -695,7 +723,10 @@ bool WasapiAudioDevice::stop_and_quiesce() noexcept {
     if (audio_thread_.joinable()) {
         audio_thread_.join();
     }
-    running_.store(false, std::memory_order_release);
+    const WorkerState ws = worker_state_.load(std::memory_order_acquire);
+    if (ws == WorkerState::Running || ws == WorkerState::ReadyWaitActivate || ws == WorkerState::Starting) {
+        worker_state_.store(WorkerState::Exited, std::memory_order_release);
+    }
     const bool thread_quiesced = consumer_quiesced_.load(std::memory_order_acquire);
 
     std::int32_t stop_hr = kHresultOk;
@@ -726,7 +757,7 @@ void WasapiAudioDevice::close() noexcept {
 }
 
 bool WasapiAudioDevice::is_running() const noexcept {
-    return running_.load(std::memory_order_acquire);
+    return worker_state_.load(std::memory_order_acquire) == WorkerState::Running;
 }
 
 bool WasapiAudioDevice::is_consumer_quiesced() const noexcept {
@@ -783,11 +814,12 @@ void WasapiAudioDevice::record_platform_error(const std::int32_t hr) noexcept {
 
 void WasapiAudioDevice::audio_thread_main() noexcept {
     const std::int32_t com_hr = backend_->co_initialize_mta();
-    if (com_hr != kHresultOk && com_hr != kHresultFalse && com_hr != kHresultRpcEChangedMode) {
+    if (com_hr != kHresultOk && com_hr != kHresultFalse) {
         last_platform_error_.store(com_hr, std::memory_order_release);
         last_error_code_.store(
             static_cast<std::uint8_t>(AudioDeviceErrorCode::InitializationFailed),
             std::memory_order_release);
+        worker_state_.store(WorkerState::Exited, std::memory_order_release);
         startup_succeeded_.store(false, std::memory_order_release);
         startup_ready_.store(true, std::memory_order_release);
         consumer_quiesced_.store(true, std::memory_order_release);
@@ -811,6 +843,7 @@ void WasapiAudioDevice::audio_thread_main() noexcept {
             static_cast<std::uint8_t>(MmcssStatus::Degraded),
             std::memory_order_release);
         if (!config_.allow_degraded_scheduling) {
+            worker_state_.store(WorkerState::Exited, std::memory_order_release);
             startup_succeeded_.store(false, std::memory_order_release);
             startup_ready_.store(true, std::memory_order_release);
             if (com_owned) {
@@ -821,8 +854,25 @@ void WasapiAudioDevice::audio_thread_main() noexcept {
         }
     }
 
+    worker_state_.store(WorkerState::ReadyWaitActivate, std::memory_order_release);
     startup_succeeded_.store(true, std::memory_order_release);
     startup_ready_.store(true, std::memory_order_release);
+
+    while (!activate_granted_.load(std::memory_order_acquire)) {
+        if (activate_aborted_.load(std::memory_order_acquire) ||
+            stop_requested_.load(std::memory_order_acquire)) {
+            if (mmcss_handle != nullptr) {
+                backend_->mmcss_revert(mmcss_handle);
+            }
+            if (com_owned) {
+                backend_->co_uninitialize();
+            }
+            worker_state_.store(WorkerState::Exited, std::memory_order_release);
+            consumer_quiesced_.store(true, std::memory_order_release);
+            return;
+        }
+        std::this_thread::yield();
+    }
 
     const std::size_t max_chunk = session_->max_block_size();
 
@@ -905,7 +955,7 @@ void WasapiAudioDevice::audio_thread_main() noexcept {
     if (com_owned) {
         backend_->co_uninitialize();
     }
-    running_.store(false, std::memory_order_release);
+    worker_state_.store(WorkerState::Exited, std::memory_order_release);
     consumer_quiesced_.store(true, std::memory_order_release);
 }
 

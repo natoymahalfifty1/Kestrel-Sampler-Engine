@@ -118,6 +118,13 @@ public:
 
     [[nodiscard]] bool is_running() const noexcept override;
     [[nodiscard]] bool is_consumer_quiesced() const noexcept override;
+
+    void set_before_running_publish_hook_for_test(
+        void (*hook)(void*) noexcept,
+        void* user_data) noexcept {
+        on_before_running_publish_for_test_ = hook;
+        before_running_hook_ud_ = user_data;
+    }
     [[nodiscard]] std::uint32_t negotiated_buffer_frames() const noexcept override;
     [[nodiscard]] AudioOutputTelemetry telemetry_snapshot() const noexcept override;
 
@@ -141,10 +148,23 @@ private:
     std::vector<float> planar_left_;
     std::vector<float> planar_right_;
 
+    enum class WorkerState : std::uint8_t {
+        Idle = 0,
+        Starting,
+        ReadyWaitActivate,
+        Running,
+        Exited,
+    };
+
     std::thread audio_thread_;
     std::atomic<bool> stop_requested_{false};
-    std::atomic<bool> running_{false};
+    std::atomic<WorkerState> worker_state_{WorkerState::Idle};
+    std::atomic<bool> activate_granted_{false};
+    std::atomic<bool> activate_aborted_{false};
     std::atomic<bool> consumer_quiesced_{true};
+
+    void (*on_before_running_publish_for_test_)(void*) noexcept{nullptr};
+    void* before_running_hook_ud_{nullptr};
 
     // Startup synchronization from audio thread for MMCSS registration.
     std::atomic<bool> startup_ready_{false};

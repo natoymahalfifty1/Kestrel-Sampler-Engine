@@ -22,18 +22,53 @@ inline constexpr std::uint32_t kMimMoreData = 0x3CCU;
 class WinMmMidiInputDevice;
 
 /// Stable heap-allocated callback dispatch context whose lifetime is independent
-/// of WinMmMidiInputDevice. Kept alive on fail-closed quiescence timeout so an
-/// in-flight or paused OS callback can never trigger a use-after-free.
+/// of WinMmMidiInputDevice. Owns all callback-accessed state and methods so a
+/// WinMM callback can never dereference a destroyed WinMmMidiInputDevice.
 struct WinMmCallbackContext final {
-    std::atomic<WinMmMidiInputDevice*> target{nullptr};
     std::atomic<bool> dispatch_enabled{false};
+    std::atomic<bool> enqueues_enabled{false};
     std::atomic<std::uint32_t> active_dispatches{0U};
     std::atomic<bool> device_closed_seen{false};
 
+    LiveMidiEventQueue* queue{nullptr};
+
+    std::uint64_t qpc_freq{10000000ULL};
+    std::uint64_t qpc_origin{0U};
+    std::uint32_t winmm_ms_origin{0U};
+    std::uint32_t last_dw_timestamp{0U};
+    std::uint64_t monotonic_ms{0U};
+    std::uint64_t engine_frame_origin{0U};
+    std::uint64_t last_port_frame{0U};
+
+    std::atomic<std::uint64_t> messages_decoded{0U};
+    std::atomic<std::uint64_t> messages_enqueued{0U};
+    std::atomic<std::uint64_t> winmm_moredata_count{0U};
+    std::atomic<std::uint64_t> spsc_overflow_count{0U};
+    std::atomic<std::uint64_t> midi_driver_error_count{0U};
+    std::atomic<std::uint64_t> invalid_message_count{0U};
+    std::atomic<std::uint64_t> last_target_frame{0U};
+
+    // Intrusive zero-allocation retention link used if quiescence or close fails.
+    std::shared_ptr<WinMmCallbackContext> next_retained;
+
     // Optional deterministic test hook invoked after active_dispatches is incremented
-    // and before dispatch_enabled / target are read (nullptr in production).
+    // and before dispatch_enabled / callback state are read (nullptr in production).
     void (*on_before_dispatch)(void* user_data) noexcept{nullptr};
     void* hook_user_data{nullptr};
+
+    void on_winmm_message(
+        std::uint32_t msg,
+        std::uintptr_t dwParam1,
+        std::uintptr_t dwParam2) noexcept;
+
+    void handle_packed_midi_message(
+        std::uintptr_t dwParam1,
+        std::uintptr_t dwParam2,
+        bool is_moredata) noexcept;
+
+    [[nodiscard]] std::uint64_t convert_timestamp_to_frame(std::uint32_t dwTimestamp) noexcept;
+
+    [[nodiscard]] MidiInputTelemetry snapshot_telemetry() const noexcept;
 };
 
 /// Shared callback entry point used by RealWinMmBackend::winmm_proc and tests.
@@ -57,7 +92,7 @@ public:
         std::shared_ptr<WinMmCallbackContext> context) = 0;
 
     [[nodiscard]] virtual std::uint32_t start_port() = 0;
-    virtual void stop_reset_close_port() noexcept = 0;
+    [[nodiscard]] virtual std::uint32_t stop_reset_close_port() noexcept = 0;
 
     [[nodiscard]] virtual std::uint64_t query_qpc_frequency() noexcept = 0;
     [[nodiscard]] virtual std::uint64_t query_qpc_counter() noexcept = 0;
@@ -106,21 +141,7 @@ public:
         return ctx_;
     }
 
-    /// Direct callback entry point (invoked via dispatch_winmm_callback or tests).
-    /// Strictly allocation-free, lock-free, bounded, and noexcept.
-    void on_winmm_message(
-        std::uint32_t msg,
-        std::uintptr_t dwParam1,
-        std::uintptr_t dwParam2) noexcept;
-
 private:
-    void handle_packed_midi_message(
-        std::uintptr_t dwParam1,
-        std::uintptr_t dwParam2,
-        bool is_moredata) noexcept;
-
-    [[nodiscard]] std::uint64_t convert_timestamp_to_frame(std::uint32_t dwTimestamp) noexcept;
-
     std::unique_ptr<IWinMmBackend> backend_;
     std::shared_ptr<WinMmCallbackContext> ctx_;
     LiveMidiEventQueue* queue_{nullptr};
@@ -129,26 +150,8 @@ private:
     bool is_open_{false};
     bool is_running_{false};
     std::uint32_t quiesce_timeout_ms_{2000U};
-
-    std::uint64_t qpc_freq_{10000000ULL};
-    std::uint64_t qpc_origin_{0U};
-    std::uint32_t winmm_ms_origin_{0U};
-    std::uint32_t last_dw_timestamp_{0U};
-    std::uint64_t monotonic_ms_{0U};
-    std::uint64_t engine_frame_origin_{0U};
-    std::uint64_t last_port_frame_{0U};
-
-    std::atomic<bool> enqueues_enabled_{false};
     std::atomic<bool> producer_quiesced_{true};
-
-    std::atomic<std::uint64_t> messages_decoded_{0U};
-    std::atomic<std::uint64_t> messages_enqueued_{0U};
-    std::atomic<std::uint64_t> winmm_moredata_count_{0U};
-    std::atomic<std::uint64_t> spsc_overflow_count_{0U};
-    std::atomic<std::uint64_t> midi_driver_error_count_{0U};
-    std::atomic<std::uint64_t> invalid_message_count_{0U};
-    std::atomic<std::uint64_t> last_target_frame_{0U};
-    std::atomic<bool> device_closed_{false};
+    MidiInputTelemetry last_telemetry_{};
 };
 
 } // namespace kestrel::platform_windows

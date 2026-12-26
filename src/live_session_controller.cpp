@@ -161,8 +161,13 @@ LiveControllerError LiveSessionController::restart_midi_source(
     // 10. Start the audio consumer first.
     const AudioDeviceError audio_start_err = audio_.start();
     if (audio_start_err.code != AudioDeviceErrorCode::None) {
-        (void)audio_.stop_and_quiesce();
+        const bool audio_stopped = audio_.stop_and_quiesce();
         running_ = false;
+        if (!audio_stopped || !audio_.is_consumer_quiesced() || !midi_.is_producer_quiesced()) {
+            return LiveControllerError{
+                LiveControllerErrorCode::RollbackFailed,
+                "Audio restart failed and consumer/producer quiescence failed during rollback"};
+        }
         return LiveControllerError{
             LiveControllerErrorCode::AudioStartFailed,
             audio_start_err.message};
@@ -171,9 +176,16 @@ LiveControllerError LiveSessionController::restart_midi_source(
     // 11. Reopen and start MIDI input.
     const MidiDeviceError midi_open_err = midi_.open(config.midi_port_id, queue_);
     if (midi_open_err.code != MidiDeviceErrorCode::None) {
-        (void)midi_.stop_and_quiesce();
-        (void)audio_.stop_and_quiesce();
+        midi_.set_enqueues_enabled(false);
+        const bool midi_stopped = midi_.stop_and_quiesce();
+        const bool audio_stopped = audio_.stop_and_quiesce();
         running_ = false;
+        if (!midi_stopped || !audio_stopped ||
+            !midi_.is_producer_quiesced() || !audio_.is_consumer_quiesced()) {
+            return LiveControllerError{
+                LiveControllerErrorCode::RollbackFailed,
+                "MIDI open failed during restart and rollback quiescence failed"};
+        }
         return LiveControllerError{
             LiveControllerErrorCode::MidiOpenFailed,
             midi_open_err.message};
@@ -181,9 +193,16 @@ LiveControllerError LiveSessionController::restart_midi_source(
 
     const MidiDeviceError midi_start_err = midi_.start();
     if (midi_start_err.code != MidiDeviceErrorCode::None) {
-        (void)midi_.stop_and_quiesce();
-        (void)audio_.stop_and_quiesce();
+        midi_.set_enqueues_enabled(false);
+        const bool midi_stopped = midi_.stop_and_quiesce();
+        const bool audio_stopped = audio_.stop_and_quiesce();
         running_ = false;
+        if (!midi_stopped || !audio_stopped ||
+            !midi_.is_producer_quiesced() || !audio_.is_consumer_quiesced()) {
+            return LiveControllerError{
+                LiveControllerErrorCode::RollbackFailed,
+                "MIDI start failed during restart and rollback quiescence failed"};
+        }
         return LiveControllerError{
             LiveControllerErrorCode::MidiStartFailed,
             midi_start_err.message};
