@@ -81,6 +81,18 @@ struct HostDiagnosticsSnapshot final {
 [[nodiscard]] const char* mmcss_status_name(MmcssStatus status) noexcept;
 [[nodiscard]] const char* audio_error_code_name(AudioDeviceErrorCode code) noexcept;
 
+enum class HostExitReason : std::uint8_t {
+    ManualCtrlC = 0,
+    DurationElapsed,
+    EndpointInvalidated,
+    UnexpectedAudioTermination,
+    MidiRestartFailed,
+    ShutdownQuiescenceFailed,
+};
+
+[[nodiscard]] int host_exit_code(HostExitReason reason) noexcept;
+[[nodiscard]] const char* host_exit_reason_name(HostExitReason reason) noexcept;
+
 [[nodiscard]] std::string format_diagnostics_line(const HostDiagnosticsSnapshot& snap);
 
 [[nodiscard]] std::string format_diagnostics_summary(
@@ -89,7 +101,8 @@ struct HostDiagnosticsSnapshot final {
     const std::string& audio_name,
     const std::string& midi_id,
     const std::string& midi_name,
-    const std::string& manifest_path);
+    const std::string& manifest_path,
+    HostExitReason exit_reason = HostExitReason::ManualCtrlC);
 
 [[nodiscard]] std::string diagnostics_csv_header();
 [[nodiscard]] std::string format_diagnostics_csv_row(const HostDiagnosticsSnapshot& snap);

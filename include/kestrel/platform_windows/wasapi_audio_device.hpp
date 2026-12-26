@@ -102,7 +102,8 @@ struct WasapiCallbackTimingTelemetry final {
     std::uint64_t min_duration_ns{0U};
     std::uint64_t max_duration_ns{0U};
     std::uint64_t total_duration_ns{0U};
-    std::uint64_t over_budget_count{0U};
+    std::uint64_t over_estimated_packet_budget_count{0U};
+    std::uint64_t wait_timeout_count{0U};
     // Buckets: <250us, 250-500us, 500-1000us, 1-2ms, 2-5ms, >=5ms
     std::array<std::uint64_t, 6U> histogram_buckets{};
 };
@@ -206,6 +207,7 @@ private:
     std::atomic<std::uint64_t> timing_max_ns_{0U};
     std::atomic<std::uint64_t> timing_total_ns_{0U};
     std::atomic<std::uint64_t> timing_over_budget_count_{0U};
+    std::atomic<std::uint64_t> timing_wait_timeout_count_{0U};
     std::array<std::atomic<std::uint64_t>, 6U> timing_histogram_{};
 };
 

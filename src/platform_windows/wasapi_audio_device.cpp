@@ -596,6 +596,7 @@ AudioDeviceError WasapiAudioDevice::open(
     timing_max_ns_.store(0U, std::memory_order_relaxed);
     timing_total_ns_.store(0U, std::memory_order_relaxed);
     timing_over_budget_count_.store(0U, std::memory_order_relaxed);
+    timing_wait_timeout_count_.store(0U, std::memory_order_relaxed);
     for (auto& b : timing_histogram_) {
         b.store(0U, std::memory_order_relaxed);
     }
@@ -804,7 +805,8 @@ WasapiCallbackTimingTelemetry WasapiAudioDevice::timing_telemetry_snapshot() con
         : raw_min;
     tt.max_duration_ns = timing_max_ns_.load(std::memory_order_relaxed);
     tt.total_duration_ns = timing_total_ns_.load(std::memory_order_relaxed);
-    tt.over_budget_count = timing_over_budget_count_.load(std::memory_order_relaxed);
+    tt.over_estimated_packet_budget_count = timing_over_budget_count_.load(std::memory_order_relaxed);
+    tt.wait_timeout_count = timing_wait_timeout_count_.load(std::memory_order_relaxed);
     for (std::size_t i = 0U; i < tt.histogram_buckets.size(); ++i) {
         tt.histogram_buckets[i] = timing_histogram_[i].load(std::memory_order_relaxed);
     }
@@ -902,8 +904,6 @@ void WasapiAudioDevice::audio_thread_main() noexcept {
     }
 
     const std::size_t max_chunk = session_->max_block_size();
-    const std::uint64_t budget_ns =
-        (static_cast<std::uint64_t>(buffer_frames_) * 1000000000ULL) / 48000ULL;
 
     while (!stop_requested_.load(std::memory_order_acquire)) {
         const WasapiEventWaitResult wait_res = backend_->wait_audio_event(100U);
@@ -911,7 +911,7 @@ void WasapiAudioDevice::audio_thread_main() noexcept {
             break;
         }
         if (wait_res == WasapiEventWaitResult::Timeout) {
-            deadline_miss_count_.fetch_add(1U, std::memory_order_relaxed);
+            timing_wait_timeout_count_.fetch_add(1U, std::memory_order_relaxed);
             continue;
         }
         if (wait_res == WasapiEventWaitResult::Failed) {
@@ -981,11 +981,13 @@ void WasapiAudioDevice::audio_thread_main() noexcept {
             std::max<std::int64_t>(
                 0,
                 std::chrono::duration_cast<std::chrono::nanoseconds>(cb_end - cb_start).count()));
+        const std::uint64_t packet_duration_ns =
+            (static_cast<std::uint64_t>(available) * 1000000000ULL) / 48000ULL;
 
         timing_last_ns_.store(cb_ns, std::memory_order_relaxed);
         timing_total_ns_.fetch_add(cb_ns, std::memory_order_relaxed);
         timing_sample_count_.fetch_add(1U, std::memory_order_relaxed);
-        if (budget_ns > 0U && cb_ns > budget_ns) {
+        if (packet_duration_ns > 0U && cb_ns > packet_duration_ns) {
             timing_over_budget_count_.fetch_add(1U, std::memory_order_relaxed);
         }
         {

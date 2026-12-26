@@ -56,12 +56,14 @@ Perform the following checks during the live session:
 - **Measured values:**
   - `cb` / `rendered_frames`: Exact WASAPI callback count and total rendered frames.
   - `cb_us(min/avg/max/last)` and `Latency Histogram`: Measured wall-clock execution duration of the render + `ReleaseBuffer` section inside `audio_thread_main()` (excluding `WaitForSingleObject` sleep).
-  - `Audio Underruns (HW)`: Confirmed `AUDCLNT_E_BUFFER_TOO_LARGE` returns from `IAudioClient::GetBuffer()`.
-  - `Wait Timeouts (SW)`: `WAIT_TIMEOUT` returns from `WaitForMultipleObjects()` on the audio event handle.
+  - `Wait Timeouts (SW)` (`wait_timeout_count`): Exact count of `WAIT_TIMEOUT` returns from `WaitForMultipleObjects()` on the audio event handle; tracked separately and **not** automatically classified as a deadline miss.
+  - `Buffer-Too-Large Errors` (`buffer_too_large_count`): Exact count of `AUDCLNT_E_BUFFER_TOO_LARGE` returns from `IAudioClient::GetBuffer()`. This is a WASAPI buffer-space error, **not** by itself a confirmed hardware DAC underrun.
+  - `Confirmed Hardware Underruns`: WASAPI shared mode does not expose a direct hardware DAC underrun counter; hardware underruns are only claimed when genuinely observable from hardware/driver evidence.
+  - `Active Endpoint Invalid` (`device_invalidated`) vs `Default Endpoint Changed` (`default_device_changed`): Reported separately. `default_device_changed` is informational only; `device_invalidated` exits with a nonzero status and **requires manual restart/reselection** (automatic endpoint recovery is not implemented).
   - `midi(dec/enq/more/ovf/err)`: Decoded messages, SPSC-enqueued messages, `MIM_MOREDATA` burst notifications, SPSC overflows, and WinMM driver errors.
-- **Estimated values:**
-  - `estimated_buffer_duration_ms`: Estimated from `(negotiated_buffer_frames * 1000.0) / 48000.0` ms.
-  - `Over Estimated Budget`: Count of callbacks whose measured execution duration exceeded the estimated buffer period (not a confirmed hardware xrun).
+- **Estimated values & deadline indicators:**
+  - `estimated_buffer_duration_ms`: Estimated total buffer span `(negotiated_buffer_frames * 1000.0) / 48000.0` ms. Note that the entire negotiated buffer duration is **not** guaranteed available render time in shared-mode event-driven WASAPI.
+  - `Over Est. Packet Budget` (`over_estimated_packet_budget_count`): Defensible real-time deadline indicator counting callbacks whose measured execution duration exceeded the rendered packet's estimated audio duration `(available_frames * 1e9) / 48000` ns. This is an **estimate** of deadline pressure, not a confirmed hardware underrun.
 
 ## 6. Physical Device Verification Results
 > **Note:** Leave hardware fields blank/pending until actually executed on physical Windows hardware.

@@ -172,11 +172,14 @@ int main(const int argc, char** argv) {
         return 6;
     }
 
+    const auto start_tel = audio.telemetry_snapshot();
     std::cout << "Live host started.\n"
               << "  Manifest: " << opts.manifest_path << "\n"
               << "  Audio:    " << audio_sel.selected.name
               << " (id=" << audio_sel.selected.id
-              << ", negotiated_buffer_frames=" << audio.negotiated_buffer_frames() << ")\n"
+              << ", negotiated_buffer_frames=" << audio.negotiated_buffer_frames()
+              << ", mmcss=" << kestrel::platform_windows::mmcss_status_name(start_tel.mmcss_status)
+              << ", mmcss_err=" << start_tel.mmcss_last_error << ")\n"
               << "  MIDI:     "
               << (opts.no_midi ? "<disabled>" : (selected_midi.name + " (id=" + selected_midi.id + ")"))
               << "\n"
@@ -187,20 +190,43 @@ int main(const int argc, char** argv) {
     const auto session_start = std::chrono::steady_clock::now();
     auto next_report = session_start + std::chrono::milliseconds(opts.diag_interval_ms);
     std::uint64_t overflow_recoveries = 0U;
+    bool reported_default_change = false;
+    auto exit_reason = kestrel::platform_windows::HostExitReason::ManualCtrlC;
 
-    while (!g_stop_requested.load(std::memory_order_acquire)) {
+    while (true) {
+        if (g_stop_requested.load(std::memory_order_acquire)) {
+            exit_reason = kestrel::platform_windows::HostExitReason::ManualCtrlC;
+            break;
+        }
+
         const auto now = std::chrono::steady_clock::now();
         const auto elapsed_ms = static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::milliseconds>(now - session_start).count());
 
         if (opts.duration_sec > 0U &&
             elapsed_ms >= static_cast<std::uint64_t>(opts.duration_sec) * 1000ULL) {
+            exit_reason = kestrel::platform_windows::HostExitReason::DurationElapsed;
             break;
         }
 
         const auto audio_tel = audio.telemetry_snapshot();
-        if (audio_tel.device_invalidated || !audio.is_running()) {
-            std::cerr << "Audio device stopped or invalidated (error="
+        if (audio_tel.default_device_changed && !reported_default_change) {
+            reported_default_change = true;
+            std::cout << "[control] Default Windows audio endpoint changed "
+                         "(active endpoint stream remains unchanged).\n";
+        }
+        if (audio_tel.device_invalidated) {
+            exit_reason = kestrel::platform_windows::HostExitReason::EndpointInvalidated;
+            std::cerr << "Active audio endpoint invalidated (error="
+                      << kestrel::platform_windows::audio_error_code_name(audio_tel.last_error_code)
+                      << ", hresult=0x" << std::hex
+                      << static_cast<std::uint32_t>(audio_tel.last_platform_error)
+                      << std::dec << "); manual restart/reselection required.\n";
+            break;
+        }
+        if (!audio.is_running()) {
+            exit_reason = kestrel::platform_windows::HostExitReason::UnexpectedAudioTermination;
+            std::cerr << "Audio worker terminated unexpectedly (error="
                       << kestrel::platform_windows::audio_error_code_name(audio_tel.last_error_code)
                       << ", hresult=0x" << std::hex
                       << static_cast<std::uint32_t>(audio_tel.last_platform_error)
@@ -214,6 +240,7 @@ int main(const int argc, char** argv) {
                 ++overflow_recoveries;
                 std::cout << "[control] Recovered MIDI source after SPSC generation exhaustion.\n";
             } else {
+                exit_reason = kestrel::platform_windows::HostExitReason::MidiRestartFailed;
                 std::cerr << "[control] MIDI source restart failed: " << restart_err.message << "\n";
                 break;
             }
@@ -246,6 +273,10 @@ int main(const int argc, char** argv) {
     const auto stop_err = controller.stop();
     SetConsoleCtrlHandler(console_ctrl_handler, FALSE);
 
+    if (!stop_err.ok()) {
+        exit_reason = kestrel::platform_windows::HostExitReason::ShutdownQuiescenceFailed;
+    }
+
     const auto final_snap = kestrel::platform_windows::collect_host_diagnostics_snapshot(
         final_elapsed_ms,
         final_buf_frames,
@@ -267,11 +298,11 @@ int main(const int argc, char** argv) {
                      audio_sel.selected.name,
                      opts.no_midi ? std::string{} : selected_midi.id,
                      opts.no_midi ? std::string{} : selected_midi.name,
-                     opts.manifest_path);
+                     opts.manifest_path,
+                     exit_reason);
 
     if (!stop_err.ok()) {
         std::cerr << "Warning: clean shutdown reported error: " << stop_err.message << "\n";
-        return 7;
     }
-    return 0;
+    return kestrel::platform_windows::host_exit_code(exit_reason);
 }

@@ -186,6 +186,7 @@ struct MockWasapiState final {
     bool co_init_fail_control_thread{false};
     std::int32_t stop_client_hr{0};
     bool fail_wait_event{false};
+    std::atomic<int> inject_timeouts{0};
 
     int co_init_count{0};
     int co_uninit_count{0};
@@ -324,6 +325,13 @@ public:
         const std::uint32_t) noexcept override {
         if (state_->fail_wait_event) {
             return kestrel::platform_windows::WasapiEventWaitResult::Failed;
+        }
+        int prev_to = state_->inject_timeouts.load(std::memory_order_acquire);
+        while (prev_to > 0 &&
+               !state_->inject_timeouts.compare_exchange_weak(
+                   prev_to, prev_to - 1, std::memory_order_acq_rel)) {}
+        if (prev_to > 0) {
+            return kestrel::platform_windows::WasapiEventWaitResult::Timeout;
         }
         std::unique_lock<std::mutex> lk(state_->mtx);
         state_->cv.wait(lk, [&]() {
@@ -1275,6 +1283,7 @@ void test_kestrel_win_host_cli_selection_and_diagnostics() {
 
         require(dev.open(cfg, *session, queue).code == kestrel::AudioDeviceErrorCode::None, "Open diag");
         require(dev.start().code == kestrel::AudioDeviceErrorCode::None, "Start diag");
+        st->inject_timeouts.store(2, std::memory_order_release);
         st->push_packet({0U, 0, 0, 0});
         st->push_packet({256U, 0, 0, 0});
         st->wait_packets_done(2U);
@@ -1284,6 +1293,8 @@ void test_kestrel_win_host_cli_selection_and_diagnostics() {
         const auto timing_tel = dev.timing_telemetry_snapshot();
         require(audio_tel.callback_count == 2U && timing_tel.sample_count == 2U,
                 "Timing telemetry sample_count must match callback_count");
+        require(timing_tel.wait_timeout_count == 2U && audio_tel.deadline_miss_count == 0U,
+                "WAIT_TIMEOUT must increment wait_timeout_count without classifying as deadline miss");
         require(timing_tel.min_duration_ns <= timing_tel.max_duration_ns &&
                     timing_tel.total_duration_ns >= timing_tel.max_duration_ns,
                 "Timing min/max/total invariants must hold");
@@ -1301,18 +1312,65 @@ void test_kestrel_win_host_cli_selection_and_diagnostics() {
             1250ULL, dev.negotiated_buffer_frames(), audio_tel, timing_tel, midi_tel, 0U);
         const std::string line = kestrel::platform_windows::format_diagnostics_line(snap);
         const std::string summary = kestrel::platform_windows::format_diagnostics_summary(
-            snap, "dev0", "Mock Audio", "0", "Mock MIDI", "m.json");
+            snap, "dev0", "Mock Audio", "0", "Mock MIDI", "m.json",
+            kestrel::platform_windows::HostExitReason::DurationElapsed);
         const std::string csv_hdr = kestrel::platform_windows::diagnostics_csv_header();
         const std::string csv_row = kestrel::platform_windows::format_diagnostics_csv_row(snap);
 
-        require(line.find("cb=2") != std::string::npos && line.find("midi(dec/enq/more/ovf/err)=4/4/1/0/0") != std::string::npos,
-                "Formatted diagnostics line must include audio and MIDI counters");
-        require(summary.find("estimated period:") != std::string::npos &&
-                    summary.find("AUDCLNT_E_BUFFER_TOO_LARGE") != std::string::npos &&
-                    summary.find("WAIT_TIMEOUT") != std::string::npos,
-                "Summary must distinguish measured values, estimates, HW underruns, and SW timeouts");
-        require(!csv_hdr.empty() && !csv_row.empty(), "CSV header and row must be non-empty");
+        require(line.find("cb=2") != std::string::npos &&
+                    line.find("wait_timeout=2") != std::string::npos &&
+                    line.find("midi(dec/enq/more/ovf/err)=4/4/1/0/0") != std::string::npos,
+                "Formatted diagnostics line must include audio, wait_timeout, and MIDI counters");
+        require(summary.find("estimated buffer span:") != std::string::npos &&
+                    summary.find("not a confirmed HW DAC underrun") != std::string::npos &&
+                    summary.find("not classified as deadline miss") != std::string::npos &&
+                    summary.find("DurationElapsed") != std::string::npos,
+                "Summary must distinguish measured values, estimates, buffer-too-large errors, and SW timeouts");
+        require(csv_hdr.find("over_estimated_packet_budget_count,buffer_too_large_count,wait_timeout_count") !=
+                    std::string::npos &&
+                    !csv_row.empty(),
+                "CSV header must use corrected column names");
         dev.close();
+    }
+
+    // 4. Exit codes and separate default-endpoint-change vs active-endpoint-invalidation reporting.
+    {
+        require(kestrel::platform_windows::host_exit_code(
+                    kestrel::platform_windows::HostExitReason::ManualCtrlC) == 0 &&
+                kestrel::platform_windows::host_exit_code(
+                    kestrel::platform_windows::HostExitReason::DurationElapsed) == 0,
+                "Normal shutdown reasons return exit code 0");
+        require(kestrel::platform_windows::host_exit_code(
+                    kestrel::platform_windows::HostExitReason::EndpointInvalidated) != 0 &&
+                kestrel::platform_windows::host_exit_code(
+                    kestrel::platform_windows::HostExitReason::UnexpectedAudioTermination) != 0 &&
+                kestrel::platform_windows::host_exit_code(
+                    kestrel::platform_windows::HostExitReason::MidiRestartFailed) != 0 &&
+                kestrel::platform_windows::host_exit_code(
+                    kestrel::platform_windows::HostExitReason::ShutdownQuiescenceFailed) != 0,
+                "Error/unexpected/cleanup-failure shutdown reasons return nonzero exit codes");
+
+        kestrel::AudioOutputTelemetry def_only{};
+        def_only.default_device_changed = true;
+        def_only.device_invalidated = false;
+        const auto snap_def = kestrel::platform_windows::collect_host_diagnostics_snapshot(
+            100ULL, 480U, def_only, {}, {}, 0U);
+        const std::string line_def = kestrel::platform_windows::format_diagnostics_line(snap_def);
+        require(line_def.find("[DEFAULT_ENDPOINT_CHANGED]") != std::string::npos &&
+                    line_def.find("[ACTIVE_ENDPOINT_INVALIDATED]") == std::string::npos,
+                "Default endpoint change must be reported separately from active invalidation");
+
+        kestrel::AudioOutputTelemetry inv_only{};
+        inv_only.device_invalidated = true;
+        inv_only.default_device_changed = false;
+        const auto snap_inv = kestrel::platform_windows::collect_host_diagnostics_snapshot(
+            200ULL, 480U, inv_only, {}, {}, 0U);
+        const std::string sum_inv = kestrel::platform_windows::format_diagnostics_summary(
+            snap_inv, "dev0", "Mock", "", "", "m.json",
+            kestrel::platform_windows::HostExitReason::EndpointInvalidated);
+        require(sum_inv.find("manual restart/reselection required") != std::string::npos &&
+                    sum_inv.find("Default Endpoint Changed: false") != std::string::npos,
+                "Endpoint invalidation must report manual restart/reselection without claiming auto-recovery");
     }
 }
 

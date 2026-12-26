@@ -333,6 +333,36 @@ const char* audio_error_code_name(const AudioDeviceErrorCode code) noexcept {
     }
 }
 
+int host_exit_code(const HostExitReason reason) noexcept {
+    switch (reason) {
+        case HostExitReason::ManualCtrlC:
+        case HostExitReason::DurationElapsed:
+            return 0;
+        case HostExitReason::ShutdownQuiescenceFailed:
+            return 7;
+        case HostExitReason::EndpointInvalidated:
+            return 8;
+        case HostExitReason::UnexpectedAudioTermination:
+            return 9;
+        case HostExitReason::MidiRestartFailed:
+            return 10;
+        default:
+            return 1;
+    }
+}
+
+const char* host_exit_reason_name(const HostExitReason reason) noexcept {
+    switch (reason) {
+        case HostExitReason::ManualCtrlC: return "ManualCtrlC";
+        case HostExitReason::DurationElapsed: return "DurationElapsed";
+        case HostExitReason::EndpointInvalidated: return "EndpointInvalidated (manual restart/reselection required)";
+        case HostExitReason::UnexpectedAudioTermination: return "UnexpectedAudioTermination";
+        case HostExitReason::MidiRestartFailed: return "MidiRestartFailed";
+        case HostExitReason::ShutdownQuiescenceFailed: return "ShutdownQuiescenceFailed";
+        default: return "Unknown";
+    }
+}
+
 std::string format_diagnostics_line(const HostDiagnosticsSnapshot& snap) {
     const double avg_us = (snap.timing.sample_count > 0U)
         ? (static_cast<double>(snap.timing.total_duration_ns) /
@@ -347,9 +377,9 @@ std::string format_diagnostics_line(const HostDiagnosticsSnapshot& snap) {
         << " cb=" << snap.audio.callback_count
         << " frames=" << snap.audio.rendered_frames
         << " cb_us(last/avg/max)=" << last_us << "/" << avg_us << "/" << max_us
-        << " over_budget=" << snap.timing.over_budget_count
-        << " underrun(hw)=" << snap.audio.audio_underrun_count
-        << " wait_timeout(sw)=" << snap.audio.deadline_miss_count
+        << " over_est_pkt_budget=" << snap.timing.over_estimated_packet_budget_count
+        << " buf_too_large=" << snap.audio.audio_underrun_count
+        << " wait_timeout=" << snap.timing.wait_timeout_count
         << " mmcss=" << mmcss_status_name(snap.audio.mmcss_status)
         << " midi(dec/enq/more/ovf/err)="
         << snap.midi.messages_decoded << "/"
@@ -358,10 +388,10 @@ std::string format_diagnostics_line(const HostDiagnosticsSnapshot& snap) {
         << snap.midi.spsc_overflow_count << "/"
         << snap.midi.midi_driver_error_count;
     if (snap.audio.device_invalidated) {
-        oss << " [DEVICE_INVALIDATED]";
+        oss << " [ACTIVE_ENDPOINT_INVALIDATED]";
     }
     if (snap.audio.default_device_changed) {
-        oss << " [DEFAULT_DEVICE_CHANGED]";
+        oss << " [DEFAULT_ENDPOINT_CHANGED]";
     }
     return oss.str();
 }
@@ -372,7 +402,8 @@ std::string format_diagnostics_summary(
     const std::string& audio_name,
     const std::string& midi_id,
     const std::string& midi_name,
-    const std::string& manifest_path) {
+    const std::string& manifest_path,
+    const HostExitReason exit_reason) {
     const double min_us = static_cast<double>(snap.timing.min_duration_ns) / 1000.0;
     const double avg_us = (snap.timing.sample_count > 0U)
         ? (static_cast<double>(snap.timing.total_duration_ns) /
@@ -384,13 +415,15 @@ std::string format_diagnostics_summary(
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(2)
         << "=== Kestrel Windows Host Diagnostics Summary ===\n"
+        << "Exit Reason:              " << host_exit_reason_name(exit_reason)
+        << " (exit_code=" << host_exit_code(exit_reason) << ")\n"
         << "Manifest:                 " << manifest_path << "\n"
         << "Audio Endpoint:           " << audio_name << " (id=" << audio_id << ")\n"
         << "MIDI Input Port:          "
         << (midi_id.empty() ? "<disabled>" : (midi_name + " (id=" + midi_id + ")")) << "\n"
         << "Elapsed Time (measured):  " << snap.elapsed_ms << " ms\n"
         << "Negotiated Buffer:        " << snap.negotiated_buffer_frames
-        << " frames @ 48000 Hz (estimated period: " << snap.estimated_buffer_duration_ms << " ms)\n"
+        << " frames @ 48000 Hz (estimated buffer span: " << snap.estimated_buffer_duration_ms << " ms)\n"
         << "MMCSS Status:             " << mmcss_status_name(snap.audio.mmcss_status)
         << " (last_win32_err=" << snap.audio.mmcss_last_error << ")\n"
         << "WASAPI Callbacks:         " << snap.audio.callback_count
@@ -403,15 +436,15 @@ std::string format_diagnostics_summary(
         << " 1000-2000=" << snap.timing.histogram_buckets[3]
         << " 2000-5000=" << snap.timing.histogram_buckets[4]
         << " >=5000=" << snap.timing.histogram_buckets[5] << "\n"
-        << "Over Estimated Budget:    " << snap.timing.over_budget_count
-        << " (measured callback execution > estimated buffer period)\n"
-        << "Audio Underruns (HW):     " << snap.audio.audio_underrun_count
-        << " (AUDCLNT_E_BUFFER_TOO_LARGE)\n"
-        << "Wait Timeouts (SW):       " << snap.audio.deadline_miss_count
-        << " (WAIT_TIMEOUT)\n"
-        << "Device Notifications:     " << snap.audio.device_notification_count
-        << " (invalidated=" << (snap.audio.device_invalidated ? "true" : "false")
-        << ", default_changed=" << (snap.audio.default_device_changed ? "true" : "false") << ")\n"
+        << "Over Est. Packet Budget:  " << snap.timing.over_estimated_packet_budget_count
+        << " (estimated: measured callback duration > packet audio duration)\n"
+        << "Buffer-Too-Large Errors:  " << snap.audio.audio_underrun_count
+        << " (AUDCLNT_E_BUFFER_TOO_LARGE; GetBuffer space error, not a confirmed HW DAC underrun)\n"
+        << "Wait Timeouts (SW):       " << snap.timing.wait_timeout_count
+        << " (WAIT_TIMEOUT on audio event wait; not classified as deadline miss)\n"
+        << "Active Endpoint Invalid:  " << (snap.audio.device_invalidated ? "true (manual restart/reselection required)" : "false") << "\n"
+        << "Default Endpoint Changed: " << (snap.audio.default_device_changed ? "true (notification only; active stream unchanged)" : "false")
+        << " (total_notifications=" << snap.audio.device_notification_count << ")\n"
         << "Audio Error:              " << audio_error_code_name(snap.audio.last_error_code)
         << " (hresult=0x" << std::hex << static_cast<std::uint32_t>(snap.audio.last_platform_error)
         << std::dec << ")\n"
@@ -429,8 +462,8 @@ std::string format_diagnostics_summary(
 std::string diagnostics_csv_header() {
     return "elapsed_ms,negotiated_buffer_frames,estimated_buffer_duration_ms,"
            "callback_count,rendered_frames,last_cb_ns,min_cb_ns,max_cb_ns,total_cb_ns,"
-           "over_budget_count,audio_underrun_count,deadline_miss_count,"
-           "device_notification_count,device_invalidated,default_device_changed,"
+           "over_estimated_packet_budget_count,buffer_too_large_count,wait_timeout_count,"
+           "deadline_miss_count,device_notification_count,device_invalidated,default_device_changed,"
            "mmcss_status,mmcss_last_error,last_error_code,last_platform_error,"
            "midi_decoded,midi_enqueued,winmm_moredata,spsc_overflow,midi_driver_error,"
            "invalid_midi,spsc_overflow_recoveries";
@@ -448,8 +481,9 @@ std::string format_diagnostics_csv_row(const HostDiagnosticsSnapshot& snap) {
         << snap.timing.min_duration_ns << ","
         << snap.timing.max_duration_ns << ","
         << snap.timing.total_duration_ns << ","
-        << snap.timing.over_budget_count << ","
+        << snap.timing.over_estimated_packet_budget_count << ","
         << snap.audio.audio_underrun_count << ","
+        << snap.timing.wait_timeout_count << ","
         << snap.audio.deadline_miss_count << ","
         << snap.audio.device_notification_count << ","
         << (snap.audio.device_invalidated ? 1 : 0) << ","
