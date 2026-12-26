@@ -26,6 +26,7 @@ add_library(kestrel_core
     src/resampler_table.cpp
     src/sample_bank.cpp
     src/sample_cursor.cpp
+    src/sampler_session.cpp
     src/voice_engine.cpp
     src/wav_reader.cpp
     src/wav_writer.cpp
@@ -378,4 +379,28 @@ if(KESTREL_BUILD_TESTS)
         target_compile_options(kestrel_dsp007_convolution_listening_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
     add_test(NAME kestrel_dsp007_convolution_listening_tests COMMAND kestrel_dsp007_convolution_listening_tests)
+
+    add_executable(kestrel_spsc_ring_buffer_tests
+        tests/spsc_ring_buffer_tests.cpp
+    )
+    target_link_libraries(kestrel_spsc_ring_buffer_tests PRIVATE kestrel_core)
+    target_compile_features(kestrel_spsc_ring_buffer_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(kestrel_spsc_ring_buffer_tests PRIVATE /W4 /WX /permissive-)
+    else()
+        target_compile_options(kestrel_spsc_ring_buffer_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME kestrel_spsc_ring_buffer_tests COMMAND kestrel_spsc_ring_buffer_tests)
+
+    add_executable(kestrel_sampler_session_tests
+        tests/sampler_session_tests.cpp
+    )
+    target_link_libraries(kestrel_sampler_session_tests PRIVATE kestrel_core)
+    target_compile_features(kestrel_sampler_session_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(kestrel_sampler_session_tests PRIVATE /W4 /WX /permissive-)
+    else()
+        target_compile_options(kestrel_sampler_session_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME kestrel_sampler_session_tests COMMAND kestrel_sampler_session_tests)
 endif()

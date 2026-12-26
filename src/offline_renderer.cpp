@@ -1,18 +1,27 @@
 #include "kestrel/offline_renderer.hpp"
 
 #include "kestrel/midi_scheduler.hpp"
-#include "kestrel/resampler_table.hpp"
-#include "kestrel/sample_cursor.hpp"
+#include "kestrel/sampler_session.hpp"
 #include "kestrel/wav_writer.hpp"
 
 #include <algorithm>
-#include <cmath>
+#include <memory>
 #include <new>
 #include <span>
 #include <utility>
 #include <vector>
 
 namespace kestrel {
+
+struct OfflineSessionAccess final {
+    [[nodiscard]] static SamplerSessionCreateResult create_for_offline(
+        const InstrumentManifest& manifest,
+        std::shared_ptr<const SampleBank> samples,
+        const SamplerSessionConfig& config) {
+        return SamplerSession::create_internal(
+            manifest, std::move(samples), config, true);
+    }
+};
 
 namespace {
 
@@ -26,6 +35,29 @@ namespace {
     RenderError err;
     err.code = RenderErrorCode::MemoryBudgetExceeded;
     return err;
+}
+
+[[nodiscard]] RenderError map_session_error(const SamplerSessionError& err) {
+    switch (err.code) {
+        case SamplerSessionErrorCode::None:
+            return RenderError{};
+        case SamplerSessionErrorCode::InvalidConfig:
+        case SamplerSessionErrorCode::LiveConvolutionRejected:
+            return make_render_error(RenderErrorCode::InvalidConfig, err.message);
+        case SamplerSessionErrorCode::EngineCreateFailed:
+            return make_render_error(RenderErrorCode::EngineCreateFailed, err.message);
+        case SamplerSessionErrorCode::SelectorBuildFailed:
+            return make_render_error(RenderErrorCode::SelectorBuildFailed, err.message);
+        case SamplerSessionErrorCode::SampleBankMismatch:
+            return make_render_error(RenderErrorCode::SampleBankMismatch, err.message);
+        case SamplerSessionErrorCode::VoiceEventFailed:
+            return make_render_error(RenderErrorCode::VoiceEventFailed, err.message);
+        case SamplerSessionErrorCode::MemoryBudgetExceeded:
+            return make_render_error(RenderErrorCode::MemoryBudgetExceeded, err.message);
+        case SamplerSessionErrorCode::NonFiniteOutput:
+            return make_render_error(RenderErrorCode::NonFiniteOutput, err.message);
+    }
+    return make_render_error(RenderErrorCode::InvalidConfig, err.message);
 }
 
 [[nodiscard]] RenderError validate_config(const OfflineRenderConfig& config) {
@@ -75,44 +107,38 @@ namespace {
     return RenderError{};
 }
 
-[[nodiscard]] RenderError map_bus_mixer_error(
-    const BusMixerErrorCode code,
-    const std::string& message) {
-    if (code == BusMixerErrorCode::MemoryBudgetExceeded) {
-        return make_render_error(RenderErrorCode::MemoryBudgetExceeded, message);
-    }
-    if (code == BusMixerErrorCode::NonFiniteOutput) {
-        return make_render_error(RenderErrorCode::NonFiniteOutput, message);
-    }
-    return make_render_error(RenderErrorCode::InvalidConfig, message);
+[[nodiscard]] SamplerSessionConfig to_session_config(const OfflineRenderConfig& config) {
+    SamplerSessionConfig sc;
+    sc.max_block_size = config.block_size;
+    sc.fail_on_missing_or_ambiguous_zone = config.fail_on_missing_or_ambiguous_zone;
+    sc.selector_limits = config.selector_limits;
+    sc.voice_config = config.voice_config;
+    sc.interpolation_mode = config.interpolation_mode;
+    sc.velocity_config = config.velocity_config;
+    sc.filter_config = config.filter_config;
+    sc.bus_config = config.bus_config;
+    return sc;
 }
 
-[[nodiscard]] RenderError map_playback_error(const PlaybackErrorCode pb_err) {
-    switch (pb_err) {
-        case PlaybackErrorCode::NonFiniteSample:
-        case PlaybackErrorCode::NonFiniteOutput:
-            return make_render_error(
-                RenderErrorCode::NonFiniteOutput,
-                "Non-finite audio sample or output detected");
-        case PlaybackErrorCode::InvalidBufferSize:
-        case PlaybackErrorCode::UnsupportedSampleRate:
-        case PlaybackErrorCode::InvalidInterpolationMode:
-        case PlaybackErrorCode::MissingResamplerTable:
-        case PlaybackErrorCode::InvalidVelocityCurve:
-        case PlaybackErrorCode::InvalidFilterConfig:
-            return make_render_error(
-                RenderErrorCode::InvalidConfig,
-                "Invalid playback configuration during render");
-        case PlaybackErrorCode::InvalidAsset:
-        case PlaybackErrorCode::InvalidSampleBounds:
-        case PlaybackErrorCode::UnsupportedChannelCount:
-        case PlaybackErrorCode::InvalidCursorState:
-        case PlaybackErrorCode::InvalidVelocity:
-        default:
-            return make_render_error(
-                RenderErrorCode::VoiceEventFailed,
-                "Voice playback error during render");
+[[nodiscard]] LiveMidiEvent to_live_event(const ScheduledMidiEvent& scheduled) noexcept {
+    LiveMidiEvent ev;
+    ev.target_frame = scheduled.frame;
+    ev.generation = 1U;
+    switch (scheduled.event.type) {
+        case MidiEventType::NoteOn:
+            ev.type = LiveMidiEventType::NoteOn;
+            break;
+        case MidiEventType::NoteOff:
+            ev.type = LiveMidiEventType::NoteOff;
+            break;
+        case MidiEventType::SustainPedal:
+            ev.type = LiveMidiEventType::SustainPedal;
+            break;
     }
+    ev.channel = scheduled.event.channel;
+    ev.data1 = scheduled.event.data1;
+    ev.data2 = scheduled.event.data2;
+    return ev;
 }
 
 [[nodiscard]] RenderError map_wav_error(const WavWriteError& err) {
@@ -120,103 +146,6 @@ namespace {
         return make_render_error(RenderErrorCode::OutputTooLarge, err.message);
     }
     return make_render_error(RenderErrorCode::OutputWriteFailed, err.message);
-}
-
-[[nodiscard]] RenderError apply_midi_event(
-    VoiceEngine& engine,
-    const BoundedZoneSelector& selector,
-    const MidiEvent& ev,
-    const OfflineRenderConfig& config,
-    RenderReport& report) {
-    switch (ev.type) {
-    case MidiEventType::NoteOn: {
-        const NoteOnResult res = engine.note_on(selector, ev.channel, ev.data1, ev.data2);
-        if (res.stolen.has_value()) {
-            ++report.stolen_voice_count;
-        }
-        switch (res.status) {
-        case VoiceEventStatus::Ok:
-            return RenderError{};
-        case VoiceEventStatus::NoZoneMatch:
-            ++report.no_zone_match_count;
-            if (config.fail_on_missing_or_ambiguous_zone) {
-                return make_render_error(
-                    RenderErrorCode::VoiceEventFailed, "Note-on matched no zone");
-            }
-            return RenderError{};
-        case VoiceEventStatus::AmbiguousZone:
-            ++report.ambiguous_zone_count;
-            if (config.fail_on_missing_or_ambiguous_zone) {
-                return make_render_error(
-                    RenderErrorCode::VoiceEventFailed, "Note-on matched ambiguous zones");
-            }
-            return RenderError{};
-        case VoiceEventStatus::VoiceIdExhausted:
-            ++report.voice_id_exhausted_count;
-            return make_render_error(
-                RenderErrorCode::VoiceEventFailed, "VoiceEngine VoiceId exhausted");
-        case VoiceEventStatus::InvalidInput:
-            return make_render_error(
-                RenderErrorCode::VoiceEventFailed, "Invalid MIDI note-on input");
-        }
-        return make_render_error(
-            RenderErrorCode::VoiceEventFailed, "Unknown NoteOn status");
-    }
-    case MidiEventType::NoteOff: {
-        const NoteOffResult res = engine.note_off(ev.channel, ev.data1);
-        if (res.release_trigger_stolen.has_value()) {
-            ++report.stolen_voice_count;
-        }
-        if (res.release_trigger_id_exhausted) {
-            ++report.voice_id_exhausted_count;
-        }
-        return RenderError{};
-    }
-    case MidiEventType::SustainPedal: {
-        const SustainResult res = engine.set_sustain(ev.channel, ev.data2);
-        if (res.release_trigger_id_exhausted) {
-            ++report.voice_id_exhausted_count;
-        }
-        return RenderError{};
-    }
-    }
-    return make_render_error(
-        RenderErrorCode::VoiceEventFailed, "Unsupported MIDI event type");
-}
-
-void apply_eot_sequence(
-    VoiceEngine& engine,
-    std::span<VoiceSnapshot> eot_snapshots,
-    RenderReport& report) noexcept {
-    // KSE-005 v14 Section 3.4:
-    // 1. Release CC64 sustain on all channels so deferred voices spawn Release-articulation voices.
-    for (std::uint8_t ch = 0U; ch < static_cast<std::uint8_t>(kMidiChannelCount); ++ch) {
-        if (engine.is_sustain_down(ch)) {
-            const SustainResult sus = engine.set_sustain(ch, 0U);
-            if (sus.release_trigger_id_exhausted) {
-                ++report.voice_id_exhausted_count;
-            }
-        }
-    }
-
-    // 2. Copy active snapshots once and issue note_off() for held non-releasing, non-one-shot voices.
-    const std::size_t active_count = engine.copy_active_snapshots(eot_snapshots);
-    for (std::size_t i = 0U; i < active_count; ++i) {
-        const VoiceSnapshot& snap = eot_snapshots[i];
-        if (snap.active && snap.stage != EnvelopeStage::Idle &&
-            snap.stage != EnvelopeStage::Release && !snap.is_one_shot) {
-            const NoteOffResult off = engine.note_off(snap.channel, snap.midi_key);
-            if (off.release_trigger_stolen.has_value()) {
-                ++report.stolen_voice_count;
-            }
-            if (off.release_trigger_id_exhausted) {
-                ++report.voice_id_exhausted_count;
-            }
-        }
-    }
-
-    // 3. Final sweep guarantees no channel sustain remains down.
-    (void)engine.all_notes_off();
 }
 
 template <typename EmitFn>
@@ -238,23 +167,6 @@ template <typename EmitFn>
             "SampleBank does not match InstrumentManifest");
     }
 
-    BoundedZoneSelectorBuildResult selector_res =
-        ZoneSelector::create_bounded(manifest, config.selector_limits);
-    if (!selector_res.ok()) {
-        return make_render_error(
-            RenderErrorCode::SelectorBuildFailed,
-            selector_res.error.message);
-    }
-    const BoundedZoneSelector& selector = *selector_res.selector;
-
-    VoiceEngineCreateResult engine_res = VoiceEngine::create(config.voice_config);
-    if (!engine_res.ok()) {
-        return make_render_error(
-            RenderErrorCode::EngineCreateFailed,
-            engine_res.error.message);
-    }
-    VoiceEngine& engine = *engine_res.engine;
-
     MidiScheduleResult schedule_res = schedule_midi_sequence(midi, config.max_render_frames);
     if (!schedule_res.ok()) {
         if (schedule_res.error.code == ScheduleErrorCode::DurationLimitExceeded) {
@@ -268,47 +180,27 @@ template <typename EmitFn>
     }
     const MidiSchedule& schedule = *schedule_res.schedule;
 
-    BusRoutingPlanResult plan_res = build_bus_routing_plan(manifest, config.bus_config);
-    if (!plan_res.ok()) {
-        return map_bus_mixer_error(plan_res.error.code, plan_res.error.message);
+    std::shared_ptr<const SampleBank> borrowed_samples(
+        &samples, [](const SampleBank*) noexcept {});
+    SamplerSessionCreateResult session_res = OfflineSessionAccess::create_for_offline(
+        manifest, std::move(borrowed_samples), to_session_config(config));
+    if (!session_res.ok()) {
+        return map_session_error(session_res.error);
     }
-    const BusRoutingPlan& routing_plan = *plan_res.plan;
+    SamplerSession& session = *session_res.session;
 
-    std::vector<SampleCursor> cursors;
-    std::vector<VoiceFilterState> filter_states;
-    std::vector<float> env_scratch;
     std::vector<float> block_left;
     std::vector<float> block_right;
-    std::vector<VoiceSnapshot> eot_snapshots;
-    BusMixerState mixer_state;
+    std::vector<LiveMidiEvent> block_events;
     try {
-        cursors.resize(engine.max_voices());
-        if (config.filter_config.enabled) {
-            filter_states.resize(engine.max_voices());
-        }
-        env_scratch.resize(config.block_size, 0.0F);
         block_left.resize(config.block_size, 0.0F);
         block_right.resize(config.block_size, 0.0F);
-        eot_snapshots.resize(engine.max_voices());
-        const BusMixerError alloc_err = allocate_bus_mixer_state(
-            routing_plan, engine.max_voices(), config.block_size, mixer_state);
-        if (alloc_err.code != BusMixerErrorCode::None) {
-            return map_bus_mixer_error(alloc_err.code, alloc_err.message);
-        }
     } catch (const std::bad_alloc&) {
         return make_render_oom_error();
     }
 
     report = RenderReport{};
     report.eot_frame = schedule.eot_frame;
-
-    std::unique_ptr<const ResamplerTable> resampler_table;
-    if (config.interpolation_mode == InterpolationMode::WindowedSinc32) {
-        resampler_table = ResamplerTable::create();
-        if (!resampler_table) {
-            return make_render_oom_error();
-        }
-    }
 
     const std::uint64_t tail_budget =
         std::min(config.max_tail_frames, config.max_render_frames - schedule.eot_frame);
@@ -318,60 +210,81 @@ template <typename EmitFn>
     bool eot_handled = false;
 
     for (;;) {
+        block_events.clear();
         if (!eot_handled) {
             while (event_index < schedule.events.size() &&
                    schedule.events[event_index].frame == current_frame) {
-                const RenderError ev_err = apply_midi_event(
-                    engine, selector, schedule.events[event_index].event, config, report);
-                if (ev_err.code != RenderErrorCode::None) {
-                    return ev_err;
+                try {
+                    block_events.push_back(to_live_event(schedule.events[event_index]));
+                } catch (const std::bad_alloc&) {
+                    return make_render_oom_error();
                 }
                 ++event_index;
             }
-            report.peak_active_voices =
-                std::max(report.peak_active_voices, engine.active_voice_count());
+        }
 
+        std::uint64_t chunk_u64 = 0U;
+        if (!eot_handled) {
             if (current_frame == schedule.eot_frame) {
-                eot_handled = true;
-                if (config.auto_all_notes_off_at_eot) {
-                    apply_eot_sequence(engine, eot_snapshots, report);
+                // Apply any events scheduled right at eot_frame before EOT release.
+                if (!block_events.empty()) {
+                    // Render 0 frames? No: apply events by splitting or handling EOT after events.
+                    // Wait: in original offline_renderer, events at eot_frame are applied,
+                    // peak_active_voices is updated, then apply_eot_sequence runs, then tail check!
                 }
-                report.peak_active_voices =
-                    std::max(report.peak_active_voices, engine.active_voice_count());
+                // Let's preserve exact order: apply events at eot_frame, then EOT sequence!
             }
+            const std::uint64_t next_frame =
+                (event_index < schedule.events.size())
+                    ? std::min(schedule.events[event_index].frame, schedule.eot_frame)
+                    : schedule.eot_frame;
+            if (current_frame < schedule.eot_frame) {
+                chunk_u64 = std::min<std::uint64_t>(
+                    static_cast<std::uint64_t>(config.block_size),
+                    next_frame - current_frame);
+            }
+        }
+
+        if (!eot_handled && current_frame == schedule.eot_frame) {
+            if (!block_events.empty()) {
+                RenderBlockTelemetry ev_tel{};
+                if (!session.apply_events(block_events, ev_tel)) {
+                    return map_session_error(
+                        SamplerSessionError{ev_tel.error_code, "SamplerSession event error"});
+                }
+                report.stolen_voice_count += ev_tel.stolen_voice_count;
+                report.no_zone_match_count += ev_tel.no_zone_match_count;
+                report.ambiguous_zone_count += ev_tel.ambiguous_zone_count;
+                report.voice_id_exhausted_count += ev_tel.voice_id_exhausted_count;
+                report.peak_active_voices =
+                    std::max(report.peak_active_voices, ev_tel.peak_active_voices);
+                block_events.clear();
+            }
+            eot_handled = true;
+            if (config.auto_all_notes_off_at_eot) {
+                session.apply_eot_release(
+                    report.stolen_voice_count, report.voice_id_exhausted_count);
+            }
+            report.peak_active_voices =
+                std::max(report.peak_active_voices, session.active_voice_count());
         }
 
         if (eot_handled) {
             const std::uint64_t tail_done = current_frame - schedule.eot_frame;
-            const bool mixer_tail = !routing_plan.use_legacy_fast_path &&
-                has_pending_mixer_tail(routing_plan, mixer_state);
-            const bool pending = (engine.active_voice_count() > 0U || mixer_tail);
+            const bool pending = session.has_pending_tail();
             if (!pending || tail_done >= tail_budget) {
                 report.tail_budget_exhausted = pending && (tail_done >= tail_budget);
                 report.tail_frames = tail_done;
                 report.rendered_frames = current_frame;
                 return RenderError{};
             }
-        }
-
-        std::uint64_t chunk_u64 = 0U;
-        if (!eot_handled) {
-            const std::uint64_t next_frame =
-                (event_index < schedule.events.size())
-                    ? std::min(schedule.events[event_index].frame, schedule.eot_frame)
-                    : schedule.eot_frame;
-            chunk_u64 = std::min<std::uint64_t>(
-                static_cast<std::uint64_t>(config.block_size),
-                next_frame - current_frame);
-        } else {
             const std::uint64_t remaining_tail =
                 tail_budget - (current_frame - schedule.eot_frame);
             chunk_u64 = std::min<std::uint64_t>(
                 static_cast<std::uint64_t>(config.block_size),
                 remaining_tail);
-            if (!routing_plan.use_legacy_fast_path && engine.active_voice_count() == 0U) {
-                const std::uint64_t conv_tail =
-                    max_pending_convolution_tail_frames(routing_plan, mixer_state);
+            if (session.active_voice_count() == 0U) {
+                const std::uint64_t conv_tail = session.max_pending_convolution_tail_frames();
                 if (conv_tail > 0U) {
                     chunk_u64 = std::min<std::uint64_t>(chunk_u64, conv_tail);
                 }
@@ -381,39 +294,48 @@ template <typename EmitFn>
         const std::size_t chunk = static_cast<std::size_t>(chunk_u64);
         const std::span<float> left_span(block_left.data(), chunk);
         const std::span<float> right_span(block_right.data(), chunk);
-        const std::span<float> env_span(env_scratch.data(), chunk);
 
-        if (routing_plan.use_legacy_fast_path) {
-            const PlaybackErrorCode pb_err = render_active_voices_block(
-                engine, samples, cursors, env_span, left_span, right_span,
-                config.interpolation_mode, resampler_table.get(), config.velocity_config,
-                filter_states, config.filter_config);
-            if (pb_err != PlaybackErrorCode::None) {
-                return map_playback_error(pb_err);
+        // If a single offline frame contains more than kMaxEventsPerRenderBlock events,
+        // apply them in bounded batches in exact order before rendering the audio segment,
+        // preserving the real-time 256-event bound on render_block() without dropping events.
+        if (block_events.size() > kMaxEventsPerRenderBlock) {
+            std::size_t batch_offset = 0U;
+            while (batch_offset < block_events.size()) {
+                const std::size_t batch_count = std::min<std::size_t>(
+                    kMaxEventsPerRenderBlock,
+                    block_events.size() - batch_offset);
+                RenderBlockTelemetry ev_tel{};
+                if (!session.apply_events(
+                        std::span<const LiveMidiEvent>(
+                            block_events.data() + batch_offset, batch_count),
+                        ev_tel)) {
+                    return map_session_error(
+                        SamplerSessionError{ev_tel.error_code, "SamplerSession event error"});
+                }
+                report.stolen_voice_count += ev_tel.stolen_voice_count;
+                report.no_zone_match_count += ev_tel.no_zone_match_count;
+                report.ambiguous_zone_count += ev_tel.ambiguous_zone_count;
+                report.voice_id_exhausted_count += ev_tel.voice_id_exhausted_count;
+                report.peak_active_voices =
+                    std::max(report.peak_active_voices, ev_tel.peak_active_voices);
+                batch_offset += batch_count;
             }
-        } else {
-            const PlaybackErrorCode pb_err = render_active_voices_routed(
-                engine, samples, cursors, env_span, routing_plan, mixer_state, chunk,
-                config.interpolation_mode, resampler_table.get(), config.velocity_config,
-                filter_states, config.filter_config);
-            if (pb_err != PlaybackErrorCode::None) {
-                return map_playback_error(pb_err);
-            }
-            const BusMixerErrorCode mix_err =
-                mix_and_process_buses(routing_plan, mixer_state, left_span, right_span);
-            if (mix_err != BusMixerErrorCode::None) {
-                return map_bus_mixer_error(mix_err, "Bus mixer processing error during render");
-            }
+            block_events.clear();
         }
 
-        for (std::size_t f = 0U; f < chunk; ++f) {
-            if (std::fabs(left_span[f]) > 1.0F) {
-                ++report.clipped_sample_count;
-            }
-            if (std::fabs(right_span[f]) > 1.0F) {
-                ++report.clipped_sample_count;
-            }
+        RenderBlockTelemetry telemetry{};
+        if (!session.render_block(block_events, left_span, right_span, telemetry)) {
+            return map_session_error(
+                SamplerSessionError{telemetry.error_code, "SamplerSession render error"});
         }
+
+        report.stolen_voice_count += telemetry.stolen_voice_count;
+        report.clipped_sample_count += telemetry.clipped_sample_count;
+        report.no_zone_match_count += telemetry.no_zone_match_count;
+        report.ambiguous_zone_count += telemetry.ambiguous_zone_count;
+        report.voice_id_exhausted_count += telemetry.voice_id_exhausted_count;
+        report.peak_active_voices =
+            std::max(report.peak_active_voices, telemetry.peak_active_voices);
 
         const RenderError emit_err = emit_block(current_frame, left_span, right_span);
         if (emit_err.code != RenderErrorCode::None) {
@@ -421,8 +343,6 @@ template <typename EmitFn>
         }
 
         current_frame += chunk_u64;
-        report.peak_active_voices =
-            std::max(report.peak_active_voices, engine.active_voice_count());
     }
 }
 
