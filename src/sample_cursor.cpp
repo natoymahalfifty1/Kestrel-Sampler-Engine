@@ -347,6 +347,12 @@ PlaybackErrorCode initialize_sample_cursor(
     if (inc_err != PlaybackErrorCode::None) {
         return inc_err;
     }
+    if (!std::isfinite(snapshot.pitch_ratio) || snapshot.pitch_ratio <= 0.0) {
+        return PlaybackErrorCode::InvalidCursorState;
+    }
+    if (snapshot.pitch_ratio != 1.0) {
+        phase_increment *= snapshot.pitch_ratio;
+    }
 
     // Exact F-07 precision contract:
     // Bypass preserves the exact legacy float expression with no extra arithmetic.

@@ -52,7 +52,18 @@ struct SamplerSessionConfig final {
     VelocityCurveConfig velocity_config{};
     VoiceFilterConfig filter_config{};
     BusMixerConfig bus_config{};
+    double pitch_bend_range_semitones{2.0};
 };
+
+/// Computes the asymmetric 14-bit MIDI Pitch Bend ratio around center 8192:
+/// - raw < 8192:  norm = (raw - 8192) / 8192.0
+/// - raw >= 8192: norm = (raw - 8192) / 8191.0
+/// - pitch_ratio = exp2((norm * bend_semitones) / 12.0)
+/// Allocation-free, lock-free, and noexcept.
+[[nodiscard]] double compute_pitch_bend_ratio(
+    std::uint8_t lsb_data1,
+    std::uint8_t msb_data2,
+    double bend_semitones = 2.0) noexcept;
 
 struct RenderBlockTelemetry final {
     std::size_t rendered_frames{0U};
@@ -133,6 +144,7 @@ public:
         std::uint64_t& voice_id_exhausted_count) noexcept;
 
     /// Resets all active voices and channel sustain state immediately (panic).
+    /// Preserves per-channel pitch-bend state per KSE-007 R4 recovery semantics.
     /// Allocation-free, lock-free, and noexcept.
     void reset_voices_and_sustain() noexcept;
 
@@ -163,6 +175,9 @@ public:
     [[nodiscard]] VoiceId base_phase_increment_voice_id_for_slot(const std::size_t slot) const noexcept {
         return (slot < base_phase_increment_voice_ids_.size()) ? base_phase_increment_voice_ids_[slot] : 0U;
     }
+
+    /// Returns the current pitch ratio for `channel` (1.0 if out of range).
+    [[nodiscard]] double channel_pitch_ratio(std::uint8_t channel) const noexcept;
 
 private:
     friend struct OfflineSessionAccess;

@@ -12,6 +12,9 @@ enum class LiveMidiEventType : std::uint8_t {
     NoteOn = 0,
     NoteOff,
     SustainPedal,
+    PitchBend,
+    AllSoundOff,
+    AllNotesOff,
 };
 
 struct LiveMidiEvent final {

@@ -53,6 +53,13 @@ namespace {
             SamplerSessionErrorCode::InvalidConfig,
             "filter_config must have valid mode and finite in-range parameters");
     }
+    if (!std::isfinite(config.pitch_bend_range_semitones) ||
+        config.pitch_bend_range_semitones <= 0.0 ||
+        config.pitch_bend_range_semitones > 48.0) {
+        return make_session_error(
+            SamplerSessionErrorCode::InvalidConfig,
+            "pitch_bend_range_semitones must be finite and in (0.0, 48.0]");
+    }
     return SamplerSessionError{};
 }
 
@@ -99,6 +106,18 @@ void zero_output_spans(
 }
 
 } // namespace
+
+double compute_pitch_bend_ratio(
+    const std::uint8_t lsb_data1,
+    const std::uint8_t msb_data2,
+    const double bend_semitones) noexcept {
+    const std::uint16_t raw =
+        static_cast<std::uint16_t>(lsb_data1 & 0x7FU) |
+        (static_cast<std::uint16_t>(msb_data2 & 0x7FU) << 7U);
+    const double centered = static_cast<double>(raw) - 8192.0;
+    const double norm = (raw < 8192U) ? (centered / 8192.0) : (centered / 8191.0);
+    return std::exp2((norm * bend_semitones) / 12.0);
+}
 
 SamplerSession::~SamplerSession() = default;
 
@@ -272,6 +291,51 @@ bool SamplerSession::apply_live_event(
     }
     case LiveMidiEventType::SustainPedal: {
         const SustainResult res = engine_->set_sustain(ev.channel, ev.data2);
+        if (res.release_trigger_id_exhausted) {
+            ++telemetry.voice_id_exhausted_count;
+        }
+        return true;
+    }
+    case LiveMidiEventType::PitchBend: {
+        if (ev.channel >= kMidiChannelCount || ev.data1 > 127U || ev.data2 > 127U) {
+            telemetry.error_code = SamplerSessionErrorCode::VoiceEventFailed;
+            return false;
+        }
+        const double ratio = compute_pitch_bend_ratio(
+            ev.data1, ev.data2, config_.pitch_bend_range_semitones);
+        if (engine_->set_pitch_bend(ev.channel, ratio) != VoiceEventStatus::Ok) {
+            telemetry.error_code = SamplerSessionErrorCode::VoiceEventFailed;
+            return false;
+        }
+        const std::size_t count = std::min(cursors_.size(), base_phase_increment_.size());
+        for (std::size_t slot = 0U; slot < count; ++slot) {
+            const VoiceId slot_id = engine_->slot_voice_id(slot);
+            if (slot_id != 0U &&
+                cursors_[slot].voice_id == slot_id &&
+                base_phase_increment_voice_ids_[slot] == slot_id) {
+                const std::optional<VoiceSnapshot> snap = engine_->voice_snapshot_at_slot(slot);
+                if (snap.has_value() && snap->active && snap->channel == ev.channel) {
+                    cursors_[slot].phase_increment = base_phase_increment_[slot] * ratio;
+                }
+            }
+        }
+        return true;
+    }
+    case LiveMidiEventType::AllSoundOff: {
+        const AllNotesOffResult res = engine_->channel_all_sound_off(ev.channel);
+        if (res.status != VoiceEventStatus::Ok) {
+            telemetry.error_code = SamplerSessionErrorCode::VoiceEventFailed;
+            return false;
+        }
+        return true;
+    }
+    case LiveMidiEventType::AllNotesOff: {
+        const ChannelAllNotesOffResult res = engine_->channel_cc123_all_notes_off(ev.channel);
+        if (res.status != VoiceEventStatus::Ok) {
+            telemetry.error_code = SamplerSessionErrorCode::VoiceEventFailed;
+            return false;
+        }
+        telemetry.stolen_voice_count += res.release_trigger_stolen_count;
         if (res.release_trigger_id_exhausted) {
             ++telemetry.voice_id_exhausted_count;
         }
@@ -699,6 +763,10 @@ std::size_t SamplerSession::max_voices() const noexcept {
 
 std::size_t SamplerSession::active_voice_count() const noexcept {
     return engine_ ? engine_->active_voice_count() : 0U;
+}
+
+double SamplerSession::channel_pitch_ratio(const std::uint8_t channel) const noexcept {
+    return engine_ ? engine_->channel_pitch_ratio(channel) : 1.0;
 }
 
 bool SamplerSession::has_pending_tail() const noexcept {

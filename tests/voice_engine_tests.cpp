@@ -947,6 +947,192 @@ void test_bounded_zone_selector_note_on_integration() {
             "bounded select() and note_on(BoundedZoneSelector) must perform zero allocations");
 }
 
+void test_pitch_bend_and_cc120_cc123() {
+    const auto sel = make_test_selector(true, true);
+    kestrel::VoiceEngineConfig cfg;
+    cfg.max_voices = 8U;
+    cfg.default_envelope = {1.0F, 10.0F, 1.0F, 20.0F};
+    cfg.trigger_release_articulation = true;
+    cfg.release_articulation_envelope = {0.0F, 15.0F};
+    auto eng_res = kestrel::VoiceEngine::create(cfg);
+    require(eng_res.ok(), "VoiceEngine::create must succeed");
+    auto& engine = *eng_res.engine;
+
+    ScopedNoAllocations guard;
+
+    // 1. Default pitch_ratio is 1.0 on all channels; invalid channel/ratio rejected.
+    for (std::uint8_t ch = 0U; ch < 16U; ++ch) {
+        require(engine.channel_pitch_ratio(ch) == 1.0, "Default channel pitch ratio must be 1.0");
+    }
+    require(engine.set_pitch_bend(16U, 1.0) == kestrel::VoiceEventStatus::InvalidInput,
+            "Channel >= 16 must be rejected");
+    require(engine.set_pitch_bend(0U, 0.0) == kestrel::VoiceEventStatus::InvalidInput,
+            "Non-positive pitch ratio must be rejected");
+    require(engine.set_pitch_bend(0U, -1.0) == kestrel::VoiceEventStatus::InvalidInput,
+            "Negative pitch ratio must be rejected");
+    require(engine.set_pitch_bend(0U, std::numeric_limits<double>::quiet_NaN()) ==
+                kestrel::VoiceEventStatus::InvalidInput,
+            "NaN pitch ratio must be rejected");
+
+    // 2. Per-channel pitch bend isolation & VoiceSnapshot::pitch_ratio inheritance.
+    require(engine.set_pitch_bend(0U, 1.125) == kestrel::VoiceEventStatus::Ok,
+            "Valid set_pitch_bend on ch 0 must succeed");
+    require(engine.channel_pitch_ratio(0U) == 1.125, "Ch 0 pitch ratio mismatch");
+    require(engine.channel_pitch_ratio(1U) == 1.0, "Ch 1 pitch ratio must remain 1.0");
+
+    const auto n0 = engine.note_on(sel, 0U, 60U, 100U);
+    const auto n1 = engine.note_on(sel, 1U, 62U, 100U);
+    require(n0.status == kestrel::VoiceEventStatus::Ok && n1.status == kestrel::VoiceEventStatus::Ok,
+            "NoteOn on ch 0 and ch 1 must succeed");
+    const auto snap0 = engine.voice_snapshot_by_id(n0.voice_id);
+    const auto snap1 = engine.voice_snapshot_by_id(n1.voice_id);
+    require(snap0.has_value() && snap0->pitch_ratio == 1.125,
+            "VoiceSnapshot on ch 0 must inherit 1.125");
+    require(snap1.has_value() && snap1->pitch_ratio == 1.0,
+            "VoiceSnapshot on ch 1 must remain 1.0");
+
+    // 3. CC120 All Sound Off on ch 0: immediate stop, clears sustain/deferred,
+    //    NO release articulation, leaves ch 1 and pitch bend untouched.
+    (void)engine.set_sustain(0U, 127U);
+    (void)engine.note_off(0U, 60U); // Deferred by sustain
+    const auto cc120 = engine.channel_all_sound_off(0U);
+    require(cc120.status == kestrel::VoiceEventStatus::Ok && cc120.affected_count == 1U,
+            "CC120 must terminate ch 0 voice");
+    require(!engine.is_sustain_down(0U), "CC120 must clear ch 0 sustain");
+    require(!engine.voice_snapshot_by_id(n0.voice_id).has_value(),
+            "CC120 must immediately deactivate ch 0 voice");
+    require(engine.active_voice_count() == 1U,
+            "CC120 must NOT spawn release articulation and must NOT stop ch 1");
+    require(engine.voice_snapshot_by_id(n1.voice_id).has_value(),
+            "Ch 1 voice must remain active after CC120 on ch 0");
+    require(engine.channel_pitch_ratio(0U) == 1.125 && engine.channel_pitch_ratio(1U) == 1.0,
+            "CC120 must not reset pitch bend state");
+
+    // 4. CC123 All Notes Off on ch 1 with sustain down: defers release until pedal-up,
+    //    then spawns release articulation on pedal-up.
+    (void)engine.set_sustain(1U, 127U);
+    const auto cc123_sus = engine.channel_cc123_all_notes_off(1U);
+    require(cc123_sus.status == kestrel::VoiceEventStatus::Ok && cc123_sus.affected_count == 1U,
+            "CC123 must mark ch 1 voice");
+    const auto snap1_def = engine.voice_snapshot_by_id(n1.voice_id);
+    require(snap1_def.has_value() && snap1_def->sustain_deferred &&
+                snap1_def->stage != kestrel::EnvelopeStage::Release,
+            "CC123 under CC64 sustain must defer release");
+    require(cc123_sus.release_trigger_spawned_count == 0U,
+            "CC123 under sustain must not spawn release articulation yet");
+
+    const auto ped_up = engine.set_sustain(1U, 0U);
+    require(ped_up.released_count == 1U && ped_up.release_trigger_spawned_count == 1U,
+            "Pedal-up after CC123 must release deferred voice and spawn release articulation");
+    const auto snap1_rel = engine.voice_snapshot_by_id(n1.voice_id);
+    require(snap1_rel.has_value() && snap1_rel->stage == kestrel::EnvelopeStage::Release,
+            "Deferred ch 1 voice must enter Release on pedal-up");
+
+    // 5. CC123 without sustain: immediate normal release + release articulation on ch 0,
+    //    leaving ch 1 untouched.
+    const auto n0b = engine.note_on(sel, 0U, 64U, 100U);
+    require(n0b.status == kestrel::VoiceEventStatus::Ok, "NoteOn ch 0");
+    const auto cc123_nosus = engine.channel_cc123_all_notes_off(0U);
+    require(cc123_nosus.status == kestrel::VoiceEventStatus::Ok &&
+                cc123_nosus.affected_count == 1U &&
+                cc123_nosus.release_trigger_spawned_count == 1U,
+            "CC123 without sustain must enter Release and spawn release articulation");
+
+    require(g_allocation_count.load() == 0U,
+            "Pitch Bend, CC120, and CC123 in VoiceEngine must perform zero allocations");
+}
+
+void test_cc123_idempotency_and_constrained_pool() {
+    const auto sel = make_test_selector(true, true);
+
+    // Part A: Repeated CC123 with CC64 sustain down, pedal-up once, repeated CC123 in Release.
+    {
+        kestrel::VoiceEngineConfig cfg;
+        cfg.max_voices = 8U;
+        cfg.default_envelope = {1.0F, 10.0F, 1.0F, 20.0F};
+        cfg.trigger_release_articulation = true;
+        cfg.release_articulation_envelope = {0.0F, 15.0F};
+        auto eng_res = kestrel::VoiceEngine::create(cfg);
+        require(eng_res.ok(), "VoiceEngine::create must succeed");
+        auto& engine = *eng_res.engine;
+
+        ScopedNoAllocations guard;
+
+        const auto n0 = engine.note_on(sel, 0U, 60U, 100U);
+        const auto n1 = engine.note_on(sel, 0U, 62U, 100U);
+        const auto n_other = engine.note_on(sel, 1U, 64U, 100U);
+        require(n0.status == kestrel::VoiceEventStatus::Ok &&
+                    n1.status == kestrel::VoiceEventStatus::Ok &&
+                    n_other.status == kestrel::VoiceEventStatus::Ok,
+                "Initial NoteOns must succeed");
+
+        (void)engine.set_sustain(0U, 127U);
+
+        // 1. CC64 down followed by CC123.
+        const auto r1 = engine.channel_cc123_all_notes_off(0U);
+        require(r1.status == kestrel::VoiceEventStatus::Ok && r1.affected_count == 2U &&
+                    r1.release_trigger_spawned_count == 0U,
+                "First CC123 under sustain must defer 2 ch0 voices with 0 release spawns");
+
+        // 2. Repeated CC123 while CC64 remains down.
+        const auto r2 = engine.channel_cc123_all_notes_off(0U);
+        require(r2.status == kestrel::VoiceEventStatus::Ok &&
+                    r2.release_trigger_spawned_count == 0U,
+                "Repeated CC123 under sustain must spawn 0 release articulations");
+        require(engine.active_voice_count() == 3U,
+                "Repeated CC123 under sustain must not allocate duplicate voices");
+
+        // 3. CC64 pedal-up releases deferred voices exactly once (2 release articulations).
+        const auto ped = engine.set_sustain(0U, 0U);
+        require(ped.released_count == 2U && ped.release_trigger_spawned_count == 2U,
+                "Pedal-up must release the 2 deferred voices once and spawn 2 release voices");
+        require(engine.active_voice_count() == 5U,
+                "2 releasing ch0 + 2 one-shot release + 1 ch1 = 5 active voices");
+
+        // 4. Repeated CC123 after voices already entered Release must do nothing.
+        const auto r3 = engine.channel_cc123_all_notes_off(0U);
+        require(r3.status == kestrel::VoiceEventStatus::Ok &&
+                    r3.affected_count == 0U &&
+                    r3.release_trigger_spawned_count == 0U,
+                "Repeated CC123 on already-releasing voices must not re-release or re-spawn");
+        require(engine.voice_snapshot_by_id(n_other.voice_id).has_value() &&
+                    !engine.voice_snapshot_by_id(n_other.voice_id)->sustain_deferred &&
+                    engine.voice_snapshot_by_id(n_other.voice_id)->stage !=
+                        kestrel::EnvelopeStage::Release,
+                "Channel 1 voice must remain completely unaffected");
+        require(g_allocation_count.load() == 0U, "Part A must perform zero allocations");
+    }
+
+    // Part B: Constrained voice pool (max_voices = 2) where release spawning steals slots.
+    {
+        kestrel::VoiceEngineConfig cfg;
+        cfg.max_voices = 2U;
+        cfg.default_envelope = {1.0F, 10.0F, 1.0F, 20.0F};
+        cfg.trigger_release_articulation = true;
+        cfg.release_articulation_envelope = {0.0F, 15.0F};
+        auto eng_res = kestrel::VoiceEngine::create(cfg);
+        require(eng_res.ok(), "Constrained VoiceEngine::create must succeed");
+        auto& engine = *eng_res.engine;
+
+        ScopedNoAllocations guard;
+        const auto v0 = engine.note_on(sel, 0U, 60U, 100U);
+        const auto v1 = engine.note_on(sel, 0U, 62U, 100U);
+        require(v0.status == kestrel::VoiceEventStatus::Ok &&
+                    v1.status == kestrel::VoiceEventStatus::Ok,
+                "Fill 2-voice pool");
+
+        const auto cc123 = engine.channel_cc123_all_notes_off(0U);
+        require(cc123.status == kestrel::VoiceEventStatus::Ok &&
+                    cc123.affected_count == 2U &&
+                    cc123.release_trigger_spawned_count == 2U &&
+                    cc123.release_trigger_stolen_count == 2U,
+                "CC123 in 2-voice pool must release 2 voices and steal 2 slots for release voices");
+        require(engine.active_voice_count() == 2U,
+                "Pool must remain bounded at max_voices=2");
+        require(g_allocation_count.load() == 0U, "Part B must perform zero allocations");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -962,6 +1148,8 @@ int main() {
         test_uint64_max_identity_exhaustion();
         test_slot_voice_id_and_advance_slot_envelope();
         test_bounded_zone_selector_note_on_integration();
+        test_pitch_bend_and_cc120_cc123();
+        test_cc123_idempotency_and_constrained_pool();
         std::cout << "All VoiceEngine tests passed (0 real-time allocations).\n";
         return 0;
     } catch (const std::exception& error) {

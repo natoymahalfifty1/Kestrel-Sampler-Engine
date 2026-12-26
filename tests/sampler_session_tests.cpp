@@ -115,6 +115,18 @@ struct SamplerSessionTestAccess final {
             session.cursors_[slot].phase_increment = value;
         }
     }
+
+    static kestrel::SampleCursor cursor_at_slot_for_test(
+        const SamplerSession& session,
+        const std::size_t slot) noexcept {
+        return (slot < session.cursors_.size()) ? session.cursors_[slot] : kestrel::SampleCursor{};
+    }
+
+    static kestrel::VoiceId slot_voice_id_for_test(
+        const SamplerSession& session,
+        const std::size_t slot) noexcept {
+        return session.engine_->slot_voice_id(slot);
+    }
 };
 
 } // namespace kestrel
@@ -1385,6 +1397,525 @@ void test_dense_same_frame_offline_events() {
             "Sustain-deferred note from the final events must produce audio before frame 100");
 }
 
+void test_pitch_bend_normalization_and_session_integration() {
+    static_assert(
+        sizeof(std::size_t) != 8U || sizeof(kestrel::SampleCursor) == 48U,
+        "SampleCursor must remain 48 bytes");
+
+    const auto pb_ratio = [](const std::uint16_t raw, const double st = 2.0) noexcept {
+        return kestrel::compute_pitch_bend_ratio(
+            static_cast<std::uint8_t>(raw & 0x7FU),
+            static_cast<std::uint8_t>((raw >> 7U) & 0x7FU),
+            st);
+    };
+
+    require(pb_ratio(8192U) == 1.0, "Raw 8192 must produce exact 1.0 ratio");
+    require(std::fabs(pb_ratio(0U) - std::exp2(-2.0 / 12.0)) < 1e-15,
+            "Raw 0 must produce -2 semitones");
+    require(std::fabs(pb_ratio(16383U) - std::exp2(2.0 / 12.0)) < 1e-15,
+            "Raw 16383 must produce +2 semitones");
+
+    const double expected_8191 = std::exp2((-1.0 / 8192.0) * 2.0 / 12.0);
+    const double expected_8193 = std::exp2((1.0 / 8191.0) * 2.0 / 12.0);
+    require(std::fabs(pb_ratio(8191U) - expected_8191) < 1e-15,
+            "Raw 8191 must use / 8192.0 lower normalization");
+    require(std::fabs(pb_ratio(8193U) - expected_8193) < 1e-15,
+            "Raw 8193 must use / 8191.0 upper normalization");
+    require(pb_ratio(8191U) < 1.0 && pb_ratio(8193U) > 1.0,
+            "8191 < 1.0 < 8193");
+    require(std::fabs(pb_ratio(16383U, 12.0) - 2.0) < 1e-14,
+            "Configurable 12-semitone range max must equal 2.0");
+    require(std::fabs(pb_ratio(0U, 12.0) - 0.5) < 1e-14,
+            "Configurable 12-semitone range min must equal 0.5");
+
+    TestInstrument inst = make_test_instrument("kse007b_pb_test");
+    for (const double bad_range : {0.0, -2.0, 49.0, std::numeric_limits<double>::quiet_NaN()}) {
+        kestrel::SamplerSessionConfig bad_cfg;
+        bad_cfg.pitch_bend_range_semitones = bad_range;
+        auto bad_res = kestrel::SamplerSession::create(inst.manifest, inst.bank, bad_cfg);
+        require(!bad_res.ok(), "Invalid pitch_bend_range_semitones must fail");
+        require(bad_res.error.code == kestrel::SamplerSessionErrorCode::InvalidConfig,
+                "Invalid pitch_bend_range_semitones must report InvalidConfig");
+    }
+
+    kestrel::SamplerSessionConfig cfg;
+    cfg.max_block_size = 64U;
+    cfg.voice_config.max_voices = 2U;
+    cfg.voice_config.default_envelope = {1.0F, 10.0F, 1.0F, 20.0F};
+    cfg.pitch_bend_range_semitones = 12.0;
+    auto ses_res = kestrel::SamplerSession::create(inst.manifest, inst.bank, cfg);
+    require(ses_res.ok(), "Session create must succeed");
+    auto& session = *ses_res.session;
+
+    std::vector<float> left(64U, 0.0F);
+    std::vector<float> right(64U, 0.0F);
+    kestrel::RenderBlockTelemetry tel{};
+
+    auto make_pb = [](const std::uint64_t frame, const std::uint8_t ch, const std::uint16_t raw) {
+        return make_live_event(
+            frame,
+            kestrel::LiveMidiEventType::PitchBend,
+            ch,
+            static_cast<std::uint8_t>(raw & 0x7FU),
+            static_cast<std::uint8_t>((raw >> 7U) & 0x7FU));
+    };
+
+    const kestrel::LiveMidiEvent start_evs[] = {
+        make_live_event(0U, kestrel::LiveMidiEventType::NoteOn, 0U, 60U, 100U),
+        make_live_event(0U, kestrel::LiveMidiEventType::NoteOn, 1U, 60U, 100U),
+    };
+    require(session.render_block(start_evs, left, right, tel), "Start ch0 and ch1 voices");
+    const auto c0_before = kestrel::SamplerSessionTestAccess::cursor_at_slot_for_test(session, 0U);
+    const auto c1_before = kestrel::SamplerSessionTestAccess::cursor_at_slot_for_test(session, 1U);
+    require(std::fabs(c0_before.phase_increment - 1.0) < 1e-12, "Initial ch0 inc == 1.0");
+    require(std::fabs(c1_before.phase_increment - 1.0) < 1e-12, "Initial ch1 inc == 1.0");
+
+    {
+        ScopedNoAllocations guard;
+        const kestrel::LiveMidiEvent bend_up[] = {make_pb(64U, 0U, 16383U)};
+        require(session.render_block(bend_up, left, right, tel), "Bend up +12st");
+        const auto c0_up = kestrel::SamplerSessionTestAccess::cursor_at_slot_for_test(session, 0U);
+        const auto c1_up = kestrel::SamplerSessionTestAccess::cursor_at_slot_for_test(session, 1U);
+        require(std::fabs(c0_up.phase_increment - 2.0) < 1e-12, "Ch0 inc must be 2.0");
+        require(std::fabs(c1_up.phase_increment - 1.0) < 1e-12, "Ch1 inc must stay 1.0");
+        require(c0_up.position_frames > c0_before.position_frames + 64.0,
+                "position_frames must advance, never reset on PitchBend");
+
+        const kestrel::LiveMidiEvent bend_dn[] = {make_pb(128U, 0U, 0U)};
+        require(session.render_block(bend_dn, left, right, tel), "Bend down -12st");
+        const auto c0_dn = kestrel::SamplerSessionTestAccess::cursor_at_slot_for_test(session, 0U);
+        require(std::fabs(c0_dn.phase_increment - 0.5) < 1e-12,
+                "Repeated bend must compute base * 0.5, NOT 2.0 * 0.5");
+
+        const kestrel::LiveMidiEvent bend_ctr[] = {make_pb(192U, 0U, 8192U)};
+        require(session.render_block(bend_ctr, left, right, tel), "Bend center");
+        const auto c0_ctr = kestrel::SamplerSessionTestAccess::cursor_at_slot_for_test(session, 0U);
+        require(std::fabs(c0_ctr.phase_increment - 1.0) < 1e-12, "Center bend must restore 1.0");
+
+        const kestrel::LiveMidiEvent steal_evs[] = {
+            make_pb(256U, 0U, 16383U),
+            make_live_event(256U, kestrel::LiveMidiEventType::NoteOn, 0U, 67U, 100U),
+        };
+        require(session.render_block(steal_evs, left, right, tel), "Steal slot 0 with bent ch0 note");
+        require(tel.stolen_voice_count == 1U, "Slot 0 must be stolen");
+        const double expected_base_67 = std::exp2(7.0 / 12.0);
+        require(std::fabs(session.base_phase_increment_for_slot(0U) - expected_base_67) < 1e-12,
+                "Stolen slot must recalculate unbent base_phase_increment for note 67");
+        const auto c0_stolen = kestrel::SamplerSessionTestAccess::cursor_at_slot_for_test(session, 0U);
+        require(std::fabs(c0_stolen.phase_increment - expected_base_67 * 2.0) < 1e-12,
+                "New stolen voice must inherit ch 0's current 2.0 pitch bend ratio");
+
+        require(guard.count() == 0U, "PitchBend and steal path must perform 0 allocations");
+    }
+}
+
+void test_note_on_vel_zero_cc120_cc123_and_rt_safety() {
+    TestInstrument inst = make_test_instrument("kse007b_cc_test");
+    kestrel::SamplerSessionConfig cfg;
+    cfg.max_block_size = 64U;
+    cfg.voice_config.max_voices = 4U;
+    cfg.voice_config.default_envelope = {1.0F, 10.0F, 1.0F, 40.0F};
+    auto ses_res = kestrel::SamplerSession::create(inst.manifest, inst.bank, cfg);
+    require(ses_res.ok(), "Session create must succeed");
+    auto& session = *ses_res.session;
+
+    std::vector<float> left(64U, 0.0F);
+    std::vector<float> right(64U, 0.0F);
+    kestrel::RenderBlockTelemetry tel{};
+
+    ScopedNoAllocations guard;
+
+    const kestrel::LiveMidiEvent vel0_idle[] = {
+        make_live_event(0U, kestrel::LiveMidiEventType::NoteOn, 0U, 60U, 0U),
+    };
+    require(session.render_block(vel0_idle, left, right, tel), "vel=0 on idle");
+    require(session.active_voice_count() == 0U, "vel=0 NoteOn must not allocate a voice");
+
+    const kestrel::LiveMidiEvent sus_and_vel0[] = {
+        make_live_event(64U, kestrel::LiveMidiEventType::SustainPedal, 0U, 64U, 127U),
+        make_live_event(64U, kestrel::LiveMidiEventType::NoteOn, 0U, 60U, 100U),
+        make_live_event(64U, kestrel::LiveMidiEventType::NoteOn, 0U, 60U, 0U),
+    };
+    require(session.render_block(sus_and_vel0, left, right, tel), "Sustain + NoteOn + vel=0");
+    require(session.active_voice_count() == 1U, "vel=0 NoteOn must be deferred by CC64");
+
+    const kestrel::LiveMidiEvent ch1_and_cc120[] = {
+        make_live_event(128U, kestrel::LiveMidiEventType::NoteOn, 1U, 64U, 100U),
+        make_live_event(128U, kestrel::LiveMidiEventType::AllSoundOff, 0U, 120U, 0U),
+    };
+    require(session.render_block(ch1_and_cc120, left, right, tel), "CC120 on ch 0");
+    require(session.active_voice_count() == 1U, "Only ch 1 voice must remain active after CC120 on ch 0");
+    require(!kestrel::SamplerSessionTestAccess::is_sustain_down(session, 0U),
+            "CC120 must clear ch 0 sustain");
+
+    const kestrel::LiveMidiEvent cc123_sus[] = {
+        make_live_event(192U, kestrel::LiveMidiEventType::SustainPedal, 1U, 64U, 127U),
+        make_live_event(192U, kestrel::LiveMidiEventType::AllNotesOff, 1U, 123U, 0U),
+    };
+    require(session.render_block(cc123_sus, left, right, tel), "CC123 on ch 1 with sustain down");
+    require(session.active_voice_count() == 1U, "CC123 under sustain must keep voice deferred");
+
+    const kestrel::LiveMidiEvent ped_up[] = {
+        make_live_event(256U, kestrel::LiveMidiEventType::SustainPedal, 1U, 64U, 0U),
+    };
+    require(session.render_block(ped_up, left, right, tel), "Pedal-up releases CC123 deferred voice");
+    for (int b = 0; b < 40 && session.active_voice_count() > 0U; ++b) {
+        require(session.render_block({}, left, right, tel), "Render release tail");
+    }
+    require(session.active_voice_count() == 0U, "Deferred voice must finish releasing after pedal-up");
+
+    require(guard.count() == 0U,
+            "NoteOn vel=0, CC120, and CC123 in SamplerSession must perform 0 allocations");
+}
+
+TestInstrument make_release_test_instrument(const char* temp_name) {
+    TempDir dir(temp_name);
+    std::vector<float> sine_48k;
+    sine_48k.reserve(48000U);
+    for (std::size_t i = 0U; i < 48000U; ++i) {
+        const double phase = 2.0 * 3.14159265358979323846 * 220.0 * static_cast<double>(i) / 48000.0;
+        sine_48k.push_back(static_cast<float>(0.35 * std::sin(phase)));
+    }
+    write_float32_wav(dir.path / "tone.wav", 48000U, 1U, sine_48k);
+
+    kestrel::InstrumentManifest manifest;
+    manifest.schema_version = 1U;
+    manifest.instrument.id = "kse007b_rel_inst";
+
+    kestrel::GroupDefinition norm_grp;
+    norm_grp.id = "norm_grp";
+    norm_grp.name = "norm_grp";
+    norm_grp.articulation = kestrel::ArticulationType::Normal;
+    manifest.groups.push_back(norm_grp);
+
+    kestrel::GroupDefinition rel_grp;
+    rel_grp.id = "rel_grp";
+    rel_grp.name = "rel_grp";
+    rel_grp.articulation = kestrel::ArticulationType::Release;
+    manifest.groups.push_back(rel_grp);
+
+    kestrel::ZoneDefinition nz;
+    nz.id = "z_norm";
+    nz.group_id = "norm_grp";
+    nz.key_low = 0U;
+    nz.key_high = 127U;
+    nz.root_key = 60U;
+    nz.velocity_low = 1U;
+    nz.velocity_high = 127U;
+    nz.sample_path = "tone.wav";
+    nz.sample_rate = 48000U;
+    nz.channel_count = static_cast<std::uint16_t>(1U);
+    nz.frame_count = 48000U;
+    nz.sample_start = 0U;
+    nz.sample_end = 48000U;
+    manifest.zones.push_back(nz);
+
+    kestrel::ZoneDefinition rz = nz;
+    rz.id = "z_rel";
+    rz.group_id = "rel_grp";
+    rz.tuning_cents = 50.0F; // Distinct +50 cents baseline for release articulation
+    manifest.zones.push_back(rz);
+
+    auto bank_res = kestrel::load_sample_bank(manifest, dir.path);
+    require(bank_res.ok(), "load_sample_bank must succeed for release instrument");
+    auto shared_bank = std::make_shared<kestrel::SampleBank>(std::move(*bank_res.bank));
+    return TestInstrument{std::move(dir), std::move(manifest), std::move(shared_bank)};
+}
+
+void test_cc120_immediate_cursor_and_sidecar_cleanup() {
+    TestInstrument inst = make_release_test_instrument("kse007b_cc120_cleanup");
+    kestrel::SamplerSessionConfig cfg;
+    cfg.max_block_size = 64U;
+    cfg.voice_config.max_voices = 4U;
+    cfg.voice_config.default_envelope = {1.0F, 10.0F, 1.0F, 40.0F};
+    cfg.voice_config.trigger_release_articulation = true;
+    cfg.voice_config.release_articulation_envelope = {0.0F, 20.0F};
+    cfg.pitch_bend_range_semitones = 12.0;
+
+    auto ses_res = kestrel::SamplerSession::create(inst.manifest, inst.bank, cfg);
+    require(ses_res.ok(), "Session create must succeed");
+    auto& session = *ses_res.session;
+
+    std::vector<float> left(64U, 0.0F);
+    std::vector<float> right(64U, 0.0F);
+    kestrel::RenderBlockTelemetry tel{};
+
+    ScopedNoAllocations guard;
+
+    // 1. Start simultaneous voices on ch 0 (bent to 2.0) and ch 1 (unbent 1.0), plus ch 0 sustain.
+    const kestrel::LiveMidiEvent setup[] = {
+        make_live_event(0U, kestrel::LiveMidiEventType::PitchBend, 0U, 0x7FU, 0x7FU),
+        make_live_event(0U, kestrel::LiveMidiEventType::SustainPedal, 0U, 64U, 127U),
+        make_live_event(0U, kestrel::LiveMidiEventType::NoteOn, 0U, 60U, 100U),
+        make_live_event(0U, kestrel::LiveMidiEventType::NoteOn, 1U, 64U, 100U),
+    };
+    require(session.render_block(setup, left, right, tel), "Start ch0 and ch1 voices");
+    require(session.active_voice_count() == 2U, "Both voices must be active");
+    const auto c0_before = kestrel::SamplerSessionTestAccess::cursor_at_slot_for_test(session, 0U);
+    const auto c1_before = kestrel::SamplerSessionTestAccess::cursor_at_slot_for_test(session, 1U);
+    require(c0_before.voice_id != 0U && c1_before.voice_id != 0U, "Both cursors must be populated");
+
+    // 2. Send CC120 to ch 0 only.
+    const kestrel::LiveMidiEvent cc120[] = {
+        make_live_event(64U, kestrel::LiveMidiEventType::AllSoundOff, 0U, 120U, 0U),
+    };
+    require(session.render_block(cc120, left, right, tel), "CC120 on ch 0");
+
+    // 3-8. Verify full slot 0 cleanup, slot 1 preservation, pitch bend preservation, no release.
+    require(session.active_voice_count() == 1U, "Only ch 1 voice must remain active (no release spawned)");
+    require(kestrel::SamplerSessionTestAccess::slot_voice_id_for_test(session, 0U) == 0U,
+            "Ch 0 VoiceEngine slot must be inactive");
+    const auto c0_after = kestrel::SamplerSessionTestAccess::cursor_at_slot_for_test(session, 0U);
+    require(c0_after.voice_id == 0U, "Ch 0 SampleCursor.voice_id must be cleared");
+    require(session.base_phase_increment_for_slot(0U) == 0.0,
+            "Ch 0 cached base_phase_increment must be cleared");
+    require(session.base_phase_increment_voice_id_for_slot(0U) == 0U,
+            "Ch 0 sidecar VoiceId must be cleared");
+    require(!kestrel::SamplerSessionTestAccess::is_sustain_down(session, 0U),
+            "Ch 0 sustain must be cleared");
+
+    const auto c1_after = kestrel::SamplerSessionTestAccess::cursor_at_slot_for_test(session, 1U);
+    require(kestrel::SamplerSessionTestAccess::slot_voice_id_for_test(session, 1U) == c1_before.voice_id,
+            "Ch 1 VoiceEngine slot must remain intact");
+    require(c1_after.voice_id == c1_before.voice_id, "Ch 1 SampleCursor must remain intact");
+    require(session.base_phase_increment_voice_id_for_slot(1U) == c1_before.voice_id &&
+                session.base_phase_increment_for_slot(1U) > 0.0,
+            "Ch 1 sidecar must remain intact");
+    require(std::fabs(session.channel_pitch_ratio(0U) - 2.0) < 1e-12,
+            "CC120 must NOT reset ch 0 pitch bend ratio");
+
+    require(guard.count() == 0U, "CC120 cleanup path must perform 0 allocations");
+}
+
+void test_release_articulation_pitch_bend_inheritance() {
+    static_assert(
+        sizeof(std::size_t) != 8U || sizeof(kestrel::SampleCursor) == 48U,
+        "SampleCursor must remain 48 bytes");
+
+    TestInstrument inst = make_release_test_instrument("kse007b_rel_pb");
+    kestrel::SamplerSessionConfig cfg;
+    cfg.max_block_size = 64U;
+    cfg.voice_config.max_voices = 2U;
+    cfg.voice_config.default_envelope = {1.0F, 10.0F, 1.0F, 40.0F};
+    cfg.voice_config.trigger_release_articulation = true;
+    cfg.voice_config.release_articulation_envelope = {0.0F, 30.0F};
+    cfg.pitch_bend_range_semitones = 12.0;
+
+    auto ses_res = kestrel::SamplerSession::create(inst.manifest, inst.bank, cfg);
+    require(ses_res.ok(), "Session create must succeed");
+    auto& session = *ses_res.session;
+
+    std::vector<float> left(64U, 0.0F);
+    std::vector<float> right(64U, 0.0F);
+    kestrel::RenderBlockTelemetry tel{};
+
+    // Bend ch 0 to +12 st (2.0) and ch 1 to -12 st (0.5). Trigger ch 0 note 60, then NoteOff.
+    const kestrel::LiveMidiEvent evs[] = {
+        make_live_event(0U, kestrel::LiveMidiEventType::PitchBend, 0U, 0x7FU, 0x7FU),
+        make_live_event(0U, kestrel::LiveMidiEventType::PitchBend, 1U, 0x00U, 0x00U),
+        make_live_event(0U, kestrel::LiveMidiEventType::NoteOn, 0U, 60U, 100U),
+        make_live_event(32U, kestrel::LiveMidiEventType::NoteOff, 0U, 60U, 0U),
+    };
+    require(session.render_block(evs, left, right, tel), "Render NoteOn + NoteOff with release voice");
+    require(session.active_voice_count() == 2U, "Original releasing + 1 release voice active");
+
+    // Slot 1 holds the spawned one-shot release voice on ch 0 (tuning +50 cents).
+    const double expected_rel_base = std::exp2(0.50 / 12.0);
+    const auto rel_cursor = kestrel::SamplerSessionTestAccess::cursor_at_slot_for_test(session, 1U);
+    require(rel_cursor.voice_id != 0U, "Release voice must occupy slot 1");
+    require(std::fabs(session.base_phase_increment_for_slot(1U) - expected_rel_base) < 1e-12,
+            "Release voice must get unbent +50-cent baseline");
+    require(std::fabs(rel_cursor.phase_increment - expected_rel_base * 2.0) < 1e-12,
+            "Release voice must inherit ch 0's 2.0 ratio, NOT ch 1's 0.5 ratio");
+
+    // Stealing the release voice with a ch 1 note 60 must recalculate baseline (1.0) * ch 1 (0.5).
+    const kestrel::LiveMidiEvent steal_evs[] = {
+        make_live_event(64U, kestrel::LiveMidiEventType::NoteOn, 1U, 60U, 100U),
+    };
+    require(session.render_block(steal_evs, left, right, tel), "Steal slot with ch 1 note");
+    require(tel.stolen_voice_count == 1U, "Expected 1 steal");
+    bool found_ch1 = false;
+    for (std::size_t s = 0U; s < 2U; ++s) {
+        const auto cur = kestrel::SamplerSessionTestAccess::cursor_at_slot_for_test(session, s);
+        if (cur.voice_id != 0U && std::fabs(cur.phase_increment - 0.5) < 1e-12) {
+            require(std::fabs(session.base_phase_increment_for_slot(s) - 1.0) < 1e-12,
+                    "Stolen slot must recalculate ch 1 baseline (1.0)");
+            found_ch1 = true;
+        }
+    }
+    require(found_ch1, "Stolen slot must apply ch 1's 0.5 pitch ratio");
+}
+
+void test_panic_and_overflow_recovery_preserves_pitch_bend() {
+    TestInstrument inst = make_test_instrument("kse007b_panic_pb");
+    kestrel::SamplerSessionConfig cfg;
+    cfg.max_block_size = 64U;
+    cfg.voice_config.max_voices = 8U;
+    cfg.voice_config.default_envelope = {1.0F, 10.0F, 1.0F, 40.0F};
+    cfg.pitch_bend_range_semitones = 12.0;
+
+    auto ses_res = kestrel::SamplerSession::create(inst.manifest, inst.bank, cfg);
+    require(ses_res.ok(), "Session create must succeed");
+    auto& session = *ses_res.session;
+
+    kestrel::LiveMidiEventQueue queue;
+    std::vector<float> left(64U, 0.0F);
+    std::vector<float> right(64U, 0.0F);
+    kestrel::RenderBlockTelemetry tel{};
+
+    // 1. Set ch 0 bend = 2.0, ch 1 bend = 0.5, start voices + sustain.
+    require(queue.push(make_live_event(0U, kestrel::LiveMidiEventType::PitchBend, 0U, 0x7FU, 0x7FU)) ==
+                kestrel::SpscPushStatus::Ok,
+            "Push ch0 bend");
+    require(queue.push(make_live_event(0U, kestrel::LiveMidiEventType::PitchBend, 1U, 0x00U, 0x00U)) ==
+                kestrel::SpscPushStatus::Ok,
+            "Push ch1 bend");
+    require(queue.push(make_live_event(0U, kestrel::LiveMidiEventType::SustainPedal, 0U, 64U, 127U)) ==
+                kestrel::SpscPushStatus::Ok,
+            "Push sustain");
+    require(queue.push(make_live_event(0U, kestrel::LiveMidiEventType::NoteOn, 0U, 60U, 100U)) ==
+                kestrel::SpscPushStatus::Ok,
+            "Push NoteOn");
+    require(session.render_block(queue, left, right, tel), "Render initial state");
+    require(session.active_voice_count() == 1U, "Voice active");
+
+    // 2. Direct reset_voices_and_sustain() clears voices & sustain, preserves pitch_bend.
+    session.reset_voices_and_sustain();
+    require(session.active_voice_count() == 0U, "Panic clears voices");
+    require(!kestrel::SamplerSessionTestAccess::is_sustain_down(session, 0U), "Panic clears sustain");
+    require(std::fabs(session.channel_pitch_ratio(0U) - 2.0) < 1e-12 &&
+                std::fabs(session.channel_pitch_ratio(1U) - 0.5) < 1e-12,
+            "reset_voices_and_sustain preserves per-channel pitch_bend");
+
+    // 3. SPSC overflow recovery clears voices/sustain, preserves pitch_bend,
+    //    and post-recovery NoteOn inherits preserved 2.0 ratio.
+    require(queue.push(make_live_event(64U, kestrel::LiveMidiEventType::SustainPedal, 0U, 64U, 127U)) ==
+                kestrel::SpscPushStatus::Ok,
+            "Push sustain");
+    require(queue.push(make_live_event(64U, kestrel::LiveMidiEventType::NoteOn, 0U, 60U, 100U)) ==
+                kestrel::SpscPushStatus::Ok,
+            "Push NoteOn");
+    require(session.render_block(queue, left, right, tel), "Render before overflow");
+
+    trigger_queue_overflow(queue, 128U);
+    for (int b = 0; b < 10 && !queue.empty_approx(); ++b) {
+        require(session.render_block(queue, left, right, tel), "Drain overflow");
+    }
+    require(session.active_voice_count() == 0U, "Overflow recovery cleared voices");
+    require(!kestrel::SamplerSessionTestAccess::is_sustain_down(session, 0U),
+            "Overflow recovery cleared sustain");
+    require(std::fabs(session.channel_pitch_ratio(0U) - 2.0) < 1e-12,
+            "Overflow recovery preserved ch 0 pitch bend");
+
+    require(queue.push(make_live_event(session.current_frame(), kestrel::LiveMidiEventType::NoteOn, 0U, 60U, 100U)) ==
+                kestrel::SpscPushStatus::Ok,
+            "Post-recovery NoteOn");
+    require(session.render_block(queue, left, right, tel), "Render post-recovery NoteOn");
+    const auto post_cur = kestrel::SamplerSessionTestAccess::cursor_at_slot_for_test(session, 0U);
+    require(std::fabs(post_cur.phase_increment - 2.0) < 1e-12,
+            "Post-recovery voice must inherit preserved ch 0 pitch ratio 2.0");
+
+    // 4. UINT64_MAX source disablement clears voices/sustain and preserves pitch_bend.
+    require(queue.reset_after_quiescence(true, true, std::numeric_limits<std::uint64_t>::max()),
+            "Seed UINT64_MAX");
+    trigger_queue_overflow(queue, session.current_frame());
+    require(session.render_block(queue, left, right, tel), "Handle disabled source");
+    require(tel.source_disabled && session.active_voice_count() == 0U,
+            "Disabled source clears active voices");
+    require(std::fabs(session.channel_pitch_ratio(0U) - 2.0) < 1e-12,
+            "Generation exhaustion preserves ch 0 pitch bend");
+}
+
+void test_note_on_vel_zero_equivalence_to_note_off() {
+    TestInstrument inst = make_release_test_instrument("kse007b_vel0_equiv");
+
+    auto run_sequence = [&](const bool use_vel_zero, const bool with_sustain) {
+        kestrel::SamplerSessionConfig cfg;
+        cfg.max_block_size = 64U;
+        cfg.voice_config.max_voices = 8U;
+        cfg.voice_config.default_envelope = {1.0F, 10.0F, 1.0F, 30.0F};
+        cfg.voice_config.trigger_release_articulation = true;
+        cfg.voice_config.release_articulation_envelope = {0.0F, 20.0F};
+        auto ses_res = kestrel::SamplerSession::create(inst.manifest, inst.bank, cfg);
+        require(ses_res.ok(), "Session create must succeed");
+        auto& session = *ses_res.session;
+
+        const auto off_type = use_vel_zero
+            ? kestrel::LiveMidiEventType::NoteOn
+            : kestrel::LiveMidiEventType::NoteOff;
+
+        std::vector<float> out_l(256U, 0.0F);
+        std::vector<float> out_r(256U, 0.0F);
+        kestrel::RenderBlockTelemetry tel{};
+
+        ScopedNoAllocations guard;
+        if (with_sustain) {
+            const kestrel::LiveMidiEvent b0[] = {
+                make_live_event(0U, kestrel::LiveMidiEventType::SustainPedal, 0U, 64U, 127U),
+                make_live_event(0U, kestrel::LiveMidiEventType::NoteOn, 0U, 60U, 100U),
+                make_live_event(0U, kestrel::LiveMidiEventType::NoteOn, 1U, 64U, 90U),
+            };
+            require(session.render_block(b0, std::span<float>(out_l.data(), 64U),
+                                         std::span<float>(out_r.data(), 64U), tel),
+                    "b0 sus");
+            const kestrel::LiveMidiEvent b1[] = {
+                make_live_event(64U, off_type, 0U, 60U, 0U),
+                make_live_event(80U, off_type, 0U, 60U, 0U), // repeated
+            };
+            require(session.render_block(b1, std::span<float>(out_l.data() + 64U, 64U),
+                                         std::span<float>(out_r.data() + 64U, 64U), tel),
+                    "b1 sus");
+            require(session.active_voice_count() == 2U,
+                    "Under sustain, repeated vel=0/NoteOff must keep 2 voices, no release spawned");
+            const kestrel::LiveMidiEvent b2[] = {
+                make_live_event(128U, kestrel::LiveMidiEventType::SustainPedal, 0U, 64U, 0U),
+            };
+            require(session.render_block(b2, std::span<float>(out_l.data() + 128U, 64U),
+                                         std::span<float>(out_r.data() + 128U, 64U), tel),
+                    "b2 sus pedal up");
+            require(session.active_voice_count() == 3U,
+                    "Pedal-up must spawn exactly 1 release voice (2 -> 3)");
+        } else {
+            const kestrel::LiveMidiEvent b0[] = {
+                make_live_event(0U, kestrel::LiveMidiEventType::NoteOn, 0U, 60U, 100U),
+                make_live_event(0U, kestrel::LiveMidiEventType::NoteOn, 1U, 64U, 90U),
+            };
+            require(session.render_block(b0, std::span<float>(out_l.data(), 64U),
+                                         std::span<float>(out_r.data(), 64U), tel),
+                    "b0 nosus");
+            const kestrel::LiveMidiEvent b1[] = {
+                make_live_event(64U, off_type, 0U, 60U, 0U),
+                make_live_event(80U, off_type, 0U, 60U, 0U), // repeated
+            };
+            require(session.render_block(b1, std::span<float>(out_l.data() + 64U, 64U),
+                                         std::span<float>(out_r.data() + 64U, 64U), tel),
+                    "b1 nosus");
+            require(session.active_voice_count() == 3U,
+                    "Repeated vel=0/NoteOff must spawn exactly 1 release voice (not 2)");
+            require(session.render_block({}, std::span<float>(out_l.data() + 128U, 64U),
+                                         std::span<float>(out_r.data() + 128U, 64U), tel),
+                    "b2 nosus");
+        }
+        require(session.render_block({}, std::span<float>(out_l.data() + 192U, 64U),
+                                     std::span<float>(out_r.data() + 192U, 64U), tel),
+                "b3");
+        require(guard.count() == 0U, "vel=0 vs NoteOff equivalence must allocate 0 bytes");
+        return std::pair{out_l, out_r};
+    };
+
+    for (const bool sus : {false, true}) {
+        const auto [vel0_l, vel0_r] = run_sequence(true, sus);
+        const auto [off_l, off_r] = run_sequence(false, sus);
+        for (std::size_t i = 0U; i < vel0_l.size(); ++i) {
+            require(std::bit_cast<std::uint32_t>(vel0_l[i]) ==
+                        std::bit_cast<std::uint32_t>(off_l[i]) &&
+                    std::bit_cast<std::uint32_t>(vel0_r[i]) ==
+                        std::bit_cast<std::uint32_t>(off_r[i]),
+                    "NoteOn vel=0 must produce 0-ULP bit-exact output to NoteOff");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1398,6 +1929,12 @@ int main() {
         test_offline_boundary_and_regression_audit();
         test_realtime_span_event_bound();
         test_dense_same_frame_offline_events();
+        test_pitch_bend_normalization_and_session_integration();
+        test_note_on_vel_zero_cc120_cc123_and_rt_safety();
+        test_cc120_immediate_cursor_and_sidecar_cleanup();
+        test_release_articulation_pitch_bend_inheritance();
+        test_panic_and_overflow_recovery_preserves_pitch_bend();
+        test_note_on_vel_zero_equivalence_to_note_off();
         std::cout << "kestrel_sampler_session_tests: PASS\n";
         return 0;
     } catch (const std::exception& ex) {
