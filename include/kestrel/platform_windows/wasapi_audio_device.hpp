@@ -15,10 +15,29 @@ namespace kestrel::platform_windows {
 /// windows.h out of public headers).
 inline constexpr std::int32_t kHresultOk = 0;
 inline constexpr std::int32_t kHresultFalse = 1;
+inline constexpr std::int32_t kHresultRpcEChangedMode = static_cast<std::int32_t>(0x80010106L);
 inline constexpr std::int32_t kHresultAudclntEDeviceInvalidated = static_cast<std::int32_t>(0x88890004L);
 inline constexpr std::int32_t kHresultAudclntEBufferTooLarge = static_cast<std::int32_t>(0x88890006L);
+inline constexpr std::int32_t kHresultAudclntEUnsupportedFormat = static_cast<std::int32_t>(0x88890008L);
 inline constexpr std::int32_t kHresultAudclntEServiceNotRunning = static_cast<std::int32_t>(0x88890010L);
 inline constexpr std::uint32_t kBufferFlagsSilent = 0x2U;
+
+/// Abstract seam for WASAPI shared-mode format negotiation & initialization,
+/// allowing deterministic unit testing of every IsFormatSupported() branch
+/// and CoTaskMemFree() cleanup contract.
+struct IWasapiFormatNegotiationOps {
+    virtual ~IWasapiFormatNegotiationOps() = default;
+    [[nodiscard]] virtual std::int32_t is_format_supported_shared(void** out_closest_match) noexcept = 0;
+    virtual void co_task_mem_free(void* ptr) noexcept = 0;
+    [[nodiscard]] virtual std::int32_t initialize_shared_48k_event_client() noexcept = 0;
+};
+
+/// Enforces KSE-007c shared-mode format policy: requires exact S_OK for the
+/// 48 kHz Float32 stereo client format, frees any closest-match structure via
+/// co_task_mem_free() on every path, and never calls initialize() on S_FALSE,
+/// AUDCLNT_E_UNSUPPORTED_FORMAT, or any other non-S_OK result.
+[[nodiscard]] std::int32_t negotiate_and_initialize_48k_shared(
+    IWasapiFormatNegotiationOps& ops) noexcept;
 
 enum class WasapiEventWaitResult : std::uint8_t {
     Signaled = 0,
@@ -59,7 +78,7 @@ public:
         std::uint32_t flags) noexcept = 0;
 
     [[nodiscard]] virtual std::int32_t start_client() noexcept = 0;
-    virtual void stop_client() noexcept = 0;
+    [[nodiscard]] virtual std::int32_t stop_client() noexcept = 0;
     virtual void release_client_and_events() noexcept = 0;
 
     [[nodiscard]] virtual WasapiEventWaitResult wait_audio_event(std::uint32_t timeout_ms) noexcept = 0;

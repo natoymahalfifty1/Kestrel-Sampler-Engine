@@ -673,6 +673,7 @@ bool SamplerSession::render_block_with_queue_internal(
     }
 
     current_frame_ = block_end;
+    published_frame_.store(block_end, std::memory_order_release);
     telemetry.rendered_frames = total_frames;
     sync_base_phase_increment_slots();
     telemetry.active_voices = engine_->active_voice_count();

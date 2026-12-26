@@ -13,7 +13,7 @@ LiveSessionController::LiveSessionController(
       queue_(event_queue) {}
 
 LiveSessionController::~LiveSessionController() noexcept {
-    stop();
+    (void)stop();
 }
 
 LiveControllerError LiveSessionController::start(const LiveHostConfig& config) {
@@ -24,10 +24,13 @@ LiveControllerError LiveSessionController::start(const LiveHostConfig& config) {
     }
 
     midi_.set_enqueues_enabled(false);
+    midi_.set_engine_frame_source(&session_);
 
     const AudioDeviceError audio_open_err = audio_.open(config, session_, queue_);
     if (audio_open_err.code != AudioDeviceErrorCode::None) {
-        audio_.close();
+        if (audio_.is_consumer_quiesced()) {
+            audio_.close();
+        }
         return LiveControllerError{
             LiveControllerErrorCode::AudioOpenFailed,
             audio_open_err.message};
@@ -35,8 +38,15 @@ LiveControllerError LiveSessionController::start(const LiveHostConfig& config) {
 
     const AudioDeviceError audio_start_err = audio_.start();
     if (audio_start_err.code != AudioDeviceErrorCode::None) {
-        (void)audio_.stop_and_quiesce();
-        audio_.close();
+        const bool stopped = audio_.stop_and_quiesce();
+        if (audio_.is_consumer_quiesced()) {
+            audio_.close();
+        }
+        if (!stopped || !audio_.is_consumer_quiesced()) {
+            return LiveControllerError{
+                LiveControllerErrorCode::RollbackFailed,
+                "Audio start failed and consumer quiescence failed during rollback"};
+        }
         return LiveControllerError{
             LiveControllerErrorCode::AudioStartFailed,
             audio_start_err.message};
@@ -45,9 +55,17 @@ LiveControllerError LiveSessionController::start(const LiveHostConfig& config) {
     if (!config.midi_port_id.empty()) {
         const MidiDeviceError midi_open_err = midi_.open(config.midi_port_id, queue_);
         if (midi_open_err.code != MidiDeviceErrorCode::None) {
-            (void)midi_.stop_and_quiesce();
-            (void)audio_.stop_and_quiesce();
-            audio_.close();
+            const bool midi_stopped = midi_.stop_and_quiesce();
+            const bool audio_stopped = audio_.stop_and_quiesce();
+            if (audio_.is_consumer_quiesced()) {
+                audio_.close();
+            }
+            if (!midi_stopped || !audio_stopped ||
+                !midi_.is_producer_quiesced() || !audio_.is_consumer_quiesced()) {
+                return LiveControllerError{
+                    LiveControllerErrorCode::RollbackFailed,
+                    "MIDI open failed and rollback quiescence failed"};
+            }
             return LiveControllerError{
                 LiveControllerErrorCode::MidiOpenFailed,
                 midi_open_err.message};
@@ -55,9 +73,17 @@ LiveControllerError LiveSessionController::start(const LiveHostConfig& config) {
 
         const MidiDeviceError midi_start_err = midi_.start();
         if (midi_start_err.code != MidiDeviceErrorCode::None) {
-            (void)midi_.stop_and_quiesce();
-            (void)audio_.stop_and_quiesce();
-            audio_.close();
+            const bool midi_stopped = midi_.stop_and_quiesce();
+            const bool audio_stopped = audio_.stop_and_quiesce();
+            if (audio_.is_consumer_quiesced()) {
+                audio_.close();
+            }
+            if (!midi_stopped || !audio_stopped ||
+                !midi_.is_producer_quiesced() || !audio_.is_consumer_quiesced()) {
+                return LiveControllerError{
+                    LiveControllerErrorCode::RollbackFailed,
+                    "MIDI start failed and rollback quiescence failed"};
+            }
             return LiveControllerError{
                 LiveControllerErrorCode::MidiStartFailed,
                 midi_start_err.message};
@@ -70,34 +96,55 @@ LiveControllerError LiveSessionController::start(const LiveHostConfig& config) {
     return LiveControllerError{};
 }
 
-void LiveSessionController::stop() noexcept {
+LiveControllerError LiveSessionController::stop() noexcept {
     midi_.set_enqueues_enabled(false);
-    (void)midi_.stop_and_quiesce();
-    (void)audio_.stop_and_quiesce();
-    audio_.close();
+    const bool midi_ok = midi_.stop_and_quiesce();
+    const bool audio_ok = audio_.stop_and_quiesce();
+    if (audio_.is_consumer_quiesced()) {
+        audio_.close();
+    }
     running_ = false;
+
+    if (!midi_ok || !midi_.is_producer_quiesced() || !audio_.is_consumer_quiesced()) {
+        return LiveControllerError{
+            LiveControllerErrorCode::QuiescenceFailed,
+            "Failed to establish producer/consumer quiescence during stop()"};
+    }
+    if (!audio_ok) {
+        return LiveControllerError{
+            LiveControllerErrorCode::AudioStopFailed,
+            "Audio consumer quiesced, but device Stop() reported an error"};
+    }
+    return LiveControllerError{};
 }
 
 LiveControllerError LiveSessionController::restart_midi_source(
     const LiveHostConfig& config) {
     // 1. Disable MIDI source enqueues.
     midi_.set_enqueues_enabled(false);
+    midi_.set_engine_frame_source(&session_);
 
     // 2-4. Stop, reset, close MIDI input and wait for all callbacks to quiesce.
     const bool producer_quiesced = midi_.stop_and_quiesce();
 
     // 5. Stop or quiesce the audio consumer.
-    const bool consumer_quiesced = audio_.stop_and_quiesce();
+    const bool consumer_stopped = audio_.stop_and_quiesce();
 
     // 6. Verify mutual producer/consumer quiescence before touching queue storage.
-    if (!producer_quiesced || !consumer_quiesced ||
-        !midi_.is_producer_quiesced() || !audio_.is_consumer_quiesced()) {
+    if (!producer_quiesced || !midi_.is_producer_quiesced() || !audio_.is_consumer_quiesced()) {
         // Keep source disabled; do NOT reset queue indices or mutate queue storage.
         (void)queue_.reset_after_quiescence(false, false);
         running_ = false;
         return LiveControllerError{
             LiveControllerErrorCode::QuiescenceFailed,
             "Cannot reset SPSC queue: producer/consumer quiescence not confirmed"};
+    }
+    if (!consumer_stopped) {
+        (void)queue_.reset_after_quiescence(false, false);
+        running_ = false;
+        return LiveControllerError{
+            LiveControllerErrorCode::AudioStopFailed,
+            "Audio device Stop() failed during restart; source remains disabled"};
     }
 
     // 7-8. Reset queue storage, indices, and generations (to 1U) off-RT.

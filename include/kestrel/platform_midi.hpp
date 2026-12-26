@@ -8,6 +8,8 @@
 
 namespace kestrel {
 
+class SamplerSession;
+
 enum class MidiDeviceErrorCode : std::uint8_t {
     None = 0,
     InvalidConfig,
@@ -60,6 +62,12 @@ public:
     [[nodiscard]] virtual bool stop_and_quiesce() noexcept = 0;
 
     virtual void set_enqueues_enabled(bool enabled) noexcept = 0;
+
+    /// Optionally binds an off-RT pointer to SamplerSession for absolute engine-frame
+    /// calibration at start(). Must be called off-RT before start().
+    virtual void set_engine_frame_source(const SamplerSession* session) noexcept {
+        (void)session;
+    }
 
     [[nodiscard]] virtual bool is_open() const noexcept = 0;
     [[nodiscard]] virtual bool is_running() const noexcept = 0;

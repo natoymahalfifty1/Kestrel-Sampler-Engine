@@ -15,10 +15,12 @@ enum class LiveControllerErrorCode : std::uint8_t {
     InvalidState,
     AudioOpenFailed,
     AudioStartFailed,
+    AudioStopFailed,
     MidiOpenFailed,
     MidiStartFailed,
     QuiescenceFailed,
     QueueResetFailed,
+    RollbackFailed,
 };
 
 struct LiveControllerError final {
@@ -53,8 +55,8 @@ public:
     [[nodiscard]] LiveControllerError start(const LiveHostConfig& config);
 
     /// Normal shutdown: disables MIDI enqueues, stops/closes/quiesces MIDI callbacks,
-    /// stops/joins/quiesces audio consumer, and closes audio resources.
-    void stop() noexcept;
+    /// stops/joins/quiesces audio consumer, and closes audio resources only when quiescent.
+    [[nodiscard]] LiveControllerError stop() noexcept;
 
     /// Off-RT 12-step SPSC source restart lifecycle (e.g. on UINT64_MAX exhaustion).
     /// Never resets queue indices or storage unless both producer and consumer

@@ -1,5 +1,7 @@
 #include "kestrel/platform_windows/winmm_midi_device.hpp"
 
+#include "kestrel/midi_scheduler.hpp"
+
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -12,7 +14,8 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cstdlib>
+#include <limits>
+#include <mutex>
 #include <thread>
 
 namespace kestrel::platform_windows {
@@ -30,6 +33,39 @@ namespace {
     std::string out(static_cast<std::size_t>(needed - 1), '\0');
     (void)WideCharToMultiByte(CP_UTF8, 0, wstr, -1, out.data(), needed, nullptr, nullptr);
     return out;
+}
+
+/// Retains any callback context whose in-flight dispatches failed to quiesce
+/// before device destruction, preventing use-after-free off the audio/MIDI paths.
+void retain_unquiesced_context(std::shared_ptr<WinMmCallbackContext> ctx) noexcept {
+    if (!ctx) {
+        return;
+    }
+    try {
+        static std::mutex g_retained_mtx;
+        static std::vector<std::shared_ptr<WinMmCallbackContext>> g_retained;
+        std::lock_guard<std::mutex> lk(g_retained_mtx);
+        g_retained.push_back(std::move(ctx));
+    } catch (...) {
+        // Best-effort fail-closed retention.
+    }
+}
+
+/// Overflow-safe 128-bit integer multiply-add-divide with round-to-nearest-half-up:
+/// returns ((a * b) + (denom / 2)) / denom, saturating at UINT64_MAX on overflow.
+[[nodiscard]] std::uint64_t mul_div_round_u64(
+    const std::uint64_t a,
+    const std::uint64_t b,
+    const std::uint64_t denom) noexcept {
+    if (denom == 0ULL) {
+        return std::numeric_limits<std::uint64_t>::max();
+    }
+    const UInt128 prod = mul_u64(a, b);
+    const UInt128 rounded = add_u64(prod, denom / 2ULL);
+    if (rounded.hi >= denom) {
+        return std::numeric_limits<std::uint64_t>::max();
+    }
+    return divmod_u128_u64(rounded, denom).quotient;
 }
 
 class RealWinMmBackend final : public IWinMmBackend {
@@ -56,20 +92,19 @@ public:
 
     std::uint32_t open_port(
         const std::uint32_t port_index,
-        const WinMmCallbackFn callback,
-        void* const user_data) override {
+        std::shared_ptr<WinMmCallbackContext> context) override {
         stop_reset_close_port();
-        callback_ = callback;
-        user_data_ = user_data;
+        context_ = std::move(context);
 
         HMIDIIN h = nullptr;
         const MMRESULT res = midiInOpen(
             &h,
             static_cast<UINT>(port_index),
             reinterpret_cast<DWORD_PTR>(&RealWinMmBackend::winmm_proc),
-            reinterpret_cast<DWORD_PTR>(this),
+            reinterpret_cast<DWORD_PTR>(context_.get()),
             CALLBACK_FUNCTION | MIDI_IO_STATUS);
         if (res != MMSYSERR_NOERROR) {
+            context_.reset();
             return static_cast<std::uint32_t>(res);
         }
         handle_ = h;
@@ -90,6 +125,7 @@ public:
             (void)midiInClose(handle_);
             handle_ = nullptr;
         }
+        context_.reset();
     }
 
     std::uint64_t query_qpc_frequency() noexcept override {
@@ -115,33 +151,59 @@ private:
         const DWORD_PTR dwInstance,
         const DWORD_PTR dwParam1,
         const DWORD_PTR dwParam2) noexcept {
-        auto* self = reinterpret_cast<RealWinMmBackend*>(dwInstance);
-        if (self != nullptr && self->callback_ != nullptr) {
-            self->callback_(
-                static_cast<std::uint32_t>(wMsg),
-                static_cast<std::uintptr_t>(dwParam1),
-                static_cast<std::uintptr_t>(dwParam2),
-                self->user_data_);
-        }
+        auto* ctx = reinterpret_cast<WinMmCallbackContext*>(dwInstance);
+        dispatch_winmm_callback(
+            ctx,
+            static_cast<std::uint32_t>(wMsg),
+            static_cast<std::uintptr_t>(dwParam1),
+            static_cast<std::uintptr_t>(dwParam2));
     }
 
     HMIDIIN handle_{nullptr};
-    WinMmCallbackFn callback_{nullptr};
-    void* user_data_{nullptr};
+    std::shared_ptr<WinMmCallbackContext> context_;
 };
 
-struct InFlightCallbackGuard final {
+struct DispatchActiveGuard final {
     std::atomic<std::uint32_t>& counter;
-    explicit InFlightCallbackGuard(std::atomic<std::uint32_t>& c) noexcept
+    explicit DispatchActiveGuard(std::atomic<std::uint32_t>& c) noexcept
         : counter(c) {
         counter.fetch_add(1U, std::memory_order_acq_rel);
     }
-    ~InFlightCallbackGuard() noexcept {
+    ~DispatchActiveGuard() noexcept {
         counter.fetch_sub(1U, std::memory_order_acq_rel);
     }
 };
 
 } // namespace
+
+void dispatch_winmm_callback(
+    WinMmCallbackContext* const ctx,
+    const std::uint32_t msg,
+    const std::uintptr_t dwParam1,
+    const std::uintptr_t dwParam2) noexcept {
+    if (ctx == nullptr) {
+        return;
+    }
+
+    DispatchActiveGuard guard(ctx->active_dispatches);
+
+    if (ctx->on_before_dispatch != nullptr) {
+        ctx->on_before_dispatch(ctx->hook_user_data);
+    }
+
+    if (msg == kMimClose) {
+        ctx->device_closed_seen.store(true, std::memory_order_release);
+    }
+
+    if (!ctx->dispatch_enabled.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    WinMmMidiInputDevice* const dev = ctx->target.load(std::memory_order_acquire);
+    if (dev != nullptr) {
+        dev->on_winmm_message(msg, dwParam1, dwParam2);
+    }
+}
 
 WinMmMidiInputDevice::WinMmMidiInputDevice()
     : backend_(std::make_unique<RealWinMmBackend>()) {}
@@ -150,7 +212,11 @@ WinMmMidiInputDevice::WinMmMidiInputDevice(std::unique_ptr<IWinMmBackend> backen
     : backend_(std::move(backend)) {}
 
 WinMmMidiInputDevice::~WinMmMidiInputDevice() {
-    (void)stop_and_quiesce();
+    if (!stop_and_quiesce() && ctx_) {
+        ctx_->dispatch_enabled.store(false, std::memory_order_release);
+        ctx_->target.store(nullptr, std::memory_order_release);
+        retain_unquiesced_context(std::move(ctx_));
+    }
 }
 
 std::vector<MidiPortInfo> WinMmMidiInputDevice::enumerate_ports() {
@@ -163,7 +229,12 @@ std::vector<MidiPortInfo> WinMmMidiInputDevice::enumerate_ports() {
 MidiDeviceError WinMmMidiInputDevice::open(
     const std::string& port_id,
     LiveMidiEventQueue& event_queue) {
-    (void)stop_and_quiesce();
+    if (!stop_and_quiesce()) {
+        return MidiDeviceError{
+            MidiDeviceErrorCode::QuiescenceFailed,
+            0U,
+            "Cannot reopen WinMM port while prior callbacks have not quiesced"};
+    }
 
     if (!backend_ || port_id.empty()) {
         return MidiDeviceError{
@@ -189,13 +260,18 @@ MidiDeviceError WinMmMidiInputDevice::open(
             "Requested WinMM MIDI input port not found"};
     }
 
+    auto new_ctx = std::make_shared<WinMmCallbackContext>();
+    new_ctx->target.store(this, std::memory_order_release);
+    new_ctx->dispatch_enabled.store(true, std::memory_order_release);
+
     queue_ = &event_queue;
     device_closed_.store(false, std::memory_order_relaxed);
     enqueues_enabled_.store(false, std::memory_order_release);
 
-    const std::uint32_t res = backend_->open_port(
-        target_index, &WinMmMidiInputDevice::callback_trampoline, this);
+    const std::uint32_t res = backend_->open_port(target_index, new_ctx);
     if (res != 0U) {
+        new_ctx->dispatch_enabled.store(false, std::memory_order_release);
+        new_ctx->target.store(nullptr, std::memory_order_release);
         queue_ = nullptr;
         return MidiDeviceError{
             MidiDeviceErrorCode::OpenFailed,
@@ -203,13 +279,14 @@ MidiDeviceError WinMmMidiInputDevice::open(
             "midiInOpen(CALLBACK_FUNCTION | MIDI_IO_STATUS) failed"};
     }
 
+    ctx_ = std::move(new_ctx);
     is_open_ = true;
     producer_quiesced_.store(true, std::memory_order_release);
     return MidiDeviceError{};
 }
 
 MidiDeviceError WinMmMidiInputDevice::start() {
-    if (!is_open_ || !backend_ || queue_ == nullptr) {
+    if (!is_open_ || !backend_ || !ctx_ || queue_ == nullptr) {
         return MidiDeviceError{
             MidiDeviceErrorCode::InvalidConfig,
             0U,
@@ -221,15 +298,21 @@ MidiDeviceError WinMmMidiInputDevice::start() {
         qpc_freq_ = 10000000ULL;
     }
     qpc_origin_ = backend_->query_qpc_counter();
-    last_dw_timestamp_ = 0U;
-    have_first_timestamp_ = false;
+    winmm_ms_origin_ = backend_->query_winmm_ms_origin();
+    last_dw_timestamp_ = winmm_ms_origin_;
     monotonic_ms_ = 0U;
-    last_port_frame_ = 0U;
+    engine_frame_origin_ = (session_ != nullptr) ? session_->published_frame() : 0U;
+    last_port_frame_ = engine_frame_origin_;
+    last_target_frame_.store(last_port_frame_, std::memory_order_relaxed);
+
+    ctx_->dispatch_enabled.store(true, std::memory_order_release);
     producer_quiesced_.store(false, std::memory_order_release);
 
     const std::uint32_t res = backend_->start_port();
     if (res != 0U) {
-        producer_quiesced_.store(true, std::memory_order_release);
+        // Roll back deterministically: disable enqueues and close opened handle cleanly
+        // so retry, close, and destruction remain safe with no stale state.
+        (void)stop_and_quiesce();
         return MidiDeviceError{
             MidiDeviceErrorCode::StartFailed,
             res,
@@ -241,20 +324,39 @@ MidiDeviceError WinMmMidiInputDevice::start() {
 }
 
 bool WinMmMidiInputDevice::stop_and_quiesce() noexcept {
+    // 1. Disable new MIDI event enqueues.
     enqueues_enabled_.store(false, std::memory_order_release);
+
+    // 2. Prevent new callback dispatch from accessing the device.
+    if (ctx_) {
+        ctx_->dispatch_enabled.store(false, std::memory_order_release);
+    }
+
+    // 3-4. Stop, reset, and close the WinMM input device off the callback thread.
     if (backend_) {
         backend_->stop_reset_close_port();
     }
     is_running_ = false;
     is_open_ = false;
 
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (in_flight_callbacks_.load(std::memory_order_acquire) != 0U) {
-        if (std::chrono::steady_clock::now() >= deadline) {
-            producer_quiesced_.store(false, std::memory_order_release);
-            return false;
+    // 5. Establish that all previously dispatched and in-flight callbacks completed.
+    if (ctx_) {
+        const auto deadline =
+            std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(quiesce_timeout_ms_);
+        while (ctx_->active_dispatches.load(std::memory_order_acquire) != 0U) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                // Fail closed: keep callback context alive, keep production disabled,
+                // and do not detach/destroy state an outstanding callback may touch.
+                producer_quiesced_.store(false, std::memory_order_release);
+                return false;
+            }
+            std::this_thread::yield();
         }
-        std::this_thread::yield();
+
+        // 6-7. Safe to detach target and release callback context storage.
+        ctx_->target.store(nullptr, std::memory_order_release);
+        ctx_.reset();
     }
 
     queue_ = nullptr;
@@ -266,6 +368,10 @@ void WinMmMidiInputDevice::set_enqueues_enabled(const bool enabled) noexcept {
     enqueues_enabled_.store(enabled, std::memory_order_release);
 }
 
+void WinMmMidiInputDevice::set_engine_frame_source(const SamplerSession* const session) noexcept {
+    session_ = session;
+}
+
 bool WinMmMidiInputDevice::is_open() const noexcept {
     return is_open_;
 }
@@ -275,8 +381,13 @@ bool WinMmMidiInputDevice::is_running() const noexcept {
 }
 
 bool WinMmMidiInputDevice::is_producer_quiesced() const noexcept {
-    return producer_quiesced_.load(std::memory_order_acquire) &&
-        (in_flight_callbacks_.load(std::memory_order_acquire) == 0U);
+    if (!producer_quiesced_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (ctx_ && ctx_->active_dispatches.load(std::memory_order_acquire) != 0U) {
+        return false;
+    }
+    return true;
 }
 
 MidiInputTelemetry WinMmMidiInputDevice::telemetry_snapshot() const noexcept {
@@ -288,27 +399,16 @@ MidiInputTelemetry WinMmMidiInputDevice::telemetry_snapshot() const noexcept {
     t.midi_driver_error_count = midi_driver_error_count_.load(std::memory_order_relaxed);
     t.invalid_message_count = invalid_message_count_.load(std::memory_order_relaxed);
     t.last_target_frame = last_target_frame_.load(std::memory_order_relaxed);
-    t.device_closed = device_closed_.load(std::memory_order_acquire);
+    t.device_closed =
+        device_closed_.load(std::memory_order_acquire) ||
+        (ctx_ && ctx_->device_closed_seen.load(std::memory_order_acquire));
     return t;
-}
-
-void WinMmMidiInputDevice::callback_trampoline(
-    const std::uint32_t msg,
-    const std::uintptr_t dwParam1,
-    const std::uintptr_t dwParam2,
-    void* const user_data) noexcept {
-    auto* self = static_cast<WinMmMidiInputDevice*>(user_data);
-    if (self != nullptr) {
-        self->on_winmm_message(msg, dwParam1, dwParam2);
-    }
 }
 
 void WinMmMidiInputDevice::on_winmm_message(
     const std::uint32_t msg,
     const std::uintptr_t dwParam1,
     const std::uintptr_t dwParam2) noexcept {
-    InFlightCallbackGuard guard(in_flight_callbacks_);
-
     switch (msg) {
         case kMimData:
             handle_packed_midi_message(dwParam1, dwParam2, false);
@@ -331,22 +431,28 @@ void WinMmMidiInputDevice::on_winmm_message(
 
 std::uint64_t WinMmMidiInputDevice::convert_timestamp_to_frame(
     const std::uint32_t dwTimestamp) noexcept {
-    if (!have_first_timestamp_) {
-        have_first_timestamp_ = true;
-        // First delta relative to midiInStart() (0 ms).
-        const std::uint32_t delta_ms = dwTimestamp - last_dw_timestamp_;
-        monotonic_ms_ += static_cast<std::uint64_t>(delta_ms);
-        last_dw_timestamp_ = dwTimestamp;
-    } else {
-        const std::uint32_t delta_ms = dwTimestamp - last_dw_timestamp_;
-        monotonic_ms_ += static_cast<std::uint64_t>(delta_ms);
-        last_dw_timestamp_ = dwTimestamp;
-    }
+    // 1. Accumulate monotonic ms across 32-bit DWORD wraparound using unsigned delta.
+    const std::uint32_t delta_ms = dwTimestamp - last_dw_timestamp_;
+    last_dw_timestamp_ = dwTimestamp;
+    monotonic_ms_ += static_cast<std::uint64_t>(delta_ms);
 
-    const std::uint64_t delta_qpc = (monotonic_ms_ * qpc_freq_) / 1000ULL;
-    const std::uint64_t frame =
-        ((delta_qpc * 48000ULL) + (qpc_freq_ / 2ULL)) / qpc_freq_;
-    last_port_frame_ = std::max(frame, last_port_frame_);
+    // 2. Map monotonic ms into QPC-domain relative to calibrated qpc_origin_,
+    //    then compute QPC delta relative to qpc_origin_.
+    const std::uint64_t delta_qpc_from_ms = mul_div_round_u64(monotonic_ms_, qpc_freq_, 1000ULL);
+    const std::uint64_t qpc_event = qpc_origin_ + delta_qpc_from_ms;
+    const std::uint64_t delta_qpc = qpc_event - qpc_origin_;
+
+    // 3. Convert delta_qpc to 48 kHz frames via ((delta_qpc * 48000) + (qpc_freq / 2)) / qpc_freq.
+    const std::uint64_t delta_frames = mul_div_round_u64(delta_qpc, 48000ULL, qpc_freq_);
+
+    // 4. Add calibrated engine-frame origin (saturating on uint64_t overflow).
+    const std::uint64_t abs_frame =
+        (delta_frames > (std::numeric_limits<std::uint64_t>::max() - engine_frame_origin_))
+            ? std::numeric_limits<std::uint64_t>::max()
+            : (engine_frame_origin_ + delta_frames);
+
+    // 5. Enforce per-port monotonicity.
+    last_port_frame_ = std::max(abs_frame, last_port_frame_);
     last_target_frame_.store(last_port_frame_, std::memory_order_relaxed);
     return last_port_frame_;
 }
@@ -379,7 +485,6 @@ void WinMmMidiInputDevice::handle_packed_midi_message(
         return;
     }
 
-    // 2-byte channel messages (Program Change 0xC0, Channel Pressure 0xD0) are ignored in Phase 1.
     if (kind == 0xC0U || kind == 0xD0U) {
         return;
     }
@@ -392,13 +497,13 @@ void WinMmMidiInputDevice::handle_packed_midi_message(
     LiveMidiEvent ev;
     bool supported = true;
     switch (kind) {
-        case 0x80U: // NoteOff
+        case 0x80U:
             ev.type = LiveMidiEventType::NoteOff;
             ev.channel = channel;
             ev.data1 = raw_d1;
             ev.data2 = raw_d2;
             break;
-        case 0x90U: // NoteOn (velocity 0 -> NoteOff)
+        case 0x90U:
             ev.type = (raw_d2 == 0U)
                 ? LiveMidiEventType::NoteOff
                 : LiveMidiEventType::NoteOn;
@@ -406,7 +511,7 @@ void WinMmMidiInputDevice::handle_packed_midi_message(
             ev.data1 = raw_d1;
             ev.data2 = raw_d2;
             break;
-        case 0xB0U: // Control Change
+        case 0xB0U:
             if (raw_d1 == 64U) {
                 ev.type = LiveMidiEventType::SustainPedal;
             } else if (raw_d1 == 120U) {
@@ -420,7 +525,7 @@ void WinMmMidiInputDevice::handle_packed_midi_message(
             ev.data1 = raw_d1;
             ev.data2 = raw_d2;
             break;
-        case 0xE0U: // Pitch Bend
+        case 0xE0U:
             ev.type = LiveMidiEventType::PitchBend;
             ev.channel = channel;
             ev.data1 = raw_d1;

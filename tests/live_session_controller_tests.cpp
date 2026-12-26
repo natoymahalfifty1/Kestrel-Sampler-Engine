@@ -92,6 +92,7 @@ struct MockAudio final : public kestrel::IAudioOutputDevice {
     bool fail_open{false};
     bool fail_start{false};
     bool quiesce_ok{true};
+    bool stop_hr_ok{true};
     bool running{false};
     bool quiesced{true};
 
@@ -119,7 +120,7 @@ struct MockAudio final : public kestrel::IAudioOutputDevice {
         if (log) log->push_back("audio_stop");
         running = false;
         quiesced = quiesce_ok;
-        return quiesce_ok;
+        return quiesce_ok && stop_hr_ok;
     }
     void close() noexcept override {
         if (log) log->push_back("audio_close");
@@ -284,9 +285,54 @@ void test_startup_shutdown_and_restart_lifecycle() {
     require(!midi.enqueues && !audio.running && !midi.running,
             "Rollback must leave audio, MIDI, and enqueues stopped");
 
-    // 5. Normal shutdown ordering.
-    ctrl.stop();
+    // 5. Normal shutdown ordering & truthful stop/quiescence checks.
+    require(ctrl.stop().ok(), "Clean stop() must succeed");
     require(!ctrl.is_running(), "Controller stopped");
+
+    // 6. stop() when audio Stop() fails (thread joined, but Stop() HRESULT failed).
+    audio.stop_hr_ok = false;
+    const auto stop_err = ctrl.stop();
+    require(stop_err.code == kestrel::LiveControllerErrorCode::AudioStopFailed,
+            "stop() must report AudioStopFailed when device Stop() fails");
+    audio.stop_hr_ok = true;
+
+    // 7. stop() when audio consumer fails to quiesce: must NOT call audio.close().
+    log.clear();
+    audio.quiesce_ok = false;
+    const auto qstop_err = ctrl.stop();
+    require(qstop_err.code == kestrel::LiveControllerErrorCode::QuiescenceFailed,
+            "stop() must report QuiescenceFailed when consumer is not quiescent");
+    for (const auto& entry : log) {
+        require(entry != "audio_close",
+                "audio.close() must NOT be called while consumer is not quiescent");
+    }
+    audio.quiesce_ok = true;
+
+    // 8. restart_midi_source() when audio consumer fails to quiesce: must NOT reset queue.
+    require(queue.reset_after_quiescence(true, true, std::numeric_limits<std::uint64_t>::max()),
+            "Seed UINT64_MAX");
+    audio.quiesce_ok = false;
+    const auto aq_err = ctrl.restart_midi_source(cfg);
+    require(aq_err.code == kestrel::LiveControllerErrorCode::QuiescenceFailed,
+            "restart must fail when audio consumer quiescence fails");
+    require(queue.producer_generation() == std::numeric_limits<std::uint64_t>::max() &&
+                queue.is_source_disabled(),
+            "Queue must NOT be reset without confirmed audio quiescence");
+    audio.quiesce_ok = true;
+
+    // 9. start() rollback when midi.open fails AND audio quiescence fails.
+    midi.fail_open = true;
+    audio.quiesce_ok = false;
+    log.clear();
+    const auto rb_err = ctrl.start(cfg);
+    require(rb_err.code == kestrel::LiveControllerErrorCode::RollbackFailed,
+            "start() must report RollbackFailed if cleanup quiescence fails");
+    for (const auto& entry : log) {
+        require(entry != "audio_close",
+                "Rollback must NOT close audio while consumer is not quiescent");
+    }
+    midi.fail_open = false;
+    audio.quiesce_ok = true;
 }
 
 } // namespace

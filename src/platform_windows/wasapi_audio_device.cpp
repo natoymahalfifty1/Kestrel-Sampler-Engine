@@ -272,36 +272,42 @@ public:
         fmt48k.dwChannelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
         fmt48k.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 
-        WAVEFORMATEX* closest_match = nullptr;
-        hr = audio_client_->IsFormatSupported(
-            AUDCLNT_SHAREMODE_SHARED, &fmt48k.Format, &closest_match);
-        if (closest_match != nullptr) {
-            CoTaskMemFree(closest_match);
-            closest_match = nullptr;
-        }
-        if (hr == AUDCLNT_E_UNSUPPORTED_FORMAT) {
-            // Note: AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM enables client-to-engine SRC/format
-            // conversion during Initialize(); proceed to Initialize() unless another error.
-        } else if (FAILED(hr)) {
-            release_client_and_events();
-            return static_cast<std::int32_t>(hr);
-        }
+        struct RealFormatNegotiationOps final : public IWasapiFormatNegotiationOps {
+            IAudioClient* client{nullptr};
+            const WAVEFORMATEX* fmt{nullptr};
+            RealFormatNegotiationOps(IAudioClient* const c, const WAVEFORMATEX* const f) noexcept
+                : client(c), fmt(f) {}
+            std::int32_t is_format_supported_shared(void** out_closest_match) noexcept override {
+                WAVEFORMATEX* closest = nullptr;
+                const HRESULT res = client->IsFormatSupported(
+                    AUDCLNT_SHAREMODE_SHARED, fmt, &closest);
+                *out_closest_match = static_cast<void*>(closest);
+                return static_cast<std::int32_t>(res);
+            }
+            void co_task_mem_free(void* const ptr) noexcept override {
+                if (ptr != nullptr) {
+                    CoTaskMemFree(ptr);
+                }
+            }
+            std::int32_t initialize_shared_48k_event_client() noexcept override {
+                const DWORD stream_flags =
+                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK |
+                    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+                    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+                return static_cast<std::int32_t>(client->Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    stream_flags,
+                    0,
+                    0,
+                    fmt,
+                    nullptr));
+            }
+        } neg_ops{audio_client_, &fmt48k.Format};
 
-        const DWORD stream_flags =
-            AUDCLNT_STREAMFLAGS_EVENTCALLBACK |
-            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
-            AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-
-        hr = audio_client_->Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            stream_flags,
-            0,
-            0,
-            &fmt48k.Format,
-            nullptr);
-        if (FAILED(hr)) {
+        const std::int32_t neg_hr = negotiate_and_initialize_48k_shared(neg_ops);
+        if (neg_hr != kHresultOk) {
             release_client_and_events();
-            return static_cast<std::int32_t>(hr);
+            return neg_hr;
         }
 
         UINT32 buf_frames = 0U;
@@ -382,10 +388,11 @@ public:
         return static_cast<std::int32_t>(audio_client_->Start());
     }
 
-    void stop_client() noexcept override {
+    std::int32_t stop_client() noexcept override {
         if (audio_client_ != nullptr) {
-            (void)audio_client_->Stop();
+            return static_cast<std::int32_t>(audio_client_->Stop());
         }
+        return kHresultOk;
     }
 
     void release_client_and_events() noexcept override {
@@ -477,6 +484,26 @@ private:
 };
 
 } // namespace
+
+std::int32_t negotiate_and_initialize_48k_shared(
+    IWasapiFormatNegotiationOps& ops) noexcept {
+    void* closest_match = nullptr;
+    const std::int32_t support_hr = ops.is_format_supported_shared(&closest_match);
+    if (closest_match != nullptr) {
+        ops.co_task_mem_free(closest_match);
+        closest_match = nullptr;
+    }
+    if (support_hr == kHresultOk) {
+        return ops.initialize_shared_48k_event_client();
+    }
+    if (support_hr == kHresultFalse) {
+        // S_FALSE means the exact 48 kHz Float32 stereo format is not directly
+        // supported; per policy we reject rather than silently initializing an
+        // unsupported format or converting from an arbitrary closest match.
+        return kHresultAudclntEUnsupportedFormat;
+    }
+    return support_hr;
+}
 
 WasapiAudioDevice::WasapiAudioDevice()
     : backend_(std::make_unique<RealWasapiBackend>()) {}
@@ -632,7 +659,14 @@ AudioDeviceError WasapiAudioDevice::start() {
         if (audio_thread_.joinable()) {
             audio_thread_.join();
         }
-        consumer_quiesced_.store(true, std::memory_order_release);
+        const auto err_code = static_cast<AudioDeviceErrorCode>(
+            last_error_code_.load(std::memory_order_acquire));
+        if (err_code == AudioDeviceErrorCode::InitializationFailed) {
+            return AudioDeviceError{
+                AudioDeviceErrorCode::InitializationFailed,
+                last_platform_error_.load(std::memory_order_acquire),
+                "Audio-thread CoInitializeEx(COINIT_MULTITHREADED) failed"};
+        }
         return AudioDeviceError{
             AudioDeviceErrorCode::MmcssRegistrationFailed,
             static_cast<std::int32_t>(mmcss_last_error_.load(std::memory_order_acquire)),
@@ -661,17 +695,22 @@ bool WasapiAudioDevice::stop_and_quiesce() noexcept {
     if (audio_thread_.joinable()) {
         audio_thread_.join();
     }
-    if (backend_) {
-        backend_->stop_client();
-    }
     running_.store(false, std::memory_order_release);
-    consumer_quiesced_.store(true, std::memory_order_release);
-    return true;
+    const bool thread_quiesced = consumer_quiesced_.load(std::memory_order_acquire);
+
+    std::int32_t stop_hr = kHresultOk;
+    if (backend_) {
+        stop_hr = backend_->stop_client();
+        if (stop_hr != kHresultOk) {
+            record_platform_error(stop_hr);
+        }
+    }
+    return thread_quiesced && (stop_hr == kHresultOk);
 }
 
 void WasapiAudioDevice::close() noexcept {
-    (void)stop_and_quiesce();
-    if (backend_) {
+    const bool quiesced = stop_and_quiesce();
+    if (backend_ && quiesced) {
         backend_->release_client_and_events();
         if (control_com_initialized_) {
             backend_->co_uninitialize();
@@ -744,6 +783,16 @@ void WasapiAudioDevice::record_platform_error(const std::int32_t hr) noexcept {
 
 void WasapiAudioDevice::audio_thread_main() noexcept {
     const std::int32_t com_hr = backend_->co_initialize_mta();
+    if (com_hr != kHresultOk && com_hr != kHresultFalse && com_hr != kHresultRpcEChangedMode) {
+        last_platform_error_.store(com_hr, std::memory_order_release);
+        last_error_code_.store(
+            static_cast<std::uint8_t>(AudioDeviceErrorCode::InitializationFailed),
+            std::memory_order_release);
+        startup_succeeded_.store(false, std::memory_order_release);
+        startup_ready_.store(true, std::memory_order_release);
+        consumer_quiesced_.store(true, std::memory_order_release);
+        return;
+    }
     const bool com_owned = (com_hr == kHresultOk || com_hr == kHresultFalse);
 
     void* mmcss_handle = nullptr;
