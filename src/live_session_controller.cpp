@@ -33,7 +33,8 @@ LiveControllerError LiveSessionController::start(const LiveHostConfig& config) {
         }
         return LiveControllerError{
             LiveControllerErrorCode::AudioOpenFailed,
-            audio_open_err.message};
+            audio_open_err.message,
+            audio_open_err.platform_code};
     }
 
     const AudioDeviceError audio_start_err = audio_.start();
@@ -49,7 +50,8 @@ LiveControllerError LiveSessionController::start(const LiveHostConfig& config) {
         }
         return LiveControllerError{
             LiveControllerErrorCode::AudioStartFailed,
-            audio_start_err.message};
+            audio_start_err.message,
+            audio_start_err.platform_code};
     }
 
     if (!config.midi_port_id.empty()) {
@@ -68,7 +70,8 @@ LiveControllerError LiveSessionController::start(const LiveHostConfig& config) {
             }
             return LiveControllerError{
                 LiveControllerErrorCode::MidiOpenFailed,
-                midi_open_err.message};
+                midi_open_err.message,
+                static_cast<std::int32_t>(midi_open_err.platform_code)};
         }
 
         const MidiDeviceError midi_start_err = midi_.start();
@@ -86,7 +89,8 @@ LiveControllerError LiveSessionController::start(const LiveHostConfig& config) {
             }
             return LiveControllerError{
                 LiveControllerErrorCode::MidiStartFailed,
-                midi_start_err.message};
+                midi_start_err.message,
+                static_cast<std::int32_t>(midi_start_err.platform_code)};
         }
 
         midi_.set_enqueues_enabled(true);
@@ -170,7 +174,8 @@ LiveControllerError LiveSessionController::restart_midi_source(
         }
         return LiveControllerError{
             LiveControllerErrorCode::AudioStartFailed,
-            audio_start_err.message};
+            audio_start_err.message,
+            audio_start_err.platform_code};
     }
 
     // 11. Reopen and start MIDI input.
@@ -188,7 +193,8 @@ LiveControllerError LiveSessionController::restart_midi_source(
         }
         return LiveControllerError{
             LiveControllerErrorCode::MidiOpenFailed,
-            midi_open_err.message};
+            midi_open_err.message,
+            static_cast<std::int32_t>(midi_open_err.platform_code)};
     }
 
     const MidiDeviceError midi_start_err = midi_.start();
@@ -205,7 +211,8 @@ LiveControllerError LiveSessionController::restart_midi_source(
         }
         return LiveControllerError{
             LiveControllerErrorCode::MidiStartFailed,
-            midi_start_err.message};
+            midi_start_err.message,
+            static_cast<std::int32_t>(midi_start_err.platform_code)};
     }
 
     // 12. Re-enable source enqueues only after successful initialization.

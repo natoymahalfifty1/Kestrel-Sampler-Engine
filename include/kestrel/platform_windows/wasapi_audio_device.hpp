@@ -71,6 +71,10 @@ public:
         IWasapiNotificationSink* notification_sink,
         std::uint32_t& out_buffer_frames) = 0;
 
+    [[nodiscard]] virtual std::string last_open_failure_detail() const {
+        return {};
+    }
+
     [[nodiscard]] virtual std::int32_t get_current_padding(std::uint32_t& out_padding) noexcept = 0;
     [[nodiscard]] virtual std::int32_t get_buffer(
         std::uint32_t num_frames,

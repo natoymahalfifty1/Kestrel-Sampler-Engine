@@ -184,6 +184,8 @@ struct MockWasapiState final {
     std::uint32_t mmcss_err_code{1314U};
     std::int32_t co_init_hr{0};
     bool co_init_fail_control_thread{false};
+    std::int32_t open_client_hr{0};
+    std::string open_failure_detail;
     std::int32_t stop_client_hr{0};
     bool fail_wait_event{false};
     std::atomic<int> inject_timeouts{0};
@@ -254,12 +256,18 @@ public:
         kestrel::platform_windows::IWasapiNotificationSink* sink,
         std::uint32_t& out_buffer_frames) override {
         ++state_->open_client_count;
+        if (state_->open_client_hr < 0) {
+            return state_->open_client_hr;
+        }
         state_->notif_sink = sink;
         state_->client_released = false;
         state_->stop_signaled = false;
         out_buffer_frames = state_->buffer_frames;
         state_->staging_interleaved.assign(static_cast<std::size_t>(state_->buffer_frames) * 2U, 0.0F);
         return kestrel::platform_windows::kHresultOk;
+    }
+    std::string last_open_failure_detail() const override {
+        return state_->open_failure_detail;
     }
     std::int32_t get_current_padding(std::uint32_t& out_padding) noexcept override {
         out_padding = current_.padding;
@@ -1026,6 +1034,43 @@ void test_wasapi_com_failure_stop_failure_and_bounded_waits() {
                 "WaitFailed must record BufferError with E_FAIL");
         require(dev.stop_and_quiesce(), "WaitFailed thread quiesces");
         dev.close();
+    }
+
+    // 4. stop_client returning S_FALSE (1) must succeed stop_and_quiesce() without BufferError.
+    {
+        auto st = std::make_shared<MockWasapiState>();
+        st->stop_client_hr = 1; // S_FALSE
+        kestrel::platform_windows::WasapiAudioDevice dev(std::make_unique<MockWasapiBackend>(st));
+        kestrel::LiveHostConfig cfg;
+        kestrel::LiveMidiEventQueue queue;
+        require(dev.open(cfg, *session, queue).code == kestrel::AudioDeviceErrorCode::None, "Open S_FALSE stop");
+        require(dev.start().code == kestrel::AudioDeviceErrorCode::None, "Start S_FALSE stop");
+        require(dev.stop_and_quiesce(), "stop_and_quiesce must treat S_FALSE as success");
+        const auto tel = dev.telemetry_snapshot();
+        require(tel.last_error_code == kestrel::AudioDeviceErrorCode::None &&
+                    tel.last_platform_error == 0,
+                "S_FALSE on stop_client must not record BufferError");
+        dev.close();
+        require(st->client_released, "close() releases after S_FALSE stop_client");
+    }
+
+    // 5. open_shared_event_client failure preserves HRESULT and backend diagnostic detail.
+    {
+        auto st = std::make_shared<MockWasapiState>();
+        st->open_client_hr = kestrel::platform_windows::kHresultAudclntEUnsupportedFormat;
+        st->open_failure_detail =
+            "WASAPI stage=IsFormatSupported(SHARED) hr=0x88890008 (support_hr=0x00000001); "
+            "closest_match=[44100 Hz 2ch 32bit IEEE_FLOAT]";
+        kestrel::platform_windows::WasapiAudioDevice dev(std::make_unique<MockWasapiBackend>(st));
+        kestrel::LiveHostConfig cfg;
+        kestrel::LiveMidiEventQueue queue;
+        const auto err = dev.open(cfg, *session, queue);
+        require(err.code == kestrel::AudioDeviceErrorCode::UnsupportedFormat &&
+                    err.platform_code == kestrel::platform_windows::kHresultAudclntEUnsupportedFormat &&
+                    err.message.find("hr=0x88890008") != std::string::npos &&
+                    err.message.find("IsFormatSupported(SHARED") != std::string::npos &&
+                    err.message.find("44100 Hz") != std::string::npos,
+                "open() failure must preserve HRESULT and backend detail");
     }
 }
 

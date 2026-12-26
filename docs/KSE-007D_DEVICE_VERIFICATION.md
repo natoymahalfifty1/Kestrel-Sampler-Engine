@@ -85,6 +85,7 @@ Perform the following checks during the live session:
 
 ## 7. Known Limitations
 - WinMM MIDI timestamps have ~1 ms (~48-frame) resolution plus USB/driver jitter and are not sample-accurate.
-- Initial WASAPI shared-mode stream uses `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY` and requires `48000 Hz` Float32 stereo client format (`IsFormatSupported == S_OK`).
+- Initial WASAPI shared-mode negotiation currently enforces a strict `48000 Hz` Float32 stereo client format (`IsFormatSupported(AUDCLNT_SHAREMODE_SHARED, ...)` must return `S_OK`). Endpoints whose shared mix format is not 48 kHz (for example, `44100 Hz` Float32 stereo on `Headphones (Realtek(R) Audio)`) return `S_FALSE` with a valid `closest_match` and are rejected by the current policy with `AUDCLNT_E_UNSUPPORTED_FORMAT` (`0x88890008`).
+- Independent host diagnostics verified that `IAudioClient::Initialize()` with `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY` can succeed on such a `44100 Hz` endpoint, but automatic sample-rate conversion / `S_FALSE` acceptance has **not** been adopted in KSE-007 R4.
 - Windows MIDI Services (`Windows.Devices.Midi2`) is deferred until the official in-box API transition.
 - Live convolution reverb remains disabled in `SamplerSession::create()` per KSE-007 R4 scope.

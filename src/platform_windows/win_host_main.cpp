@@ -167,7 +167,13 @@ int main(const int argc, char** argv) {
 
     const auto start_err = controller.start(host_cfg);
     if (!start_err.ok()) {
-        std::cerr << "Live session startup failed: " << start_err.message << "\n";
+        std::cerr << "Live session startup failed: " << start_err.message;
+        if (start_err.platform_code != 0) {
+            std::cerr << " [platform_code=0x" << std::hex << std::uppercase
+                      << static_cast<std::uint32_t>(start_err.platform_code)
+                      << std::dec << "]";
+        }
+        std::cerr << "\n";
         SetConsoleCtrlHandler(console_ctrl_handler, FALSE);
         return 6;
     }

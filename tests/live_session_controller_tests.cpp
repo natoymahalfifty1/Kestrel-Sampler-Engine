@@ -90,6 +90,7 @@ void write_float32_wav(
 struct MockAudio final : public kestrel::IAudioOutputDevice {
     std::vector<std::string>* log{nullptr};
     bool fail_open{false};
+    std::int32_t open_platform_code{-1};
     bool fail_start{false};
     bool quiesce_ok{true};
     int fail_quiesce_countdown{-1};
@@ -104,7 +105,9 @@ struct MockAudio final : public kestrel::IAudioOutputDevice {
         kestrel::LiveMidiEventQueue&) override {
         if (log) log->push_back("audio_open");
         if (fail_open) {
-            return {kestrel::AudioDeviceErrorCode::InitializationFailed, -1, "mock fail open"};
+            return {kestrel::AudioDeviceErrorCode::InitializationFailed,
+                    open_platform_code,
+                    "mock fail open"};
         }
         return {};
     }
@@ -426,6 +429,15 @@ void test_startup_shutdown_and_restart_lifecycle() {
         audio.fail_quiesce_countdown = -1;
         midi.fail_start = false;
         require(ctrl.stop().code == kestrel::LiveControllerErrorCode::None, "Final stop");
+
+        // (j) Audio open failure preserves platform_code in LiveControllerError.
+        audio.fail_open = true;
+        audio.open_platform_code = static_cast<std::int32_t>(0x88890008U);
+        const auto open_err = ctrl.start(cfg);
+        require(open_err.code == kestrel::LiveControllerErrorCode::AudioOpenFailed &&
+                    open_err.platform_code == static_cast<std::int32_t>(0x88890008U),
+                "LiveControllerError must preserve audio open platform_code");
+        audio.fail_open = false;
     }
 }
 
