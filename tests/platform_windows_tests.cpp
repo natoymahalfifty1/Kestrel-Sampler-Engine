@@ -526,6 +526,7 @@ public:
     std::uint64_t qpc_freq{10000000ULL};
     std::uint64_t qpc_counter{1000ULL};
     bool stopped_closed{false};
+    bool delay_mim_close{false};
     std::uint32_t stop_reset_close_err{0U};
     std::shared_ptr<kestrel::platform_windows::WinMmCallbackContext> ctx;
 
@@ -548,7 +549,11 @@ public:
             return stop_reset_close_err;
         }
         stopped_closed = true;
-        ctx.reset();
+        if (!delay_mim_close && ctx) {
+            kestrel::platform_windows::dispatch_winmm_callback(
+                ctx.get(), kestrel::platform_windows::kMimClose, 0U, 0U);
+            ctx.reset();
+        }
         return 0U;
     }
     std::uint64_t query_qpc_frequency() noexcept override { return qpc_freq; }
@@ -675,6 +680,7 @@ void test_winmm_callback_lifetime_and_quiescence() {
 
         auto backend2 = std::make_unique<MockWinMmBackend>();
         auto* raw_backend2 = backend2.get();
+        raw_backend2->delay_mim_close = true;
         std::shared_ptr<kestrel::platform_windows::WinMmCallbackContext> stuck_ctx;
         std::thread cb_thread;
         kestrel::LiveMidiEventQueue queue2;
@@ -752,6 +758,87 @@ void test_winmm_callback_lifetime_and_quiescence() {
         require(midi3.is_producer_quiesced(), "is_producer_quiesced becomes true after clean close");
         require(raw_backend3->stopped_closed && raw_backend3->ctx == nullptr,
                 "Backend resources released only after clean close");
+    }
+
+    // Delayed MIM_CLOSE: midiInClose() returns 0, but MIM_CLOSE is delayed/held at barrier.
+    {
+        struct CloseBarrier final {
+            std::atomic<bool> entered{false};
+            std::atomic<bool> release{false};
+        } close_barrier;
+
+        auto backend4 = std::make_unique<MockWinMmBackend>();
+        auto* raw_backend4 = backend4.get();
+        raw_backend4->delay_mim_close = true;
+        kestrel::platform_windows::WinMmMidiInputDevice midi4(std::move(backend4));
+        kestrel::LiveMidiEventQueue queue4;
+
+        require(midi4.open("0", queue4).code == kestrel::MidiDeviceErrorCode::None, "Open4");
+        require(midi4.start().code == kestrel::MidiDeviceErrorCode::None, "Start4");
+        auto ctx4 = midi4.callback_context_for_test();
+        require(ctx4 != nullptr && ctx4->queue == &queue4, "Context and queue active");
+
+        // 1. Missing MIM_CLOSE timeout: stop_and_quiesce must fail closed and retain context/queue.
+        midi4.set_quiesce_timeout_ms_for_test(10U);
+        require(!midi4.stop_and_quiesce(),
+                "stop_and_quiesce must fail when midiInClose() succeeds but MIM_CLOSE is missing");
+        require(raw_backend4->stopped_closed, "Backend close was invoked");
+        require(!midi4.is_producer_quiesced(),
+                "is_producer_quiesced must remain false while MIM_CLOSE is pending");
+        require(midi4.callback_context_for_test() != nullptr &&
+                    midi4.callback_context_for_test()->queue == &queue4,
+                "Context and queue must NOT be released while MIM_CLOSE is missing");
+        require(midi4.open("0", queue4).code == kestrel::MidiDeviceErrorCode::QuiescenceFailed,
+                "New port lifecycle must be rejected while MIM_CLOSE is pending");
+
+        // 2. Dispatch MIM_CLOSE through real dispatch_winmm_callback() and hold at barrier.
+        ctx4->hook_user_data = &close_barrier;
+        ctx4->on_before_dispatch = [](void* const ud) noexcept {
+            auto* b = static_cast<CloseBarrier*>(ud);
+            b->entered.store(true, std::memory_order_release);
+            while (!b->release.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+        };
+
+        std::thread close_cb_thread([ctx4]() {
+            kestrel::platform_windows::dispatch_winmm_callback(
+                ctx4.get(), kestrel::platform_windows::kMimClose, 0U, 0U);
+        });
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!close_barrier.entered.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        require(close_barrier.entered.load(std::memory_order_acquire), "MIM_CLOSE entered barrier");
+
+        // While MIM_CLOSE is paused in active dispatch, teardown must still fail closed.
+        require(!midi4.stop_and_quiesce(),
+                "stop_and_quiesce must still wait while MIM_CLOSE dispatch is active");
+        require(!midi4.is_producer_quiesced(),
+                "is_producer_quiesced must be false while MIM_CLOSE dispatch is active");
+        require(midi4.callback_context_for_test() != nullptr &&
+                    midi4.callback_context_for_test()->queue == &queue4,
+                "Context and queue must NOT be released while MIM_CLOSE dispatch is active");
+
+        // 3. Release MIM_CLOSE barrier, join, and verify retry succeeds cleanly.
+        close_barrier.release.store(true, std::memory_order_release);
+        close_cb_thread.join();
+        ctx4->on_before_dispatch = nullptr;
+        ctx4->hook_user_data = nullptr;
+
+        require(midi4.stop_and_quiesce(),
+                "Retry stop_and_quiesce succeeds after MIM_CLOSE completes");
+        require(midi4.is_producer_quiesced(), "is_producer_quiesced is true after MIM_CLOSE");
+        require(midi4.telemetry_snapshot().device_closed, "device_closed telemetry recorded");
+        require(midi4.callback_context_for_test() == nullptr && ctx4->queue == nullptr,
+                "Context and queue pointer released only after MIM_CLOSE and dispatch completion");
+
+        raw_backend4->delay_mim_close = false;
+        require(midi4.open("0", queue4).code == kestrel::MidiDeviceErrorCode::None,
+                "Re-opening port succeeds after confirmed MIM_CLOSE quiescence");
+        require(midi4.stop_and_quiesce(), "Final quiesce succeeds");
     }
 }
 

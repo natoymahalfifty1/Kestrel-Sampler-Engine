@@ -359,12 +359,13 @@ bool WinMmMidiInputDevice::stop_and_quiesce() noexcept {
         is_open_ = false;
     }
 
-    // 3. Wait for all previously dispatched and in-flight callbacks to complete.
+    // 3. Wait for final MIM_CLOSE notification AND all active callbacks to complete.
     if (ctx_) {
         const auto deadline =
             std::chrono::steady_clock::now() +
             std::chrono::milliseconds(quiesce_timeout_ms_);
-        while (ctx_->active_dispatches.load(std::memory_order_acquire) != 0U) {
+        while (!ctx_->device_closed_seen.load(std::memory_order_acquire) ||
+               ctx_->active_dispatches.load(std::memory_order_acquire) != 0U) {
             if (std::chrono::steady_clock::now() >= deadline) {
                 producer_quiesced_.store(false, std::memory_order_release);
                 return false;
@@ -412,7 +413,8 @@ bool WinMmMidiInputDevice::is_producer_quiesced() const noexcept {
     if (!producer_quiesced_.load(std::memory_order_acquire)) {
         return false;
     }
-    if (ctx_ && ctx_->active_dispatches.load(std::memory_order_acquire) != 0U) {
+    if (ctx_ && (!ctx_->device_closed_seen.load(std::memory_order_acquire) ||
+                ctx_->active_dispatches.load(std::memory_order_acquire) != 0U)) {
         return false;
     }
     return true;
