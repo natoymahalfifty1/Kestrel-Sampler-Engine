@@ -111,20 +111,23 @@ Assert-True ($ringMappedFrames[15] -eq $boundary) "First streamed frame must be 
 $logicalRingFrames = 32736
 $physicalRingFrames = 32768
 $center = 32735
-$wrappedTapPhysical = @()
+$logicalTags = [int[]](0..($logicalRingFrames - 1))
+$physicalTags = [int[]]::new($physicalRingFrames)
+[Array]::Copy($logicalTags, 0, $physicalTags, 0, $logicalRingFrames)
+for ($i = 0; $i -lt 32; $i++) {
+    $physicalTags[$logicalRingFrames + $i] = $logicalTags[$i]
+}
+$wrappedTapTags = @()
 for ($tap = -15; $tap -le 16; $tap++) {
     $logical = $center + $tap
-    if ($logical -ge $logicalRingFrames) {
-        $physical = $logicalRingFrames + ($logical - $logicalRingFrames)
-        $mirroredLogical = $physical - $logicalRingFrames
-        Assert-True ($mirroredLogical -eq ($logical % $logicalRingFrames)) "Mirrored tail does not map to wrapped logical frame"
-    } else {
-        $physical = $logical
-    }
+    $physical = if ($logical -ge $logicalRingFrames) { $logical } else { $logical }
     Assert-True ($physical -ge 0 -and $physical -lt $physicalRingFrames) "Tap maps outside physical ring allocation"
-    $wrappedTapPhysical += $physical
+    $expectedLogical = $logical % $logicalRingFrames
+    Assert-True ($physicalTags[$physical] -eq $expectedLogical) "Mirrored tail sample tag differs from wrapped logical sample"
+    $wrappedTapTags += $physicalTags[$physical]
 }
-Assert-True ($wrappedTapPhysical.Count -eq 32) "Ring-wrap interpolation window must contain 32 contiguous taps"
+$expectedWrappedTags = @((32720..32735) + (0..15))
+Assert-True (($wrappedTapTags -join ',') -eq ($expectedWrappedTags -join ',')) "Ring-wrap interpolation window must preserve exact ordered 32-frame tags"
 
 # Test 6: musical loop-wrap source sequence for a cursor at loop_end - 1.
 $loopStart = 20100
