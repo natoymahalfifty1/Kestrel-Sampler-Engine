@@ -1,6 +1,6 @@
 # Kestrel Sampler Engine — Canonical Project Ledger
 
-**Revision:** 1.9  
+**Revision:** 2.0  
 **Updated:** 2026-12-27 (Asia/Manila)  
 **Status:** Active — canonical continuity and decision record  
 **Repository:** `natoymahalfifty1/Kestrel-Sampler-Engine`
@@ -111,11 +111,11 @@ Strict format policy: preserve exact 48 kHz requirement. Do not silently enable 
 
 ### Current live GitHub snapshot (verified 2026-12-27)
 - PR #40 KSE-007d remains OPEN and DRAFT on its separate branch; do not merge until its remaining physical verification and formal user acceptance.
-- PR #42 (`docs/kse-phase1-closeout-phase2-design`): OPEN, Draft, unmerged while the acceptance record is synchronized — Phase 1 inventory closeout + reproducible audit scripts/tests + accepted Phase 2 R4 design. The corrected full-library audit is recorded in `docs/KSE_PHASE1_SAMPLE_LIBRARY_INVENTORY.md` §8. The final pre-acceptance documentation-sync head `7dd69be5243e82d9745a4aeab0dd139724e3f847` passed Kestrel CI run `52090025876`: Windows and Ubuntu jobs succeeded; both PowerShell contract suites, both platform builds/tests and audio artifact generation completed successfully. This PR contains documentation/audit tooling only; Phase 2 production code will be developed on a separate implementation branch/PR. Recheck the post-acceptance head and merge state in GitHub.
+- PR #42 (`docs/kse-phase1-closeout-phase2-design`) was marked ready and squash-merged on 2026-12-27 as `105f778725c9db14657423168cec51fc13f07f07`. Final pre-acceptance documentation-sync CI run `52090025876` and final acceptance-record CI run `52091130486` both passed Windows and Ubuntu; final run included both PowerShell contract suites, Windows/Linux builds and tests, and Linux audio artifact generation. PR #42 was docs/audit tooling only; it introduced no production C++ implementation. Production branch `feature/kse-phase2-production-implementation` was created from this exact merged `main` SHA and is currently at the same base; no production code has yet been committed.
 - PR #41 `docs: define KSE product vision and agent continuity` was merged on 2026-12-27 after its documentation-only diff was reviewed and Kestrel CI run #199 succeeded. Squash merge commit: `f3f53b2c6e94e684a772a14655c3a74b2db60b8e`. PR #42 base / `origin/main` head at R4 preparation: `ae89e9deae8907733e7b32528713cd68bde7fc6f`; always re-query the live PR branch head, ahead/behind count and CI for the exact current commit.
 - PR #41 merged six files: `AGENTS.md`, `README.md`, `docs/KSE_NEW_SESSION_START_PROMPT.md`, `docs/KSE_PROJECT_LEDGER.md`, `docs/KSE_SESSION_HANDOFF.md`, and `docs/ROADMAP.md`.
 - Confirmed merged history includes PR #21 (KSE-005 IMP-011), #26 (DSP-004), #28 (DSP-005a), #29 (DSP-005b), #36 (DSP-007e), and #37–#39 (KSE-007a–c). Re-query GitHub before relying on this snapshot.
-- Phase 0 product-vision alignment and Phase 1 sample-library inventory are complete. Phase 2 R4 design was formally accepted and production implementation authorized on 2026-12-27; implementation proceeds in small, reviewable production-code increments on a separate feature branch/PR.
+- Phase 0 product-vision alignment and Phase 1 sample-library inventory are complete. Phase 2 R4 design was formally accepted and production implementation authorized on 2026-12-27. Active implementation branch: `feature/kse-phase2-production-implementation`, based on `main` / `105f778725c9db14657423168cec51fc13f07f07`. First implementation slice is the bounded, lock-free global audio-memory-budget primitive and its unit/CI tests; integration with SampleBank and schema v2 follow as separate increments.
 
 ## 6. Synthage evidence set
 
@@ -269,7 +269,7 @@ The prior CFX-only Gate A/B/C/D sequence is superseded as the overall product ro
 - Keep automated verification separate from physical-device verification and human listening.
 - A failed automated check blocks the affected change; a passing automated check does not establish sound-quality parity.
 
-**Current immediate next action:** merge the accepted and CI-green Phase 1/R4 design baseline PR #42 after synchronizing the acceptance record, then begin the first Phase 2 production-code increment on a separate feature branch. Start with the schema/memory-budget foundation, preserve schema v1 behavior, add deterministic unit tests, and verify reserve-before-allocation and complete rollback. PR #40 (`KSE-007d`) remains separate and unchanged; its acceptance gate is independent.
+**Current immediate next action:** implement Phase 2a memory-budget foundation on `feature/kse-phase2-production-implementation`. Add fixed five-pool caps whose binary-MiB sum is exactly 492 MiB, atomic check-and-reserve/release with overflow/underflow protection, and a move-only RAII multi-pool reservation guard. Add deterministic boundary, rollback, move-lifetime and concurrent-reservation tests; wire a standalone CTest target. Do not yet modify SampleBank or DFD consumers in this foundation-only slice. Then run the full existing regression suite and CI. PR #40 (`KSE-007d`) remains separate and unchanged; its acceptance gate is independent.
 
 ## 11. Current overall project assessment
 
