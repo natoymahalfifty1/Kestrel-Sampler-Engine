@@ -169,12 +169,23 @@ public static class AuditWavScanner {
 
 function Normalize-RelativeSamplePath {
     param([string]$RootFull, [string]$CandidatePath)
-    $norm = $CandidatePath.Replace('\', '/').Trim()
-    $rootNorm = $RootFull.Replace('\', '/').TrimEnd('/')
-    if ($norm.StartsWith($rootNorm + '/', [System.StringComparison]::OrdinalIgnoreCase)) {
-        return $norm.Substring($rootNorm.Length + 1)
+
+    $rootFullPath = [System.IO.Path]::GetFullPath($RootFull).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+    if ([System.IO.Path]::IsPathRooted($CandidatePath)) {
+        $candidateFullPath = [System.IO.Path]::GetFullPath($CandidatePath)
+        if (-not $candidateFullPath.StartsWith($rootFullPath, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Absolute sample path is outside the configured sample root"
+        }
+        $relative = $candidateFullPath.Substring($rootFullPath.Length)
+        return $relative.Replace('\', '/')
     }
-    return $norm.TrimStart('/')
+
+    $relative = $CandidatePath.Replace('\', '/').Trim().TrimStart('/')
+    $segments = $relative.Split('/')
+    if ($segments -contains '..') {
+        throw "Relative sample path contains a parent-directory traversal"
+    }
+    return $relative
 }
 
 $samplesRootFull = (Resolve-Path $SamplesDir).Path.TrimEnd('\', '/')
