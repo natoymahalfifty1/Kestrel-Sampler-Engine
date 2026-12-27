@@ -60,10 +60,12 @@
 - [x] Documented source provenance, `UNKNOWN` Kontakt/KSP fields, and distribution-rights gate (`docs/KSE_PHASE1_SAMPLE_LIBRARY_INVENTORY.md`).
 
 ### Phase 2 — Universal instrument model, memory governance and DFD streaming <R4 accepted; production implementation authorized 2026-12-27>
+
+The user granted standing authorization on 2026-12-27 for subsequent KSE implementation increments within the accepted architecture and design constraints. New architectural decisions and material scope expansions still require documented review.
 - [x] Accept Revision R4, including the 492 MiB global memory ceiling and pool caps, one RT audio thread plus one DFD worker, max phase increment 8.0 / 16,384 preload frames, and explicit `UNKNOWN` fields deferred to Phase 3 evidence.
 - [ ] Implement schema v2 manifest types, five-state parameter semantics and schema v1 compatibility.
-- [x] Implement the shared 492 MiB `GlobalAudioMemoryBudget` foundation (**2A-001**; implemented on PR #43, pending formal acceptance), reserve-before-allocation, per-pool accounting, RAII rollback and concurrency tests.
-- [ ] Integrate `GlobalAudioMemoryBudget` into `SampleBank` and enforce the 256 MiB per-instrument preload limit (**2A-002**).
+- [x] Implement and formally accept the shared 492 MiB `GlobalAudioMemoryBudget` foundation (**2A-001**; user accepted 2026-12-27 and PR #43 merged as `f1298cc9ccc0f6d5b04433a4268a0c5810dadd8f`), reserve-before-allocation, per-pool accounting, RAII rollback and concurrency tests.
+- [ ] **2A-002 — authorized next increment:** integrate `GlobalAudioMemoryBudget` into `SampleBank`, reserve before retained sample/metadata allocations, enforce the 256 MiB per-instrument preload limit, and test move ownership, failure rollback and concurrent instrument reservations.
 - [ ] Implement fixed-capacity DFD rings, worker-only file/decode/cache operations, race-safe cancellation/retirement, frame-index continuity, and starvation behavior.
 - [ ] Implement immutable runtime-package publication and off-RT epoch reclamation for instrument switches.
 - [ ] Add offline/streaming parity, memory/performance measurements, cross-compiler tests and CI coverage.
