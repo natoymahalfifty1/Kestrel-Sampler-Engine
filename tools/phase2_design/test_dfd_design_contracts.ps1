@@ -120,7 +120,7 @@ for ($i = 0; $i -lt 32; $i++) {
 $wrappedTapTags = @()
 for ($tap = -15; $tap -le 16; $tap++) {
     $logical = $center + $tap
-    $physical = if ($logical -ge $logicalRingFrames) { $logical } else { $logical }
+    $physical = $logical # mirrored physical tail preserves the wrapped logical index
     Assert-True ($physical -ge 0 -and $physical -lt $physicalRingFrames) "Tap maps outside physical ring allocation"
     $expectedLogical = $logical % $logicalRingFrames
     Assert-True ($physicalTags[$physical] -eq $expectedLogical) "Mirrored tail sample tag differs from wrapped logical sample"
