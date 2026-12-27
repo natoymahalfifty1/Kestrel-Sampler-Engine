@@ -1,6 +1,6 @@
 # Kestrel Sampler Engine — Canonical Project Ledger
 
-**Revision:** 1.6  
+**Revision:** 1.7  
 **Updated:** 2026-12-27 (Asia/Manila)  
 **Status:** Active — canonical continuity and decision record  
 **Repository:** `natoymahalfifty1/Kestrel-Sampler-Engine`
@@ -111,7 +111,7 @@ Strict format policy: preserve exact 48 kHz requirement. Do not silently enable 
 
 ### Current live GitHub snapshot (verified 2026-12-27)
 - PR #40 KSE-007d remains OPEN and DRAFT on its separate branch; do not merge until its remaining physical verification and formal user acceptance.
-- PR #42 (`docs/kse-phase1-closeout-phase2-design`): OPEN, Draft, unmerged — Phase 1 inventory closeout + reproducible audit scripts/tests (`tools/phase1_audit/`) + Phase 2 Design Plan Revision R4 and specification-level DFD contract tests (`tools/phase2_design/`). R4 is pending formal user design acceptance; **no Phase 2 implementation is authorized**.
+- PR #42 (`docs/kse-phase1-closeout-phase2-design`): OPEN, Draft, unmerged — Phase 1 inventory closeout + reproducible audit scripts/tests (`tools/phase1_audit/`) + Phase 2 Design Plan Revision R4 and specification-level DFD contract tests (`tools/phase2_design/`). R4 closeout head: `3881958d4987778a7ce509ce8dd2e8dee17a78b4` (20 commits ahead, 0 behind `main` at verification). Kestrel CI run `52079014636` passed: Windows CTest 30/30 + both PowerShell suites; Ubuntu CTest 29/29 + artifact-generation steps. R4 is pending formal user design acceptance; **no Phase 2 implementation is authorized**. The full 20,074-WAV strict audit result remains the user-reported R2 execution; after the R4 normalizer correction, rerun the full strict audit against the local library before treating that result as freshly reproduced by the current script.
 - PR #41 `docs: define KSE product vision and agent continuity` was merged on 2026-12-27 after its documentation-only diff was reviewed and Kestrel CI run #199 succeeded. Squash merge commit: `f3f53b2c6e94e684a772a14655c3a74b2db60b8e`. PR #42 base / `origin/main` head at R4 preparation: `ae89e9deae8907733e7b32528713cd68bde7fc6f`; always re-query the live PR branch head, ahead/behind count and CI for the exact current commit.
 - PR #41 merged six files: `AGENTS.md`, `README.md`, `docs/KSE_NEW_SESSION_START_PROMPT.md`, `docs/KSE_PROJECT_LEDGER.md`, `docs/KSE_SESSION_HANDOFF.md`, and `docs/ROADMAP.md`.
 - Confirmed merged history includes PR #21 (KSE-005 IMP-011), #26 (DSP-004), #28 (DSP-005a), #29 (DSP-005b), #36 (DSP-007e), and #37–#39 (KSE-007a–c). Re-query GitHub before relying on this snapshot.
@@ -235,13 +235,13 @@ The prior CFX-only Gate A/B/C/D sequence is superseded as the overall product ro
 
 ### Phase 1 — Complete sample-library and instrument inventory <complete 2026-12-27>
 - [x] Phase 1 inventory is complete: the `20,074` file/reference reconciliation was executed against `D:\Synthage WAV Test\Synthage_Mapping_Export.json` (`356` groups, `38,274` zones) and `D:\Synthage WAV Test\Synthage_Test_Extract Samples` (`20,074` `.wav` files, `22,528,828,106` bytes / `20.982 GiB`, `148.55` audio hours).
-- [x] Strict R2 audit (`audit_library.ps1 -FailOnDuplicateBasename -FailOnInvalidWav`) returned `0` duplicate basenames, `0` ambiguous references, `0` missing references, `0` orphaned files, and `0` invalid WAV headers, with `7,246` cross-group shared samples, `5,736` single-loop zones (`0` multi-loop zones), `26` fade zones, and `115` SHA-256 duplicate two-file pairs (`52,808,922` bytes / `50.36 MiB`) across `7,628` size-matched candidates.
+- [x] The user-reported strict R2 audit (`audit_library.ps1 -FailOnDuplicateBasename -FailOnInvalidWav`) returned `0` duplicate basenames, `0` ambiguous references, `0` missing references, `0` orphaned files, and `0` invalid WAV headers, with `7,246` cross-group shared samples, `5,736` single-loop zones (`0` multi-loop zones), `26` fade zones, and `115` SHA-256 duplicate two-file pairs (`52,808,922` bytes / `50.36 MiB`) across `7,628` size-matched candidates. After R4 corrected path normalization, a fresh full-library run of the current script remains to be confirmed on the user's local sample directory.
 - [x] Verified WAV format breakdown (all `AudioFormat=1` PCM): `3,811` mono 11,025 Hz/16-bit, `13,504` stereo 11,025 Hz/16-bit, `448` stereo 11,025 Hz/24-bit, `2,310` stereo 22,050 Hz/16-bit, `1` stereo 48,000 Hz/16-bit.
 - [x] Built 12-category / 278-non-empty-group catalog (`[ PIANO ]`, `[ DX ]`, `[ ORGAN ]`, `[ ELECTRIC ]`, `[ ACOUSTIC ]`, `[ STRINGS ]`, `[ BRASS ]`, `[ SYNTH ]`, `[ LEAD ]`, `[ PADS ]`, `[ OTHER ]`, `[ DRUM ]`).
 - [x] Preserved original assets and provenance; recorded `UNKNOWN` Kontakt/KSP settings and distribution-rights gate in `docs/KSE_PHASE1_SAMPLE_LIBRARY_INVENTORY.md`.
 
 ### Phase 2 — Universal instrument model and platform architecture <DESIGN ONLY proposed — Revision R4>
-- Proposed design document: `docs/KSE_PHASE2_DFD_AND_UNIVERSAL_MANIFEST_DESIGN_PLAN.md` (Revision R4 on PR #42, pending user review and formal design acceptance; **no Phase 2 implementation is authorized**).
+- Proposed design document: `docs/KSE_PHASE2_DFD_AND_UNIVERSAL_MANIFEST_DESIGN_PLAN.md` (Revision R4 on PR #42, pending user review and formal design acceptance; **no Phase 2 implementation is authorized**). New specification-level tests (`tools/phase2_design/test_dfd_design_contracts.ps1`) pass 6 checks in Windows CI but do not exercise production C++ DFD code.
 - Define a versioned, validated, reusable instrument-definition format for categories, instruments, articulations, zones, sample references, tuning, gain, envelopes, modulation, group processing, sends and routing.
 - Define a category-based instrument browser contract and loading/unloading lifecycle.
 - Design bounded-memory sample streaming and cache/resource policies for the full library.
