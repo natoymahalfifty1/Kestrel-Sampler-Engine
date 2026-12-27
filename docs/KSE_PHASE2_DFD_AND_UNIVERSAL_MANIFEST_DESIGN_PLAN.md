@@ -1,12 +1,12 @@
-# KSE Phase 2 — DFD Streaming & Universal Multi-Instrument Manifest Architecture (DESIGN ONLY — Revision R4)
+# KSE Phase 2 — DFD Streaming & Universal Multi-Instrument Manifest Architecture (ACCEPTED DESIGN — IMPLEMENTATION AUTHORIZED, Revision R4)
 
 **Revision:** R4 (synchronizes project status, closes Open-request cancellation ordering, and adds exact frame-index contract tests)  
-**Status:** Proposed Design (No Implementation Authorized)  
+**Status:** Accepted Design — Production Implementation Authorized (2026-12-27)  
 **Date:** 2026-12-27  
 **Baseline:** `origin/main` @ `ae89e9deae8907733e7b32528713cd68bde7fc6f`  
 **Input Evidence:** `docs/KSE_PHASE1_SAMPLE_LIBRARY_INVENTORY.md`, `tools/phase1_audit/phase1_aggregate_summary.json`
 
-> **Scope Notice:** This is a **DESIGN-ONLY** specification. No C++ headers, source files, DSP code, or DFD streaming implementations are authorized until the user reviews and formally accepts Revision R4 and resolves the open decisions in Section 11. Unknown Kontakt/KSP parameters remain explicitly marked `UNKNOWN`.
+> **Acceptance & Scope:** The user formally accepted Revision R4 and authorized Phase 2 production implementation on 2026-12-27. The four decisions in Section 11 are binding implementation constraints. Production work must stay within this architecture, preserve all real-time and memory invariants, and keep unverified Kontakt/KSP values explicitly `UNKNOWN`. This authorization does not clear sample-asset usage/distribution rights and does not authorize Phase 3 reconstruction or redistribution of proprietary assets.
 
 ---
 
@@ -207,9 +207,9 @@ All automated tests remain strictly separate from physical hardware verification
 
 ---
 
-## 11. Unresolved Decisions Requiring User Acceptance
+## 11. Accepted Architectural Decisions (Binding Phase 2 Constraints)
 
-1. **Global Memory Budget Caps:** Confirm `492 MiB` total ceiling (`384 MiB` SampleBank/preload with `256 MiB` single-instrument cap, `16 MiB` stream rings, `64 MiB` page cache, `4 MiB` scratch, `24 MiB` metadata).
-2. **Single-RT / Single-Worker Phase 2 Scope:** Confirm restricting Phase 2 DFD to `1` RT audio thread + `1` DFD worker thread.
-3. **Max Pitch/Playback Rate Bound:** Confirm `max_phase_increment = 8.0` (`48 kHz` + `+24` semitones + `+12` bend) and `kDefaultPreloadFrames = 16,384`.
-4. **Kontakt `UNKNOWN` Parameters:** Confirm keeping `Unknown` explicit in schema v2 and deferring Synthage amp AHDSR, Damper activation, KSP velocity curves, and FX bypass states to Phase 3 controlled Kontakt A/B renders.
+1. **Global Memory Budget Caps — ACCEPTED:** `492 MiB` total ceiling (`384 MiB` SampleBank/preload with `256 MiB` single-instrument cap, `16 MiB` stream rings, `64 MiB` page cache, `4 MiB` scratch, `24 MiB` metadata). All active and retiring packages must be counted; reservation must precede allocation.
+2. **Single-RT / Single-Worker Phase 2 Scope — ACCEPTED:** exactly `1` RT audio thread + `1` DFD worker thread per engine instance. Do not add multi-RT or multi-worker support in Phase 2.
+3. **Max Pitch/Playback Rate Bound — ACCEPTED:** `max_phase_increment = 8.0` (`48 kHz` + `+24` semitones + `+12` bend) and `kDefaultPreloadFrames = 16,384`. The preload default is not a guarantee against arbitrary OS or storage stalls.
+4. **Kontakt `UNKNOWN` Parameters — ACCEPTED:** preserve `Unknown` explicitly in schema v2; defer Synthage amp AHDSR, Damper activation, KSP velocity curves, and FX bypass states to Phase 3 controlled Kontakt A/B evidence. Do not invent defaults.
