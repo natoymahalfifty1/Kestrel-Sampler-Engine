@@ -59,6 +59,11 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Run sample-library and DFD design contract PowerShell tests
+        shell: pwsh
+        run: |
+          ./tools/phase1_audit/test_audit_library.ps1
+          ./tools/phase2_design/test_dfd_design_contracts.ps1
       - name: Configure
         run: cmake -S . -B build-win -DCMAKE_BUILD_TYPE=Release
       - name: Build

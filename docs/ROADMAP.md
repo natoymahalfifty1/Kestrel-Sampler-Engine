@@ -46,25 +46,26 @@
 - [x] KSE-007c Windows WASAPI/WinMM host foundation and session controller — PR #39 merged.
 - [ ] KSE-007d Windows host CLI, diagnostics and device verification — PR #40 open, Draft and unmerged at last verification. Preserve its defined scope and obtain formal user acceptance before merging. See the Ledger for exact head SHA, CI and physical-verification state.
 
-## Current product workstreams — proposed sequence, not blanket implementation authorization
+## Current product workstreams — accepted sequencing and explicit authorization boundaries
 
 ### Phase 0 — Project continuity and product-vision alignment <complete 2026-12-27>
 - [x] Update the canonical Ledger to the multi-instrument Synthage-like platform vision.
 - [x] Keep README, roadmap, root agent instructions and session handoff synchronized.
 - [x] Review and merge documentation-only PR #41 after successful CI run #199.
 
-### Phase 1 — Full sample-library and instrument inventory
-- [ ] Reconcile the reported 20,074 unique sample references against actual local audio assets.
-- [ ] Inventory actual files, hashes, formats, durations, sample rates, channels, storage size, missing/orphaned references and duplicates.
-- [ ] Build instrument/category/group/articulation/mapping/configuration catalog.
-- [ ] Audit source provenance and usage/distribution rights before packaging or redistribution.
-- [ ] Deliver a completeness report and unresolved-evidence register.
+### Phase 1 — Full sample-library and instrument inventory <complete 2026-12-27>
+- [x] Reconciled `20,074` unique sample references against `20,074` physical `.wav` files (`20.982 GiB`); strict audit returned `0` missing, `0` orphaned, `0` ambiguous references, `0` duplicate basenames, and `0` structurally invalid WAV headers.
+- [x] Inventoried hashes (`115` SHA-256 duplicate pairs), formats (`11,025`/`22,050`/`48,000 Hz`, 16/24-bit PCM, mono/stereo), durations (`148.55` hours), and frames (`6,193,773,522`).
+- [x] Built 12-category / 278-non-empty-group / 38,274-zone catalog (`7,246` cross-group shared samples, `5,736` looped zones).
+- [x] Documented source provenance, `UNKNOWN` Kontakt/KSP fields, and distribution-rights gate (`docs/KSE_PHASE1_SAMPLE_LIBRARY_INVENTORY.md`).
 
-### Phase 2 — Universal instrument model and architecture
-- [ ] Define validated, versioned instrument definitions independent of any one piano.
-- [ ] Define category browser, instrument loading/unloading, presets/state and mixer contracts.
-- [ ] Design bounded-memory sample streaming and cache/resource accounting.
-- [ ] Reconcile existing engine capabilities against the full platform requirements.
+### Phase 2 — Universal instrument model, memory governance and DFD streaming <R4 accepted; production implementation authorized 2026-12-27>
+- [x] Accept Revision R4, including the 492 MiB global memory ceiling and pool caps, one RT audio thread plus one DFD worker, max phase increment 8.0 / 16,384 preload frames, and explicit `UNKNOWN` fields deferred to Phase 3 evidence.
+- [ ] Implement schema v2 manifest types, five-state parameter semantics and schema v1 compatibility.
+- [ ] Implement the shared 492 MiB `GlobalAudioMemoryBudget`, reserve-before-allocation, per-pool accounting, RAII rollback and concurrency tests.
+- [ ] Implement fixed-capacity DFD rings, worker-only file/decode/cache operations, race-safe cancellation/retirement, frame-index continuity, and starvation behavior.
+- [ ] Implement immutable runtime-package publication and off-RT epoch reclamation for instrument switches.
+- [ ] Add offline/streaming parity, memory/performance measurements, cross-compiler tests and CI coverage.
 
 ### Phase 3 — Reusable sampler and Synthage-like processing
 - [ ] Close evidence-backed gaps in envelopes, modulation, filters, group processing, EQ, dynamics, sends, convolution, delay, master processing and instrument-specific behavior.
