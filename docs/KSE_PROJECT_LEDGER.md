@@ -1,7 +1,7 @@
 # Kestrel Sampler Engine — Canonical Project Ledger
 
-**Revision:** 1.2  
-**Updated:** 2026-12-26 (Asia/Manila)  
+**Revision:** 1.3  
+**Updated:** 2026-12-27 (Asia/Manila)  
 **Status:** Active — canonical continuity and decision record  
 **Repository:** `natoymahalfifty1/Kestrel-Sampler-Engine`
 
@@ -9,26 +9,35 @@
 
 ## 1. North-star purpose
 
-Reconstruct the audible behavior and playback quality of the **Synthage CFX Premium piano instrument** in Kestrel, using the original Kontakt instrument configuration, sample mapping, KSP behavior, processing chain, and controlled reference renders as evidence.
+Build a **reusable, Synthage-like multisample virtual-instrument platform and application**. The product is not limited to reconstructing the CFX Premium piano. Users should be able to browse instrument categories, choose an instrument, and play it through a common sampler/DSP engine using the available extracted multisample library.
 
-The goal is not merely to load or play Synthage WAV files. The goal is to reproduce correct note response and the complete audible signal path as closely as evidence and engineering constraints permit.
+The current Synthage evidence export for `Synthage_Test_Extract` reports 356 groups, 38,274 zones, and 20,074 unique sample references overall. This is a strong initial inventory signal, not yet proof that every referenced audio file is present, valid, correctly categorized, fully mapped, or cleared for redistribution. The first library workstream must reconcile the export against the actual local asset collection and preserve source provenance.
 
-### Success criteria
+**CFX Premium is the first deep reference instrument, not the product boundary.** Its Kontakt mapping, KSP behavior, processing chain and controlled renders remain valuable for validating the platform's sound engine. The longer-term target is a broad instrument library with category-based selection and per-instrument configurations.
 
-A parity claim requires evidence for:
-1. Correct key/velocity sample selection across 88 keys and nine velocity layers.
-2. Correct normal, damper, release, sustain and KSP group-gating behavior.
-3. Correct group/zone gain staging and velocity response.
-4. Matching amplifier envelope, release, filter and modulation behavior.
-5. Matching group EQ, bus processing, sends, convolution/reverb, delay and limiting where active in the reference preset.
-6. Correct resampling, stereo handling, polyphony and bounded-memory sample access.
-7. Matched-loudness, matched-condition Kontakt/Kestrel renders and human listening comparisons.
-8. Real-time safety plus measured CPU, latency and underrun evidence.
+The sound-quality target is to get as close to Synthage's sound and behavior as technically and evidentially possible. Do not promise exact replication. DSP can improve perceived balance, dynamics, space and playback quality, but cannot recreate detail or frequency content that is absent from a source recording.
 
-A passing unit test, non-zero render, or successful GUI startup is not proof of sound-quality parity.
+### Product success criteria
+
+1. **Library integrity:** inventory the available sample assets; reconcile files, hashes, formats, sizes, sample references and zone mappings; preserve provenance; verify applicable usage/distribution rights before shipping assets.
+2. **Instrument model:** represent instrument identity, category, articulations, key/velocity zones, sample references, tuning, gain staging, envelopes, modulation and effects in validated, versioned instrument definitions.
+3. **Instrument selection:** provide category-based browsing and reliable instrument loading, with reusable presets/state and a clear separation between UI and real-time audio core.
+4. **Playback engine:** provide accurate multisample selection, expressive velocity response, pitch behavior, sustain/damper/release behavior, stereo playback, resampling and stable polyphony.
+5. **Sound processing:** support reusable per-voice, per-group, bus, send and master processing, including filters, modulation, EQ, dynamics, convolution/reverb, delay and limiting where required by an instrument.
+6. **Large-library operation:** provide bounded-memory disk/sample streaming, efficient loading/unloading, predictable resource accounting and real-time-safe processing.
+7. **Platform/application:** maintain a portable C++ engine with replaceable desktop and mobile audio/MIDI backends and an instrument-browser/mixer application.
+8. **Sound-quality evidence:** use controlled reference renders, matched conditions/loudness, objective analysis and human listening at major integration gates. Automated tests remain required throughout development; a successful build or non-zero render is not proof of sound parity.
+9. **Reusable architecture:** new instruments should be added primarily through data/configuration and assets, not bespoke engine rewrites for each instrument.
+
+### First reference instrument: Synthage CFX Premium
+
+For CFX-specific parity, retain the existing criteria: validate the 88-key, nine-layer mapping; normal/damper and KSP behavior; separate group/zone gain; envelopes and modulation; group/bus/send/master processing; resampling and bounded-memory access; matched Kontakt/Kestrel renders; and real-time performance. Record unknown values as `UNKNOWN` until evidence resolves them.
 
 ## 2. Governance and safeguards
 
+- **Agent startup is mandatory:** read root `AGENTS.md`, this Ledger, and `docs/KSE_SESSION_HANDOFF.md` before any KSE task; verify their claims against the live repository/GitHub state.
+- Treat the Ledger as the authoritative long-term decision record and the Session Handoff as the concise current-session snapshot. Conversation memory and old chat summaries are secondary.
+- A new chat or agent must not assume it has inherited previous conversation context. Use the repository startup protocol and the copyable prompt in `docs/KSE_NEW_SESSION_START_PROMPT.md`.
 - Consult this ledger before proposing or performing KSE work.
 - Keep it current; never rely on conversation memory alone.
 - Design acceptance is not implementation authorization. Technical completion is not formal milestone acceptance.
@@ -211,41 +220,61 @@ Evidence is from Kontakt Edit Mode screenshots and Antigravity forensic report. 
 11. Current dirty/clean Git state of all local worktrees.
 12. Re-verify current PR #40 status before future actions.
 
-## 10. Next plan — ordered gates, not blanket implementation authorization
+## 10. Product-scale plan — revised direction
 
-### Gate A — Corrected physical re-listening
-- User re-tests corrected harness through earphones using the correct velocity mapping and gains.
-- Record note, velocity, normal/damper/sustain conditions and listening observations.
-- Do not call this parity acceptance.
+The prior CFX-only Gate A/B/C/D sequence is superseded as the overall product roadmap. Its evidence requirements remain valid for CFX reference parity, but the next project priority is to establish the complete multisample-instrument platform and library picture before scheduling repeated full listening sessions.
 
-### Gate B — Complete evidence audit
-- Revisit every supplied Kontakt Edit Mode screenshot and transcribe exact visible values.
-- Cross-check mapping JSON, Kontakt API probe, KSP behavior map and Antigravity report.
-- Mark each field with evidence source and confidence; UNKNOWN where unreadable/unavailable.
-- Produce a complete settings inventory and signal-flow diagram.
+### Phase 0 — Project continuity and product-vision alignment
+- Update this Ledger, README, roadmap and agent startup/handoff documents.
+- Keep PR #41 as the documentation vehicle until the revised documents are reviewed and verified.
+- Preserve PR #40 and its existing KSE-007d scope; do not silently expand or merge it as part of this product-vision change.
 
-### Gate C — Controlled reference renders
-- Produce identical note/velocity/event renders from Kontakt and Kestrel.
-- Isolate dry sample path, group EQ/filter, envelopes, bus FX, sends, convolution, delay and limiter.
-- Match sample selection, gain, output sample rate, channel format and loudness.
-- Use objective metrics and human listening separately.
+### Phase 1 — Complete sample-library and instrument inventory
+- Reconcile the mapping exports (currently reporting 20,074 unique sample references overall) against the actual available local sample assets.
+- Report actual file counts, missing/orphaned references, duplicate content by hash, formats, sample rates, channel counts, bit depths, durations, total storage, and integrity/hash coverage.
+- Build a catalog of instrument names, categories, groups, articulations, key/velocity coverage and configuration evidence.
+- Identify missing mappings, incomplete instruments, unknown metadata and dependencies on Kontakt/KSP/NCW assets.
+- Preserve original assets and provenance. Establish usage and distribution rights before packaging or redistributing any source assets.
+- Deliver an evidence-backed library inventory and prioritized completeness report.
 
-### Gate D — Finalize parity specification and implementation sequence
-- Update the parity matrix based on source inspection and reference renders.
-- Prioritize missing behavior by measured audible impact.
-- Write a design plan for each implementation phase.
-- Obtain explicit user authorization before implementation beyond already authorized scopes.
-- Each phase requires tests, performance/RT-safety evidence and A/B renders.
+### Phase 2 — Universal instrument model and platform architecture
+- Define a versioned, validated, reusable instrument-definition format for categories, instruments, articulations, zones, sample references, tuning, gain, envelopes, modulation, group processing, sends and routing.
+- Define a category-based instrument browser contract and loading/unloading lifecycle.
+- Design bounded-memory sample streaming and cache/resource policies for the full library.
+- Map existing KSE-001 through KSE-007 work onto the platform architecture; reuse accepted code and avoid duplicate subsystems.
+- Produce a consolidated architecture/gap review before authorizing implementation work.
 
-**Current immediate next action:** Complete Gate A using the corrected fixture, then Gate B screenshot/settings audit. Do not start a new DSP feature merely because it exists in the parity gap list.
+### Phase 3 — Complete reusable sampler and Synthage-like processing capabilities
+- Close measured gaps in per-voice envelopes/modulation, filter behavior, group processing, EQ, dynamics, sends, convolution/reverb, stereo delay, master processing and instrument-specific event behavior.
+- Separate common engine capabilities from per-instrument configuration and special behavior.
+- Keep implementation reviewable in phases, with tests, performance evidence and explicit implementation authorization for newly scoped work.
+
+### Phase 4 — Library and application integration
+- Integrate the catalog, category browser, instrument selection, loading, presets/state and mixer with the reusable engine.
+- Validate representative instruments from different categories, not only CFX.
+- Keep UI/application code separated from the real-time audio core.
+
+### Phase 5 — Consolidated quality and parity evaluation
+- Run broad mapping, velocity, articulation, sample-streaming, DSP, routing, stability, CPU, memory and latency tests.
+- Produce controlled reference renders for selected representative instruments, including the CFX Premium reference.
+- Schedule comprehensive human listening at major integration gates rather than after every small implementation task.
+- Use results to prioritize the next correction cycle; do not claim exact Synthage parity without evidence.
+
+### Continuous engineering checks (all phases)
+- Run relevant unit, integration, regression, cross-compiler and CI tests during implementation.
+- Keep automated verification separate from physical-device verification and human listening.
+- A failed automated check blocks the affected change; a passing automated check does not establish sound-quality parity.
+
+**Current immediate next action:** finish and verify Phase 0 documentation continuity updates on PR #41. Then begin Phase 1 sample-library/instrument inventory. Do not start another full listening cycle as the immediate next task, and do not treat this roadmap update as blanket authorization for new DSP implementation.
 
 ## 11. Current overall project assessment
 
-- **Sampler/DSP core:** mature foundation; KSE-001 through KSE-006 implementation work is substantially complete, including offline rendering and advanced DSP modules.
-- **Live Windows host:** in progress at KSE-007d; 007a–007c are merged. PR #40 remains Draft and unmerged.
-- **Synthage CFX Premium parity:** not near completion. The current corrected physical harness fixture still covers only a small MIDI-60 test subset; full 88-key/9-layer playback, exact KSP/damper behavior, amplifier and modulation parity, and the full effects/sends chain have not been demonstrated. Live convolution is disabled in the KSE-007 path; delay and master limiter parity remain gaps; full-bank DFD streaming is missing.
-- **Product UI and Android backend:** KSE-008 and KSE-009 remain future roadmap phases, not completed deliverables.
-- Therefore, engineering foundation is strong, but end-to-end product completion and the primary audible Synthage parity goal remain materially unfinished.
+- **Portable sampler/DSP foundation:** mature and substantially advanced through KSE-001–KSE-006, including offline rendering, resampling, voice processing, filters, group/bus routing, EQ, dynamics, auxiliary sends and offline convolution.
+- **Live Windows host:** KSE-007a–007c are recorded as merged; KSE-007d remains in progress in PR #40, open/draft/unmerged at the last live GitHub check. Do not merge before its own verification and formal milestone acceptance.
+- **Synthage CFX Premium reference parity:** materially unfinished. Full mapping and configuration evidence is incomplete; corrected test fixture covers only a small MIDI-60 subset; exact KSP/damper behavior, amplifier/modulation parity, full effects/sends behavior and controlled A/B evidence remain gaps.
+- **Full multisample library:** the current export reports 20,074 unique sample references across the extracted instrument structure, but actual file reconciliation, instrument/category cataloguing, complete mapping/configuration audit and rights review remain required.
+- **Product UI and mobile backends:** category-based instrument browser/mixer and Android backend remain future product work. The revised product goal requires the UI to browse a multi-instrument library rather than a CFX-only preset.
+- **Overall conclusion:** Kestrel has a strong audio-engine foundation, but the reusable Synthage-like instrument platform, complete library integration and close sound-quality target remain materially unfinished. Do not assign an arbitrary completion percentage without an explicit weighted metric.
 
 ## 12. Repository documentation reconciliation backlog
 
@@ -253,7 +282,15 @@ Evidence is from Kontakt Edit Mode screenshots and Antigravity forensic report. 
 - Update stale README.md current-status language that still describes KSE-001 as in progress.
 - Keep this Ledger canonical; after reconciliation, the roadmap should be a navigational summary rather than a competing source of truth.
 
-## 13. Ledger update protocol
+## 13. Agent continuity protocol
+
+- At session start, read `AGENTS.md`, `docs/KSE_PROJECT_LEDGER.md`, and `docs/KSE_SESSION_HANDOFF.md`; then inspect the actual repository state, branches, PRs, CI and relevant worktrees.
+- State the product objective, verified current state, unresolved blockers and next authorized task before making changes.
+- Do not assume a new chat has inherited prior context. If the handoff is stale or conflicts with GitHub, verify and update it before proceeding.
+- At task end, update the Ledger for durable decisions/evidence and update the Session Handoff for the latest operational state. Keep the copyable startup prompt aligned.
+- Keep the root `AGENTS.md` short and stable; put evolving project facts in the Ledger and Handoff.
+
+## 14. Ledger update protocol
 
 Every meaningful KSE task must end with a ledger update containing:
 - Revision and date.
