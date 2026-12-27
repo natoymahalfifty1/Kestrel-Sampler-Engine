@@ -75,6 +75,7 @@ endif()
 
 if(KESTREL_BUILD_TESTS)
     enable_testing()
+    find_package(Threads REQUIRED)
 
     add_executable(kestrel_core_tests
         tests/audio_buffer_tests.cpp
@@ -446,7 +447,7 @@ if(KESTREL_BUILD_TESTS)
     add_executable(kestrel_global_audio_memory_budget_tests
         tests/global_audio_memory_budget_tests.cpp
     )
-    target_link_libraries(kestrel_global_audio_memory_budget_tests PRIVATE kestrel_core)
+    target_link_libraries(kestrel_global_audio_memory_budget_tests PRIVATE kestrel_core Threads::Threads)
     target_compile_features(kestrel_global_audio_memory_budget_tests PRIVATE cxx_std_20)
     if(MSVC)
         target_compile_options(kestrel_global_audio_memory_budget_tests PRIVATE /W4 /WX /permissive-)

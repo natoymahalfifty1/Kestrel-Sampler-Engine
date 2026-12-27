@@ -172,6 +172,27 @@ void test_raii_guard_move_and_partial_rollback() {
         require(guard.total_reserved_bytes() == 0U, "Guard must roll back all prior reservations");
         require(budget.total_reserved_bytes() == 0U, "Budget must return to 0 on partial rollback");
     }
+
+    // 4. Move-based ownership transfer into an owning runtime-package object.
+    {
+        struct OwningRuntimePackage final {
+            kestrel::BudgetReservationGuard reservation;
+        };
+
+        auto make_package = [&budget]() -> OwningRuntimePackage {
+            kestrel::BudgetReservationGuard guard(budget);
+            require(guard.try_reserve(kestrel::AudioMemoryPool::SampleRamAndPreload, 8192U), "Pkg preload");
+            require(guard.try_reserve(kestrel::AudioMemoryPool::MetadataAndSelector, 1024U), "Pkg meta");
+            return OwningRuntimePackage{std::move(guard)};
+        };
+
+        {
+            OwningRuntimePackage pkg = make_package();
+            require(pkg.reservation.total_reserved_bytes() == 9216U, "Owning package holds 9216 bytes");
+            require(budget.total_reserved_bytes() == 9216U, "Budget retains 9216 bytes while package lives");
+        }
+        require(budget.total_reserved_bytes() == 0U, "Budget returns to 0 when owning package is destroyed");
+    }
 }
 
 void test_concurrent_sample_ram_reservations() {

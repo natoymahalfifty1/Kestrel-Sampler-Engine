@@ -29,6 +29,10 @@ static_assert(
     kSingleInstrumentPreloadMaxBytes <= kSampleRamAndPreloadCapBytes,
     "Single-instrument preload limit must not exceed SampleRamAndPreload pool cap");
 
+static_assert(
+    std::atomic<std::size_t>::is_always_lock_free,
+    "GlobalAudioMemoryBudget requires std::atomic<std::size_t> to be always lock-free");
+
 enum class AudioMemoryPool : std::uint8_t {
     SampleRamAndPreload = 0,
     StreamRing = 1,
@@ -106,6 +110,9 @@ private:
 /// - A single guard instance is owned and mutated by one thread at a time
 ///   (e.g., an off-RT loader thread) while the underlying `GlobalAudioMemoryBudget`
 ///   supports concurrent reservations from multiple threads.
+/// - Transfer ownership by moving the `BudgetReservationGuard` into the owning
+///   runtime-package object; callers must not manually call
+///   `GlobalAudioMemoryBudget::release()` for bytes owned by a guard.
 /// - The referenced `GlobalAudioMemoryBudget` must strictly outlive every guard
 ///   that holds reservations against it.
 class BudgetReservationGuard final {
@@ -144,13 +151,6 @@ public:
 
     /// Releases all reservations currently held by this guard.
     void release_all() noexcept;
-
-    /// Transfers conceptual ownership out of this guard without releasing
-    /// reservations from `GlobalAudioMemoryBudget`.
-    void dismiss() noexcept {
-        reserved_.fill(0U);
-        budget_ = nullptr;
-    }
 
     [[nodiscard]] std::size_t reserved_bytes(AudioMemoryPool pool) const noexcept;
     [[nodiscard]] std::size_t total_reserved_bytes() const noexcept;

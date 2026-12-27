@@ -1,6 +1,6 @@
 # Kestrel Sampler Engine — Canonical Project Ledger
 
-**Revision:** 2.1
+**Revision:** 2.2
 **Updated:** 2026-12-27 (Asia/Manila)  
 **Status:** Active — canonical continuity and decision record  
 **Repository:** `natoymahalfifty1/Kestrel-Sampler-Engine`
@@ -243,7 +243,7 @@ The prior CFX-only Gate A/B/C/D sequence is superseded as the overall product ro
 ### Phase 2 — Universal instrument model, memory governance and disk-streaming engine <R4 accepted; production implementation authorized 2026-12-27>
 - [x] Formally accepted all four R4 decisions: 492 MiB global hard cap and five pool caps; one RT audio thread plus one DFD worker; maximum phase increment 8.0 with 16,384 default preload frames; explicit `UNKNOWN` states retained with unresolved Kontakt/KSP behavior deferred to Phase 3.
 - [ ] Implement schema v2 manifest types/parser/validation and explicit `Configured`, `Disabled`, `Absent`, `Unsupported`, and `Unknown` states while preserving schema v1 compatibility.
-- [x] Implement the shared `GlobalAudioMemoryBudget` (`include/kestrel/global_audio_memory_budget.hpp`, `src/global_audio_memory_budget.cpp`, `tests/global_audio_memory_budget_tests.cpp` — 2A-001), reserve-before-allocation behavior, five-pool 492 MiB accounting, `BudgetReservationGuard` RAII rollback, and concurrency/boundary tests (MSVC 31/31, GCC 30/30, Clang 30/30). *Note: `SampleBank` integration, schema v2, and DFD streaming implementation remain pending.*
+- [x] Implement the shared `GlobalAudioMemoryBudget` (`include/kestrel/global_audio_memory_budget.hpp`, `src/global_audio_memory_budget.cpp`, `tests/global_audio_memory_budget_tests.cpp` — 2A-001; implemented, **pending formal user acceptance**), reserve-before-allocation behavior, five-pool 492 MiB accounting, `BudgetReservationGuard` RAII rollback (with `dismiss()` removed and `std::atomic<std::size_t>::is_always_lock_free` asserted), and concurrency/boundary tests (PR #43 Draft, CI run #234 passed on `88c6bdbbdc19c2cb85316e74cbb96b176a52ba86`, plus review-correction pass). *Note: `2A-002 SampleBank` memory-budget integration, schema v2, and DFD streaming implementation remain pending.*
 - [ ] Implement fixed-capacity DFD rings, worker-only file/decode/cache operations, cancellation/retirement handshake, exact preload-to-stream/loop frame continuity and bounded starvation behavior.
 - [ ] Implement immutable runtime-package publication and off-RT epoch reclamation for consecutive instrument switches.
 - [ ] Add deterministic offline/streaming reference-parity tests, memory and performance measurements, and cross-compiler/CI coverage.
@@ -269,7 +269,7 @@ The prior CFX-only Gate A/B/C/D sequence is superseded as the overall product ro
 - Keep automated verification separate from physical-device verification and human listening.
 - A failed automated check blocks the affected change; a passing automated check does not establish sound-quality parity.
 
-**Current immediate next action:** implement Phase 2a memory-budget foundation on `feature/kse-phase2-production-implementation`. Add fixed five-pool caps whose binary-MiB sum is exactly 492 MiB, atomic check-and-reserve/release with overflow/underflow protection, and a move-only RAII multi-pool reservation guard. Add deterministic boundary, rollback, move-lifetime and concurrent-reservation tests; wire a standalone CTest target. Do not yet modify SampleBank or DFD consumers in this foundation-only slice. Then run the full existing regression suite and CI. PR #40 (`KSE-007d`) remains separate and unchanged; its acceptance gate is independent.
+**Current immediate next action:** complete PR #43 review/CI verification for **2A-001** (`GlobalAudioMemoryBudget` foundation — implemented, pending formal user acceptance) and prepare **2A-002 (`SampleBank` memory-budget integration)**. Schema v2 and DFD streaming remain pending. PR #40 (`KSE-007d`) remains separate and unchanged; its acceptance gate is independent.
 
 ## 11. Current overall project assessment
 
