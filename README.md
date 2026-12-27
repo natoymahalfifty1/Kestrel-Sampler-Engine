@@ -35,7 +35,7 @@ The target is to approach Synthage's sound and behavior as closely as controlled
 
 - The portable sampler/DSP foundation through KSE-006 is substantially advanced.
 - KSE-007a, 007b and 007c are recorded as merged; KSE-007d is still open in Draft PR #40 and must retain its separate acceptance gate.
-- The canonical Project Ledger Revision 1.3 and agent/session continuity documents were merged into `main` via PR #41 on 2026-12-27 (CI run #199 passed).
+- The canonical Project Ledger Revision 1.4 and agent/session continuity documents were merged into `main` via PR #41 on 2026-12-27 (CI run #199 passed).
 - The next product task after documentation alignment is a full sample-library and instrument inventory, followed by universal instrument-model and architecture work.
 
 ## Project continuity for every agent
