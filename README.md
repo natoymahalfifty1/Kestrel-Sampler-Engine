@@ -1,52 +1,50 @@
 # Kestrel Sampler Engine
 
-A new, independent, multisample instrument application and portable C++ sampler engine.
+Kestrel is an independent, reusable **multisample virtual-instrument platform and application** built around a portable C++ sampler and DSP engine. Its product direction is Synthage-like: users browse instrument categories, choose an instrument, and play it through a shared engine with per-instrument sample mappings, articulations, modulation, effects and routing.
 
-Kestrel is being designed from first principles. The first development target is a deterministic desktop/offline engine so sample mapping and sound quality can be verified before a full live application UI is built.
+The application is not limited to the CFX Premium piano. The extracted Synthage library is the intended initial instrument source collection, subject to complete asset reconciliation, provenance review and confirmation of applicable usage/distribution rights. The current Kontakt mapping export reports 20,074 unique sample references overall; the actual on-disk asset set and each instrument's completeness still need to be verified.
 
-## Project goals
+## Product goals
 
-- Load multisampled WAV instruments through a documented instrument manifest.
-- Map notes and velocity layers accurately, including separate release/damper samples.
-- Provide stable polyphonic playback, sustain/damper behavior, pitch tracking and release envelopes.
+- Provide category-based browsing and selection across a multi-instrument sample library.
+- Represent instruments through versioned manifests/configuration: zones, key and velocity ranges, articulations, tuning, gain, envelopes, modulation and processing.
+- Provide stable polyphonic playback, velocity response, pitch behavior, sustain/damper/release behavior and stereo handling.
 - Stream large sample libraries from disk with bounded memory use.
-- Provide a portable C++ engine with replaceable Windows, Android and later iOS audio/MIDI backends.
-- Implement an explicit group → bus → instrument → master signal path.
-- Support an offline renderer so every DSP or mapping change can be compared reproducibly.
-- Build an instrument browser and mixer only after the audio core is reliable.
+- Provide reusable per-voice, per-group, bus, send and master processing, including filtering, EQ, dynamics, convolution/reverb, delay and limiting as required by each instrument.
+- Maintain an explicit group → bus → instrument → master signal path.
+- Keep a portable C++ audio core with replaceable desktop and mobile audio/MIDI backends.
+- Provide reproducible offline rendering and controlled reference comparisons.
+- Add an instrument browser, mixer and application integration without coupling UI code to the real-time core.
 
-## Important sound-quality constraint
+## Sound-quality target and constraints
 
-The inspected Synthage CFX Premium source WAVs are stereo 16-bit PCM at 11,025 Hz, with nine velocity layers across 88 mapped notes. This is useful source material, but its 5,512.5 Hz Nyquist limit means higher-frequency harmonics are not present in those files. Resampling can change playback rate; it cannot restore information that was never recorded. Kestrel will focus first on correct zone selection, velocity response, playback, envelopes, interpolation, stereo handling and well-tested DSP. We will not promise exact Kontakt parity before controlled listening and measurements prove it.
+The first deep reference instrument is Synthage CFX Premium. Its inspected source samples include stereo 16-bit PCM at 11,025 Hz and nine velocity layers across 88 keys. A low sample rate limits recorded high-frequency content; resampling changes playback rate but cannot restore information absent from the recording. DSP can improve perceived balance, dynamics, transients, spatial character and playback quality, but cannot recreate every missing detail.
 
-## Repository rules
+The target is to approach Synthage's sound and behavior as closely as controlled evidence and engineering constraints allow. Do not claim exact parity without matching-condition reference renders, objective analysis and appropriate listening evidence.
 
-- Keep this repository independent of the Inpraise APK project.
-- Do not commit Synthage WAV/NCW files, NKI files, extracted sample archives, proprietary Kontakt binaries, or the full third-party KSP script.
-- Commit our independently written analysis, schemas, code, tests and implementation notes.
-- Preserve source-file provenance and hashes locally; do not publish copyrighted library assets.
-- Never claim a sound-quality milestone passed without a rendered comparison and listening test.
+## Repository and asset rules
 
-## Current status
+- Keep this repository independent of the Inpraise APK reconstruction project.
+- Keep original Synthage NKI, WAV/NCW files, extracted sample archives, proprietary Kontakt binaries and third-party KSP source out of Git.
+- Commit independently written analysis, schemas, code, tests and implementation notes.
+- Preserve sample provenance and hashes locally.
+- Verify usage and distribution rights before packaging or redistributing extracted sample assets.
+- Never claim a sound-quality milestone passed without relevant rendered comparisons and listening evidence.
 
-**KSE-001 — Portable Core Foundation** is in progress. The initial commit establishes the C++ build/test baseline and the technical reference architecture.
+## Current direction (2026-12-27)
 
-See:
-- [Architecture](docs/ARCHITECTURE.md)
-- [Forensic findings](docs/FORENSIC_FINDINGS.md)
-- [Engine requirements](docs/ENGINE_REQUIREMENTS.md)
-- [Roadmap](docs/ROADMAP.md)
-- [Test plan](docs/TEST_PLAN.md)
-- [KSP behavior map](docs/KSP_BEHAVIOR_MAP.md)
+- The portable sampler/DSP foundation through KSE-006 is substantially advanced.
+- KSE-007a, 007b and 007c are recorded as merged; KSE-007d is still open in Draft PR #40 and must retain its separate acceptance gate.
+- The canonical Project Ledger is being revised on PR #41 to reflect the multi-instrument product vision and permanent agent/session continuity process.
+- The next product task after documentation alignment is a full sample-library and instrument inventory, followed by universal instrument-model and architecture work.
 
-## Build
+## Project continuity for every agent
 
-Requirements: CMake 3.20+ and a C++20 compiler.
+Before any KSE task, read:
+1. `AGENTS.md`
+2. `docs/KSE_PROJECT_LEDGER.md`
+3. `docs/KSE_SESSION_HANDOFF.md`
 
-```powershell
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --config Release
-ctest --test-dir build -C Release --output-on-failure
-```
+The Ledger is the durable decision/evidence record. The Session Handoff is the current operational snapshot. Verify live GitHub state before acting; do not rely on old chat context alone.
 
-The first target is intentionally small and dependency-free. Audio device, UI and platform integration are separate milestones.
+See [Project Ledger](docs/KSE_PROJECT_LEDGER.md), [Session Handoff](docs/KSE_SESSION_HANDOFF.md), and [Roadmap](docs/ROADMAP.md).
