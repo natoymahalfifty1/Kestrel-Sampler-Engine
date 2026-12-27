@@ -1,6 +1,6 @@
 # Kestrel Sampler Engine — Canonical Project Ledger
 
-**Revision:** 1.9  
+**Revision:** 2.4
 **Updated:** 2026-12-27 (Asia/Manila)  
 **Status:** Active — canonical continuity and decision record  
 **Repository:** `natoymahalfifty1/Kestrel-Sampler-Engine`
@@ -111,11 +111,12 @@ Strict format policy: preserve exact 48 kHz requirement. Do not silently enable 
 
 ### Current live GitHub snapshot (verified 2026-12-27)
 - PR #40 KSE-007d remains OPEN and DRAFT on its separate branch; do not merge until its remaining physical verification and formal user acceptance.
-- PR #42 (`docs/kse-phase1-closeout-phase2-design`): OPEN, Draft, unmerged while the acceptance record is synchronized — Phase 1 inventory closeout + reproducible audit scripts/tests + accepted Phase 2 R4 design. The corrected full-library audit is recorded in `docs/KSE_PHASE1_SAMPLE_LIBRARY_INVENTORY.md` §8. The final pre-acceptance documentation-sync head `7dd69be5243e82d9745a4aeab0dd139724e3f847` passed Kestrel CI run `52090025876`: Windows and Ubuntu jobs succeeded; both PowerShell contract suites, both platform builds/tests and audio artifact generation completed successfully. This PR contains documentation/audit tooling only; Phase 2 production code will be developed on a separate implementation branch/PR. Recheck the post-acceptance head and merge state in GitHub.
-- PR #41 `docs: define KSE product vision and agent continuity` was merged on 2026-12-27 after its documentation-only diff was reviewed and Kestrel CI run #199 succeeded. Squash merge commit: `f3f53b2c6e94e684a772a14655c3a74b2db60b8e`. PR #42 base / `origin/main` head at R4 preparation: `ae89e9deae8907733e7b32528713cd68bde7fc6f`; always re-query the live PR branch head, ahead/behind count and CI for the exact current commit.
+- PR #43 (`feature/kse-phase2-production-implementation`): **OPEN, DRAFT, UNMERGED, mergeable**, `6` ahead / `0` behind `main` (`105f778725c9db14657423168cec51fc13f07f07`), HEAD `29848e5d539405fc34040c9188592db84ebf6f61`. Latest exact-head CI run #237 (`52109066501`) passed on Windows and Linux (`build-and-test` & `windows-build-and-test` success). Verification history: `8372436d2a8fcd71a25d954cd8e839d05cfabca3` (production code + local MSVC 31/31, GCC 30/30, Clang 30/30, header checks, `git diff --check`; CI #235 `52105374727`), `0e4928bc79da97c4bf970ca085c00e073fde8ae5` (documentation synchronization; CI #236 `52107383165`), `29848e5d539405fc34040c9188592db84ebf6f61` (Ledger/Handoff correction; CI #237 `52109066501`). **2A-001** is implemented, pending formal user acceptance; 256 MiB per-instrument preload enforcement remains part of **2A-002 `SampleBank` integration**.
+- PR #42 (`docs/kse-phase1-closeout-phase2-design`) was marked ready and squash-merged on 2026-12-27 as `105f778725c9db14657423168cec51fc13f07f07`. Final pre-acceptance documentation-sync CI run `52090025876` and final acceptance-record CI run `52091130486` both passed Windows and Ubuntu.
+- PR #41 `docs: define KSE product vision and agent continuity` was merged on 2026-12-27 after Kestrel CI run #199 succeeded. Squash merge commit: `f3f53b2c6e94e684a772a14655c3a74b2db60b8e`. Always re-query the live PR branch head, ahead/behind count and CI for the exact current commit.
 - PR #41 merged six files: `AGENTS.md`, `README.md`, `docs/KSE_NEW_SESSION_START_PROMPT.md`, `docs/KSE_PROJECT_LEDGER.md`, `docs/KSE_SESSION_HANDOFF.md`, and `docs/ROADMAP.md`.
 - Confirmed merged history includes PR #21 (KSE-005 IMP-011), #26 (DSP-004), #28 (DSP-005a), #29 (DSP-005b), #36 (DSP-007e), and #37–#39 (KSE-007a–c). Re-query GitHub before relying on this snapshot.
-- Phase 0 product-vision alignment and Phase 1 sample-library inventory are complete. Phase 2 R4 design was formally accepted and production implementation authorized on 2026-12-27; implementation proceeds in small, reviewable production-code increments on a separate feature branch/PR.
+- Phase 0 product-vision alignment and Phase 1 sample-library inventory are complete. Phase 2 R4 design was formally accepted and production implementation authorized on 2026-12-27. Active implementation branch: `feature/kse-phase2-production-implementation`, based on `main` / `105f778725c9db14657423168cec51fc13f07f07`. **2A-001** (`GlobalAudioMemoryBudget` foundation) is implemented on PR #43 (pending formal user acceptance); **2A-002** (`SampleBank` integration & 256 MiB per-instrument preload enforcement), schema v2, and DFD streaming remain pending.
 
 ## 6. Synthage evidence set
 
@@ -243,7 +244,7 @@ The prior CFX-only Gate A/B/C/D sequence is superseded as the overall product ro
 ### Phase 2 — Universal instrument model, memory governance and disk-streaming engine <R4 accepted; production implementation authorized 2026-12-27>
 - [x] Formally accepted all four R4 decisions: 492 MiB global hard cap and five pool caps; one RT audio thread plus one DFD worker; maximum phase increment 8.0 with 16,384 default preload frames; explicit `UNKNOWN` states retained with unresolved Kontakt/KSP behavior deferred to Phase 3.
 - [ ] Implement schema v2 manifest types/parser/validation and explicit `Configured`, `Disabled`, `Absent`, `Unsupported`, and `Unknown` states while preserving schema v1 compatibility.
-- [ ] Implement the shared `GlobalAudioMemoryBudget`, reserve-before-allocation behavior, per-pool accounting, RAII rollback and concurrent-load tests.
+- [x] Implement the shared `GlobalAudioMemoryBudget` (`include/kestrel/global_audio_memory_budget.hpp`, `src/global_audio_memory_budget.cpp`, `tests/global_audio_memory_budget_tests.cpp` — **2A-001**; implemented, **pending formal user acceptance**), reserve-before-allocation behavior, five-pool 492 MiB accounting, `BudgetReservationGuard` RAII rollback (with `dismiss()` removed, `Threads::Threads` test linkage, and `std::atomic<std::size_t>::is_always_lock_free` asserted), and concurrency/boundary tests. Verification history: production code (`8372436d2a8fcd71a25d954cd8e839d05cfabca3`: CI #235 `52105374727`, local MSVC 31/31, GCC 30/30, Clang 30/30, header self-containment, clean `git diff --check`); documentation sync (`0e4928bc79da97c4bf970ca085c00e073fde8ae5`: CI #236 `52107383165`); Ledger/Handoff correction (`29848e5d539405fc34040c9188592db84ebf6f61`: CI #237 `52109066501` on Windows & Linux). *Note: 256 MiB per-instrument preload enforcement remains part of pending **2A-002 `SampleBank` integration**; schema v2 and DFD streaming also remain pending.*
 - [ ] Implement fixed-capacity DFD rings, worker-only file/decode/cache operations, cancellation/retirement handshake, exact preload-to-stream/loop frame continuity and bounded starvation behavior.
 - [ ] Implement immutable runtime-package publication and off-RT epoch reclamation for consecutive instrument switches.
 - [ ] Add deterministic offline/streaming reference-parity tests, memory and performance measurements, and cross-compiler/CI coverage.
@@ -269,7 +270,7 @@ The prior CFX-only Gate A/B/C/D sequence is superseded as the overall product ro
 - Keep automated verification separate from physical-device verification and human listening.
 - A failed automated check blocks the affected change; a passing automated check does not establish sound-quality parity.
 
-**Current immediate next action:** merge the accepted and CI-green Phase 1/R4 design baseline PR #42 after synchronizing the acceptance record, then begin the first Phase 2 production-code increment on a separate feature branch. Start with the schema/memory-budget foundation, preserve schema v1 behavior, add deterministic unit tests, and verify reserve-before-allocation and complete rollback. PR #40 (`KSE-007d`) remains separate and unchanged; its acceptance gate is independent.
+**Current immediate next action:** complete PR #43 review/CI verification for **2A-001** (`GlobalAudioMemoryBudget` foundation — implemented, pending formal user acceptance) and prepare **2A-002 (`SampleBank` memory-budget integration)**. Schema v2 and DFD streaming remain pending. PR #40 (`KSE-007d`) remains separate and unchanged; its acceptance gate is independent.
 
 ## 11. Current overall project assessment
 
