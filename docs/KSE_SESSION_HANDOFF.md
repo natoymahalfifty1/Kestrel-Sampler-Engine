@@ -23,7 +23,7 @@ The Kontakt mapping export for `Synthage_Test_Extract` reports 356 groups, 38,27
 - Repository: `natoymahalfifty1/Kestrel-Sampler-Engine`; default branch: `main`.
 - PR #40: KSE-007d Windows host/diagnostics; OPEN, Draft, unmerged at the last live check. Do not merge before its own verification and formal user acceptance.
 - PR #41 `docs: define KSE product vision and agent continuity` was merged on 2026-12-27 after successful CI run #199. Squash merge commit: `f3f53b2c6e94e684a772a14655c3a74b2db60b8e`. All six documentation files are now on `main` (current `origin/main` head: `ae89e9deae8907733e7b32528713cd68bde7fc6f`).
-- PR #42 (`docs/kse-phase1-closeout-phase2-design`): Phase 1 inventory closeout + Phase 2 Design Plan (Revision R1); OPEN, Draft, unmerged pending design review.
+- PR #42 (`docs/kse-phase1-closeout-phase2-design`): Phase 1 inventory closeout + reproducible audit scripts/tests + Phase 2 Design Plan (Revision R2); OPEN, Draft, unmerged pending design review.
 - KSE-007a/#37, KSE-007b/#38 and KSE-007c/#39 are recorded as merged. Verify latest GitHub state before relying on this snapshot.
 
 ## Existing technical context
@@ -40,7 +40,7 @@ The Kontakt mapping export for `Synthage_Test_Extract` reports 356 groups, 38,27
 
 - Independently verified `D:\Synthage WAV Test\Synthage_Mapping_Export.json` (`356` groups, `278` non-empty, `38,274` zones, `20,074` unique references) against `D:\Synthage WAV Test\Synthage_Test_Extract Samples` (`20,074` `.wav` files, `20.982 GiB`, `148.55` hours, `0` missing, `0` orphaned, `0` invalid headers, `115` SHA-256 duplicate pairs / `50.36 MiB`).
 - Full report: `docs/KSE_PHASE1_SAMPLE_LIBRARY_INVENTORY.md`.
-- **Next proposed phase (DESIGN ONLY):** **KSE Phase 2 — DFD Streaming & Universal Multi-Instrument Manifest Architecture** (`docs/KSE_PHASE2_DFD_AND_UNIVERSAL_MANIFEST_DESIGN_PLAN.md`), pending formal design review and acceptance. **No implementation is authorized.** PR #40 (`KSE-007d`) remains open/draft/unmerged and separate.
+- **Next proposed phase (DESIGN ONLY):** **KSE Phase 2 — DFD Streaming & Universal Multi-Instrument Manifest Architecture (Revision R2)** (`docs/KSE_PHASE2_DFD_AND_UNIVERSAL_MANIFEST_DESIGN_PLAN.md`), pending formal design review and acceptance. **No implementation is authorized.** PR #40 (`KSE-007d`) remains open/draft/unmerged and separate.
 
 ## Workflow rules
 

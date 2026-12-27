@@ -1,12 +1,12 @@
-# KSE Phase 2 — DFD Streaming & Universal Multi-Instrument Manifest Architecture (DESIGN ONLY — Revision R1)
+# KSE Phase 2 — DFD Streaming & Universal Multi-Instrument Manifest Architecture (DESIGN ONLY — Revision R2)
 
-**Revision:** R1 (addresses all 11 PR #42 design-review findings)  
+**Revision:** R2 (hardens DFD slot ownership, atomic memory reservation, epoch reclamation, prefetch/loop contracts, and synthetic test matrix)  
 **Status:** Proposed Design (No Implementation Authorized)  
 **Date:** 2026-12-27  
 **Baseline:** `origin/main` @ `ae89e9deae8907733e7b32528713cd68bde7fc6f`  
 **Input Evidence:** `docs/KSE_PHASE1_SAMPLE_LIBRARY_INVENTORY.md`, `tools/phase1_audit/phase1_aggregate_summary.json`
 
-> **Scope Notice:** This is a **DESIGN-ONLY** specification. No C++ headers, source files, DSP code, or DFD streaming implementations are authorized until the user reviews and formally accepts Revision R1 and resolves the open decisions in Section 12. Unknown Kontakt/KSP parameters remain explicitly marked `UNKNOWN`.
+> **Scope Notice:** This is a **DESIGN-ONLY** specification. No C++ headers, source files, DSP code, or DFD streaming implementations are authorized until the user reviews and formally accepts Revision R2 and resolves the open decisions in Section 12. Unknown Kontakt/KSP parameters remain explicitly marked `UNKNOWN`.
 
 ---
 
@@ -21,35 +21,37 @@
 
 ---
 
-## 2. Global Memory-Budget Admission Policy (Concern 1)
+## 2. Global Atomic Memory Reservation & Accounting Model
 
-All engine audio-memory allocations share **one unified `GlobalAudioMemoryBudget`** (no independent per-subsystem budgets that sum silently above RAM limits):
+All engine audio-memory allocations share **one unified `GlobalAudioMemoryBudget`** enforced at runtime via atomic compare-exchange (`try_reserve(pool, bytes)` / `release(pool, bytes)`), guaranteeing the `492 MiB` hard ceiling can never be exceeded even under concurrent loads:
 
-| Budget Pool | Default Hard Cap | Ownership |
+| Budget Pool | Hard Cap | Ownership & Enforcement |
 |---|---|---|
-| `sample_ram_and_preload_bytes` | `256 MiB` | Shared across v1 `SampleBank` full-RAM instruments AND v2 DFD `PreloadBuffer`s |
-| `stream_ring_bytes` | `16 MiB` | Fixed preallocated `kMaxDfdStreamSlots = 64` SPSC ring buffers (stereo Float32 planar) |
+| `sample_ram_and_preload_bytes` | `256 MiB` | Shared across v1 `SampleBank` full-RAM allocations AND v2 `PreloadBuffer`s |
+| `stream_ring_bytes` | `16 MiB` | Fixed preallocated `64` DFD stream slots (`32,768` frames * `2ch` * `4 B` = `256 KiB`/slot) |
 | `worker_page_cache_bytes` | `64 MiB` | Worker-thread-only decoded chunk LRU cache |
 | `decoder_scratch_bytes` | `4 MiB` | Worker-thread-only I/O & PCM-to-Float32 scratch |
 | `metadata_and_selector_bytes` | `24 MiB` | `BoundedZoneSelector` / `InstrumentRuntimePackage` arenas |
-| `transition_overlap_bytes` | `128 MiB` | Explicit headroom reserved for retiring old `InstrumentRuntimePackage` during live switch |
-| **Total Global Cap** | **`492 MiB`** | Hard ceiling (`< 512 MiB`); every pool has an explicit `std::size_t` hard upper bound |
+| `transition_overlap_bytes` | `128 MiB` | Explicit headroom for retiring old `InstrumentRuntimePackage`(s) during live switches |
+| **Total Global Ceiling** | **`492 MiB`** | Enforced atomically: `total_reserved_.load() + bytes <= 492 MiB` AND `pool_reserved_[p] + bytes <= pool_cap[p]` |
 
-### Admission & Failure Rules
-1. **Deterministic Pre-Flight Estimation:** Before allocating any buffers during `load_instrument()`, compute `required_preload_bytes` (sum of unique deduplicated assets' `preload_frames * channels * sizeof(float)`) + `required_metadata_bytes`.
-2. **Strict Rejection (`LoadPolicy::StrictReject`, Default):** If `active_preload_bytes + required_preload_bytes > preload_budget` (including during live transition when old package is still retiring), **reject the load immediately off-RT** with `LoadError::MemoryBudgetExceeded` and exact `required_bytes` vs `available_bytes`. Never silently truncate, drop zones, or exceed the hard cap.
-3. **Optional Bounded Fallback (`LoadPolicy::DegradePreloadFrames`, Explicit Opt-In Only):** Only if the host explicitly requests reduced preload, reduce `preload_frames` uniformly down to a minimum of `kMinPreloadFrames = 2,048`; if even `kMinPreloadFrames` exceeds budget, still reject with `MemoryBudgetExceeded`.
+### Admission, Concurrent Load & Rollback Rules
+1. **Atomic Pre-Reservation:** Before allocating any buffer for a v1 `SampleBank` or v2 `InstrumentRuntimePackage`, the loader calls `budget.try_reserve(pool, required_bytes)` wrapped in a RAII `BudgetReservationGuard`.
+2. **Concurrent Instrument Load Requests:** Multiple off-RT `load_instrument()` requests are serialized by an off-RT `load_mutex_` (never touched by the RT audio thread) and still contend atomically against `GlobalAudioMemoryBudget` (which also accounts for currently active and retiring packages).
+3. **Transition Overlap Reservation:** During a live instrument switch, the new package's preload + metadata bytes must fit within `sample_ram_and_preload_bytes` + `transition_overlap_bytes` while the old package's reservation remains held. The old package's reservation is released **only** after epoch reclamation destroys the old package off-RT (Section 9).
+4. **Partial-Load Rollback & Allocation Failure:** If any WAV open, decode, `std::bad_alloc`, or validation step fails mid-load, the partially built package is destroyed off-RT and `BudgetReservationGuard` atomically returns `100%` of its reserved bytes to `GlobalAudioMemoryBudget`.
+5. **Deterministic Rejection (`LoadPolicy::StrictReject`, Default):** If `try_reserve()` fails, the load fails immediately with `LoadError::MemoryBudgetExceeded` without altering the currently active instrument.
 
 ---
 
-## 3. Universal Manifest Schema (`schema_version = 2`) & State Semantics (Concern 9)
+## 3. Universal Manifest Schema (`schema_version = 2`) & State Semantics
 
 ### 3.1 Five-State Field Model
 Every manifest/DSP/modulation parameter uses an explicit 5-state representation so `UNKNOWN` Kontakt/KSP settings are **never** silently replaced with guessed defaults:
 - `Configured(T value)` — explicitly specified and validated.
 - `Disabled` — explicitly turned off.
-- `Absent` — not present in manifest; only engine-structural fields (e.g. `pan = 0.0`) have documented neutral defaults, never Kontakt-proprietary FX/AHDSR/modulations.
-- `Unsupported` — present in source metadata but not supported by current engine tier; rejected or flagged at validation time per policy.
+- `Absent` — not present in manifest; only engine-structural fields (e.g. `pan = 0.0`) have documented neutral defaults.
+- `Unsupported` — present in source metadata but not supported by current engine tier; rejected or flagged per policy.
 - `Unknown` — source value inaccessible in Kontakt export/probe; **preserved as `Unknown`**, not synthesized.
 
 ### 3.2 Schema v2 Structure
@@ -61,114 +63,115 @@ Every manifest/DSP/modulation parameter uses an explicit 5-state representation 
 
 ### 3.3 Backward Compatibility with `schema_version = 1`
 - `schema_version = 1` manifests remain supported via `SampleBank`.
-- **Mandatory Budget Gate:** Before `SampleBank` allocates decoded PCM buffers for a v1 manifest, `load_sample_bank()` checks `estimated_decoded_bytes` against `GlobalAudioMemoryBudget::sample_ram_and_preload_bytes`. Oversized v1 manifests (such as a full 88-key CFX v1 manifest) are **rejected deterministically** with `MemoryBudgetExceeded` rather than triggering an oversized full-RAM load.
+- **Mandatory Budget Gate:** Before `SampleBank` allocates decoded PCM buffers for a v1 manifest, `load_sample_bank()` calls `GlobalAudioMemoryBudget::try_reserve(sample_ram_and_preload_bytes, estimated_decoded_bytes)`. Oversized v1 manifests are rejected deterministically with `MemoryBudgetExceeded`.
 
 ---
 
-## 4. Instrument Catalog Semantics (Concern 7)
+## 4. Instrument Catalog Semantics
 
 `Synthage_Mapping_Export.json` exports **one** Kontakt instrument (`Synthage_Test_Extract`) containing `356` groups (`278` non-empty) under `12` `[ CATEGORY ]` headers. **278 non-empty Kontakt groups are NOT 278 standalone instruments.**
 
-### Evidence-Backed Grouping Rule
-- **Header & Separator Filtering:** Ignore `[ CATEGORY ]` headers (`12`), `=====================` separators (`65`), and `Empty` (`1`).
-- **Articulation Pairing:** Combine a base group with its companion articulation groups (e.g., `CFX Premium` + `CFX Premium Damper` -> 1 `InstrumentPreset` with `normal` + `damper` articulations; `Clavi Wah` + `Clavi Wah Key Off` -> 1 `InstrumentPreset`; `All 9 Bars` + `All 9 Bars Rotor` -> 1 `InstrumentPreset`).
-- **Provisional Status:** Any group whose KSP activation/layering relationship is not yet verified by Kontakt A/B or KSP audit is tagged `status: "provisional_group_candidate"` in `library_catalog.json` rather than prematurely promoted to a verified standalone instrument.
+- **Filtering:** Ignore `[ CATEGORY ]` headers (`12`), `=====================` separators (`65`), and `Empty` (`1`).
+- **Articulation Pairing:** Combine a base group with companion articulation groups (e.g., `CFX Premium` + `CFX Premium Damper` -> 1 `InstrumentPreset` with `normal` + `damper` articulations).
+- **Provisional Status:** Any group whose KSP activation/layering relationship is not yet verified by Kontakt A/B or KSP audit is tagged `status: "provisional_group_candidate"`.
 
 ---
 
-## 5. Shared Sample Asset Identity & Deduplication (Concern 6)
+## 5. Shared Sample Asset Identity & Deduplication
 
-Distinguish physical identity from content identity:
-1. **`PhysicalAssetKey`:** Canonical normalized relative path (`forward-slash`, lowercased on Windows) within the configured library root. Preserves exact provenance and user-visible asset aliases.
+1. **`PhysicalAssetKey`:** Canonical normalized relative path (`/` separators, case-folded on Windows, `..` rejected) within the library root. Preserves exact provenance and user-visible aliases.
 2. **`ContentHashKey`:** `(sha256, byte_size, sample_rate, channel_count, bit_depth)`.
 3. **Deduplication & Metadata Separation:**
-   - Multiple zones referencing the same `PhysicalAssetKey` (e.g., `7,246` cross-group shared files) share one `AssetId` and one `PreloadBuffer`.
-   - Content-hash aliasing (for the `115` two-file duplicate pairs) is **opt-in at catalog build time** and maps aliases to one canonical `PreloadBuffer` / disk file while preserving each zone's distinct `sample_start`, `sample_end`, `loop`, `gain_db`, `tuning_cents`, and provenance label.
-   - **Reference Lifetime:** `DfdAssetEntry` holds immutable `PreloadBuffer` + file path metadata and is owned by `InstrumentRuntimePackage` (or `SharedAssetStore` off-RT) with epoch reclamation (Section 9).
+   - Zones referencing the same `PhysicalAssetKey` (`7,246` cross-group shared files) share one `AssetId` and one `PreloadBuffer`.
+   - Content-hash aliasing (for the `115` two-file duplicate pairs) is opt-in at catalog build time and maps aliases to one canonical `PreloadBuffer` / disk file while preserving each zone's distinct `sample_start`, `sample_end`, `loop`, `gain_db`, `tuning_cents`, and provenance label.
 
 ---
 
-## 6. DFD Stream Lifecycle & Real-Time Handoff (Concern 2)
+## 6. Race-Safe DFD Stream Slot Ownership & Lifecycle
 
-### 6.1 Fixed Stream Slot Pool & Generation Fencing
-- Preallocated array of `kMaxDfdStreamSlots = 64` `DfdStreamSlot` objects.
-- Each slot has:
-  - `slot_index` (`0..63`),
-  - `stream_generation` (`uint64_t`, monotonic, never `0`),
-  - `voice_id` (`VoiceId`),
-  - `SpscRingBuffer<float>` planar L/R buffers (`ring_frames` per channel),
-  - Atomic `StreamSlotState` (`Free`, `PendingOpen`, `Streaming`, `EndOfFile`, `Failed`, `Cancelling`).
-- Two bounded SPSC queues between **one RT audio thread** and **one DFD worker thread**:
-  - `request_queue_` (`RT -> Worker`, capacity `256`): `DfdRequest { Open, Cancel, SeekOrClose }`, stamped with `{ slot_index, stream_generation, voice_id, asset_id, start_frame, loop_info }`.
-  - `status_queue_` (`Worker -> RT`, capacity `256`): `DfdStatus { Ready, EofReached, ReadFailed, Cancelled }`, stamped with `{ slot_index, stream_generation }`.
+### 6.1 Threading & SPSC Topology
+- **Single-RT / Single-Worker Model:** Phase 2 supports **strictly 1 RT audio thread** and **1 DFD worker thread** per engine instance (multiple concurrent audio threads or multiple DFD worker threads are **not** supported, preserving strict SPSC invariants).
+- **Two Bounded SPSC Queues:**
+  - `request_queue_` (`RT producer -> Worker consumer`, capacity `256`): `DfdRequest { Open, Cancel }`.
+  - `status_queue_` (`Worker producer -> RT consumer`, capacity `256`): `DfdStatus { Ready, EofReached, ReadFailed, Cancelled }`.
 
-### 6.2 Edge-Case Contracts
-1. **Queue Overflow (`request_queue_` full):** RT thread does **not** block; voice plays `preload_frames` and if `request_queue_` remains full when preload nears exhaustion, voice triggers starvation fade-out (Section 8) and increments `dfd_request_overflow_count`.
-2. **Worker / Asset-Load Failure:** Worker posts `DfdStatus::ReadFailed { slot_index, stream_generation }`. RT verifies `slot.stream_generation == status.stream_generation` and triggers click-free `StarvationFadeOut` (Section 8).
-3. **`NoteOff` / Voice Stealing / Cancellation While Request Pending:**
-   - RT increments `slot.stream_generation` (or marks `Cancelling`), enqueues `DfdRequest::Cancel { slot_index, old_generation }`, and frees/reassigns the slot after `old_generation` is retired.
-   - Worker checks `request.stream_generation == slot.expected_generation` (or processes `Cancel`) and **discards any stale `Open` or `Read` results** without writing to a reassigned slot.
-4. **End-of-File (`sample_end`):** For non-looped zones reaching `sample_end`, worker sets `eof_reached` after pushing the final valid frames. RT reads remaining frames to `sample_end` and ends the voice normally — **never** classified as starvation/underrun.
-5. **Preload Exhaustion Before Worker Ready:** If voice reaches `preload_frames` before worker has filled `>= min_handoff_frames`, treat identically to starvation (Section 8) — never block or read uninitialized ring data.
-
----
-
-## 7. Variable-Rate Playback, Prefetch & Loop/Interpolation Boundaries (Concerns 3 & 4)
-
-### 7.1 Variable-Rate Sizing
-- Maximum supported playback rate:
-  `max_phase_increment = (max_source_sr / 48000.0) * 2^((max_semitone_offset + max_pitch_bend) / 12.0)`.
-  With `max_source_sr = 48000 Hz`, `+24` semitones transpose, `+12` semitones bend: `max_phase_increment = 8.0` source frames per output frame.
-- For `max_block_size = 512` (`10.67 ms` @ 48 kHz), a single voice consumes up to `8.0 * 512 = 4,096` source frames per block.
-- **Sizing:** `kDefaultPreloadFrames = 16,384` (covers `>= 4` worst-case 512-frame blocks at `8.0x` pitch, or `~371 ms` at `11,025 Hz` `1.0x`), and `ring_frames = 32,768` per channel (`256 KiB` stereo).
-
-### 7.2 Half-Open Bounds & Interpolation Footprint
-- All bounds are half-open: `[sample_start, sample_end)` and `[loop_start, loop_end)` with `0 <= sample_start <= loop_start < loop_end <= sample_end <= asset.frame_count`.
-- **Interpolation Footprints:**
-  - `WindowedSinc32`: reads `[k - 15, k + 16]` (`15` history frames before `k`, `16` lookahead frames after `k`).
-  - `CubicHermite4`: reads `[k - 1, k + 2]` (`1` history frame, `2` lookahead frames).
-  - `Linear`: reads `[k, k + 1]`.
-- **Exact Boundary Rules:**
-  1. **Short Loops (`loop_len < 32`):** Off-RT / worker unrolls/tiles the loop period into a contiguous virtual buffer of length `>= 64` frames (or marks short assets `<= preload_frames` as 100% preload-resident) so `WindowedSinc32` never wraps multiple times per tap window.
-  2. **Preload-to-Stream Transition (`F = preload_frames`):** Preload buffer stores `[sample_start, sample_start + preload_frames + 16)` (an extra `16`-frame lookahead overlap). The stream ring begins filling at `sample_start + preload_frames - 15`, so both `preload` and `ring` provide full `k - 15 .. k + 16` support across the handoff without splitting taps across buffers!
-  3. **Loop Wrap (`loop_start >= preload_frames` vs `loop_start < preload_frames`):** Worker maintains a `15`-frame history tail from `loop_end - 15 .. loop_end` and wraps seamlessly into `loop_start .. loop_start + 16` inside the stream ring, so the RT consumer always sees a linear contiguous window in the ring.
+### 6.2 Slot Reservation, Generation Fencing & Stale-Write Prevention
+- Preallocated pool of `kMaxDfdStreamSlots = 64` `DfdStreamSlot` objects.
+- Each slot holds:
+  - `owner_generation` (`std::atomic<uint64_t>`, starts at `1`; `0` is invalid; wraparound at `UINT64_MAX` permanently retires that slot rather than wrapping to `1`),
+  - `cancel_requested` (`std::atomic<bool>`),
+  - `SlotState` (`Free`, `PendingOpen`, `Streaming`, `EndOfFile`, `Failed`, `Cancelling`),
+  - `SpscRingBuffer<float>` planar L/R buffers (`ring_frames` per channel).
+- **Strict Non-Reuse Until Worker Retirement:**
+  1. When a voice ends (`NoteOff` finish, voice steal, or `NoteOff` while `PendingOpen`), the RT thread sets `slot.cancel_requested.store(true, release)`, transitions `SlotState -> Cancelling`, and enqueues `DfdRequest::Cancel { slot_index, owner_generation }`.
+  2. **The RT thread MUST NOT reassign the slot (`Cancelling -> Free`) until it receives `DfdStatus::Cancelled { slot_index, owner_generation }` from the worker**, proving the worker has definitively stopped touching that slot for `owner_generation`.
+  3. On the worker side, before writing **any** sample or EOF flag into `slot.ring`, the worker checks `slot.cancel_requested.load(acquire)` and `slot.owner_generation.load(acquire) == req.stream_generation`. If either mismatches, the worker aborts the read/decode immediately, discards scratch, and posts `DfdStatus::Cancelled { slot_index, req.stream_generation }`.
+- **Queue Overflow Behavior:**
+  - If `request_queue_` is full on `Open`: RT does not block; voice plays `preload_frames` and triggers `StarvationFadeOut` if `request_queue_` remains full.
+  - If `request_queue_` is full on `Cancel`: `slot.cancel_requested` is already `true` (atomic store cannot fail); RT keeps `SlotState::Cancelling` and retries enqueuing `Cancel` on the next block before the slot can ever become `Free`.
+  - If `status_queue_` is full on worker: worker yields/sleeps briefly off-RT (`1 ms`) until RT drains `status_queue_` (RT drains `status_queue_` unconditionally at the start of every `render_block()`).
+- **Worker Shutdown & Draining:** Control thread stops/joins the audio thread first (quiescence), sets `worker_stop_requested`, wakes worker, drains/discards remaining `request_queue_` entries, joins worker thread, and then frees slot memory.
 
 ---
 
-## 8. Audio-Thread Starvation & Fail-Safe Behavior (Concern 5)
+## 7. Testable Prefetch, Variable-Rate & Loop/Interpolation Contracts
 
-- **Live Playback Starvation:** If the stream ring has fewer frames than required for the current block (and `eof_reached == false`):
-  - Do **not** block, spin, or arbitrarily resume mid-note (which causes time-skips/clicks).
-  - Voice transitions to `StarvationFadeOut`, applies a deterministic `64`-frame linear ramp to `0.0F`, increments atomic `dfd_starvation_count`, and releases the voice (`Idle`).
-  - Never promise zero underruns under arbitrary disk stalls.
-- **Offline Renderer Parity:** `OfflineRenderer` drives the DFD reader synchronously/deterministically before each block; if a disk read fails, it aborts cleanly with `OfflineDfdReadFailed` (zero silent corruption).
+### 7.1 Variable-Rate Sizing & Scheduling Assumptions
+- **Supported Bounds:** `max_source_sr = 48,000 Hz`, `max_semitone_offset = +24`, `max_pitch_bend = +12` -> `max_phase_increment = (48000 / 48000) * 2^((24+12)/12) = 8.0` source frames per output frame (`4,096` source frames per `512`-frame block).
+- **Worker Margin & Disclaimer:** Sizing assumes typical worker wakeup `<= 10 ms`; `kDefaultPreloadFrames = 16,384` (`~371 ms` @ `11,025 Hz` `1.0x`, `~42.6 ms` @ `48 kHz` `8.0x`) does **not** guarantee glitch-free playback under arbitrary OS or disk stalls.
+- **Watermarks & Dynamic Pitch Reaction:** `ring_frames = 32,768` per channel; `low_water = 16,384` frames; `high_water = 31,744` frames. RT publishes `slot.current_phase_increment` atomically; worker scales read-ahead priority by `ceil(current_phase_increment * max_block_size * 2)` whenever pitch bend increases playback rate.
 
----
-
-## 9. Instrument Switching & Safe Package Reclamation (Concern 8)
-
-1. **Non-Abrupt Epoch-Based Switching (Default):**
-   - Control thread loads new `InstrumentRuntimePackage` (`epoch = E + 1`) off-RT after checking `GlobalAudioMemoryBudget` (including `transition_overlap_bytes`).
-   - Control thread publishes `active_package_ptr` atomically for new `NoteOn`s.
-   - Existing active voices continue reading their `old_package` (`epoch = E`) until they naturally release.
-   - RT thread publishes `min_active_package_epoch` atomically at end of each `render_block()`.
-   - Control/worker thread polls `min_active_package_epoch > E` and **frees `old_package` off-RT** (`shared_ptr` destruction / `delete` NEVER executes on the RT audio thread).
-2. **Optional `PanicOnSwitch` Policy:** Host may explicitly issue `AllSoundOff` + quiesce before swap if the user enables immediate cutover.
+### 7.2 Exact Addressing, Preload Handoff & Loop/Interpolation Boundaries
+- **Half-Open Bounds:** `0 <= sample_start <= loop_start < loop_end <= sample_end <= asset.frame_count`.
+- **Interpolation Footprints:** `WindowedSinc32` requires `[k - 15, k + 16]` (`15` history + `16` lookahead); `CubicHermite4` requires `[k - 1, k + 2]` (`1` history + `2` lookahead).
+- **Preload-to-Ring Mapping:**
+  - Preload buffer stores `[sample_start, min(sample_end, sample_start + preload_frames + 16))` (`16`-frame lookahead overlap).
+  - Stream ring begins at `stream_origin = sample_start + preload_frames - 15`, so both `preload` and `ring` provide full `k - 15 .. k + 16` support across `F = sample_start + preload_frames` with zero split-buffer reads.
+- **Short Loops (`loop_len < 32`):** Off-RT / worker unrolls `ceil(64 / loop_len)` periods into a contiguous virtual buffer `>= 64` frames (or marks short assets `<= preload_frames` 100% preload-resident).
+- **Independent Ring Wrap vs Musical Loop Wrap:** The SPSC ring wraps modulo `ring_frames` (`index & mask`) independently of musical `[loop_start, loop_end)` wrap. Worker writes wrapped musical frames sequentially into the SPSC ring (maintaining `15` history frames from `loop_end - 15 .. loop_end` before `loop_start`), and RT reads linearly from a contiguous `ring_frames + 32` mirrored-tail ring layout so `k - 15 .. k + 16` is always contiguous.
 
 ---
 
-## 10. Acceptance Criteria (For Future Implementation Phases)
+## 8. Audio-Thread Starvation & Fail-Safe Behavior
 
-- **Memory Budget:** Oversized v1 or v2 manifest exceeding `GlobalAudioMemoryBudget` fails deterministically with `MemoryBudgetExceeded`; zero allocations above hard cap.
-- **DFD Lifecycle:** Deterministic tests for queue overflow, worker read failure, `NoteOff` cancellation while pending, voice stealing, EOF, and slot reuse.
-- **Signal Continuity:** Bit-exact / `< 1e-6` match between DFD streamed playback and full-RAM `SampleBank` reference across `Linear`, `CubicHermite4`, and `WindowedSinc32`, across preload-to-stream handoff, loop boundaries (`loop_len < 32` and `loop_len >= 32`), and `8.0x` pitch bend.
-- **Starvation & Switching:** `StarvationFadeOut` produces click-free ramp-to-zero; live instrument switch frees old package off-RT with zero RT deallocations.
+- **Live Starvation:** If ring frames available `< required_frames` and `!eof_reached`, RT voice transitions to `StarvationFadeOut`, applies a deterministic `64`-frame linear ramp to `0.0F`, increments `dfd_starvation_count`, and releases (`Idle`). No mid-note arbitrary resumption.
+- **Offline Renderer Parity:** `OfflineRenderer` drives DFD reads synchronously/deterministically before each block; disk read failure returns `OfflineDfdReadFailed`.
+
+---
+
+## 9. Strengthened Epoch Reclamation & Instrument Switching
+
+1. **Single-Audio-Thread Epoch Tracking:**
+   - Each `InstrumentRuntimePackage` has a monotonic `package_epoch` (`uint64_t`).
+   - Active voices store `voice.package_epoch`.
+   - At the end of every `render_block()`, the single RT audio thread scans its fixed `max_voices` array, computes `oldest_live_epoch = min(voice.package_epoch for all active voices)` (or `UINT64_MAX` if `active_voices == 0`), and stores it to `std::atomic<uint64_t> oldest_live_epoch_`.
+   - Multiple consecutive switches (`E -> E+1 -> E+2`) while old tails play: each retiring package `{epoch, ptr, BudgetReservationGuard}` is appended to off-RT `retiring_packages_`. Control/worker thread frees every retiring entry where `entry.epoch < oldest_live_epoch_.load(acquire)` and releases its `GlobalAudioMemoryBudget` reservation off-RT.
+2. **Shutdown With Active Voices:** `LiveSessionController::stop()` stops and joins the audio thread first (quiescence), then sets `oldest_live_epoch_ = UINT64_MAX`, allowing off-RT teardown to reclaim all active and retiring packages.
+3. **Failed Package Publication:** Destroyed immediately off-RT; `BudgetReservationGuard` releases reservation.
+4. **Zero RT Destructors:** No `shared_ptr` destruction, `delete`, heap deallocation, or blocking ever executes on the RT audio thread.
+
+---
+
+## 10. Acceptance Criteria & Synthetic Regression Test Matrix
+
+All automated tests remain strictly separate from physical hardware verification and human listening:
+
+1. **Duplicate-basename audit test** (`tools/phase1_audit/test_audit_library.ps1`): verifies duplicate basenames across subdirectories are flagged/rejected without silent dictionary overwrites.
+2. **Malformed/truncated WAV header test** (`tools/phase1_audit/test_audit_library.ps1`): verifies truncated RIFF/chunks, zero rate/channels, invalid block align, and unaligned data chunks are rejected.
+3. **Concurrent memory reservation test:** verifies two concurrent load attempts cannot exceed `GlobalAudioMemoryBudget` (`492 MiB`) and failing load returns `MemoryBudgetExceeded` leaving active package intact.
+4. **Partial-load rollback test:** injects decode/allocation failure mid-load and verifies `100%` of reserved budget bytes are returned.
+5. **Cancellation / slot reuse race test:** issues `NoteOff` while `PendingOpen` and verifies slot stays `Cancelling` until worker posts `Cancelled` for `old_generation` before reuse.
+6. **Stale worker write test:** simulates delayed worker with stale `stream_generation` and verifies zero writes to reassigned slot ring.
+7. **Multiple consecutive package switch test:** switches `E -> E+1 -> E+2` with active sounding tails and verifies old packages are reclaimed off-RT only after their voices finish, with zero RT deallocations.
+8. **Variable-rate prefetch test:** exercises `max_phase_increment = 8.0` pitch-bend sweeps and verifies watermark/read-ahead adaptation.
+9. **Loop boundary & preload transition test:** compares DFD streamed output against full-RAM `SampleBank` reference across `Linear`, `CubicHermite4`, and `WindowedSinc32` at `F = preload_frames`, `loop_len < 32`, and `loop_len >= 32`.
+10. **v1 oversized manifest rejection test:** verifies an oversized `schema_version = 1` manifest is rejected with `MemoryBudgetExceeded` before allocating `SampleBank`.
 
 ---
 
 ## 11. Unresolved Decisions Requiring User Acceptance
 
-1. **Global Memory Budget Caps:** Confirm `492 MiB` total ceiling (`256 MiB` preload/SampleBank, `16 MiB` stream rings, `64 MiB` page cache, `4 MiB` scratch, `24 MiB` metadata, `128 MiB` transition overlap) and `LoadPolicy::StrictReject` default.
-2. **Max Pitch/Playback Rate Bound:** Confirm `max_phase_increment = 8.0` (`48 kHz` source + `+24` semitones + `+12` semitones bend) and `kDefaultPreloadFrames = 16,384`.
-3. **Live Instrument Switch Policy:** Confirm non-abrupt Epoch Reclamation (old notes finish on retiring package) vs `PanicOnSwitch`.
+1. **Global Memory Budget Caps:** Confirm `492 MiB` ceiling (`256 MiB` preload/SampleBank, `16 MiB` rings, `64 MiB` page cache, `4 MiB` scratch, `24 MiB` metadata, `128 MiB` transition overlap).
+2. **Single-RT / Single-Worker Phase 2 Scope:** Confirm restricting Phase 2 DFD to `1` RT audio thread + `1` DFD worker thread.
+3. **Max Pitch/Playback Rate Bound:** Confirm `max_phase_increment = 8.0` (`48 kHz` + `+24` semitones + `+12` bend) and `kDefaultPreloadFrames = 16,384`.
 4. **Kontakt `UNKNOWN` Parameters:** Confirm keeping `Unknown` explicit in schema v2 and deferring Synthage amp AHDSR, Damper activation, KSP velocity curves, and FX bypass states to Phase 3 controlled Kontakt A/B renders.

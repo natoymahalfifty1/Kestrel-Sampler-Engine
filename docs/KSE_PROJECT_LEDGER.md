@@ -111,7 +111,7 @@ Strict format policy: preserve exact 48 kHz requirement. Do not silently enable 
 
 ### Current live GitHub snapshot (verified 2026-12-27)
 - PR #40 KSE-007d remains OPEN and DRAFT; do not merge until its remaining verification and formal user acceptance.
-- PR #42 (`docs/kse-phase1-closeout-phase2-design`): OPEN, Draft, unmerged — Phase 1 inventory closeout + Phase 2 Design Plan Revision R1 (`docs/KSE_PHASE2_DFD_AND_UNIVERSAL_MANIFEST_DESIGN_PLAN.md`).
+- PR #42 (`docs/kse-phase1-closeout-phase2-design`): OPEN, Draft, unmerged — Phase 1 inventory closeout + reproducible audit scripts/tests (`tools/phase1_audit/`) + Phase 2 Design Plan Revision R2 (`docs/KSE_PHASE2_DFD_AND_UNIVERSAL_MANIFEST_DESIGN_PLAN.md`).
 - PR #41 `docs: define KSE product vision and agent continuity` was merged on 2026-12-27 after its documentation-only diff was reviewed, GitHub reported it mergeable, and Kestrel CI run #199 completed successfully. Squash merge commit: `f3f53b2c6e94e684a772a14655c3a74b2db60b8e`. Current `origin/main` head: `ae89e9deae8907733e7b32528713cd68bde7fc6f`.
 - PR #41 merged six files: `AGENTS.md`, `README.md`, `docs/KSE_NEW_SESSION_START_PROMPT.md`, `docs/KSE_PROJECT_LEDGER.md`, `docs/KSE_SESSION_HANDOFF.md`, and `docs/ROADMAP.md`.
 - Confirmed merged history includes PR #21 (KSE-005 IMP-011), #26 (DSP-004), #28 (DSP-005a), #29 (DSP-005b), #36 (DSP-007e), and #37–#39 (KSE-007a–c). Re-query GitHub before relying on this snapshot.
@@ -240,8 +240,8 @@ The prior CFX-only Gate A/B/C/D sequence is superseded as the overall product ro
 - [x] Built 12-category / 278-non-empty-group catalog (`[ PIANO ]`, `[ DX ]`, `[ ORGAN ]`, `[ ELECTRIC ]`, `[ ACOUSTIC ]`, `[ STRINGS ]`, `[ BRASS ]`, `[ SYNTH ]`, `[ LEAD ]`, `[ PADS ]`, `[ OTHER ]`, `[ DRUM ]`).
 - [x] Preserved original assets and provenance; recorded `UNKNOWN` Kontakt/KSP settings and distribution-rights gate in `docs/KSE_PHASE1_SAMPLE_LIBRARY_INVENTORY.md`.
 
-### Phase 2 — Universal instrument model and platform architecture <DESIGN ONLY proposed>
-- Proposed design document: `docs/KSE_PHASE2_DFD_AND_UNIVERSAL_MANIFEST_DESIGN_PLAN.md` (pending user review and formal design acceptance; **no implementation authorized**).
+### Phase 2 — Universal instrument model and platform architecture <DESIGN ONLY proposed — Revision R2>
+- Proposed design document: `docs/KSE_PHASE2_DFD_AND_UNIVERSAL_MANIFEST_DESIGN_PLAN.md` (Revision R2, pending user review and formal design acceptance; **no implementation authorized**).
 - Define a versioned, validated, reusable instrument-definition format for categories, instruments, articulations, zones, sample references, tuning, gain, envelopes, modulation, group processing, sends and routing.
 - Define a category-based instrument browser contract and loading/unloading lifecycle.
 - Design bounded-memory sample streaming and cache/resource policies for the full library.

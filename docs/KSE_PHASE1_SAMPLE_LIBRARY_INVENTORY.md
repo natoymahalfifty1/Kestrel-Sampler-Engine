@@ -21,7 +21,7 @@
 | `D:\Synthage Extract` | Extracted `.ncw` (`20,074`) + `.nki` (`1`) | `20,075` | `11,204,068,719` B (`10.435 GiB`) |
 
 ### 1.2 Extracted WAV Format, Frame & Duration Breakdown (`20,074` Files)
-All `20,074` WAV files in `D:\Synthage WAV Test\Synthage_Test_Extract Samples` passed RIFF/WAVE header validation (`0` invalid headers, all `AudioFormat = 1` uncompressed PCM):
+All `20,074` WAV files in `D:\Synthage WAV Test\Synthage_Test_Extract Samples` passed structural RIFF/WAVE header validation (`RIFF`/`WAVE` identifiers, chunk bounds/truncation, `fmt ` chunk structure, nonzero channels/sample rate, supported PCM/Extensible format & bit depth, `BlockAlign`, `ByteRate`, `data` chunk divisibility by bytes-per-frame, and overflow-safe frame calculation; `0` invalid headers, all `AudioFormat = 1` uncompressed PCM). Note: this verifies container/header integrity rather than decoding every PCM sample frame.
 
 | Format (`AudioFormat=1` PCM) | Sample Rate | Bit Depth | Channels | File Count |
 |---|---|---|---|---|
