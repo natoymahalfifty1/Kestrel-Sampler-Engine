@@ -601,28 +601,76 @@ WavDecodeSpanResult decode_wav_stream_into(
     const WavMetadata& meta,
     const std::span<std::uint8_t> scratch,
     const std::span<float> out_planar_samples) noexcept {
-    if (meta.frame_count == 0U) {
+    std::uint16_t expected_bits = 0U;
+    switch (meta.format) {
+    case WavSampleFormat::Pcm16:
+        expected_bits = 16U;
+        break;
+    case WavSampleFormat::Pcm24:
+        expected_bits = 24U;
+        break;
+    case WavSampleFormat::Pcm32:
+        expected_bits = 32U;
+        break;
+    case WavSampleFormat::Float32:
+        expected_bits = 32U;
+        break;
+    default:
         return WavDecodeSpanResult{
             std::nullopt,
-            WavError{WavErrorCode::TruncatedData, "data chunk contains zero frames"}
+            WavError{WavErrorCode::UnsupportedFormat, "unrecognized WavSampleFormat"}
         };
     }
-    if (meta.frame_count > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+    if (meta.bits_per_sample != expected_bits) {
         return WavDecodeSpanResult{
             std::nullopt,
-            WavError{WavErrorCode::InvalidChunkSize, "frame count exceeds addressable memory"}
+            WavError{WavErrorCode::InvalidFmtChunk, "WAV bits_per_sample does not match format"}
         };
     }
-    if (meta.block_align == 0U || scratch.size() < static_cast<std::size_t>(meta.block_align)) {
+    if (meta.channel_count == 0U || meta.channel_count > kMaxChannels) {
+        return WavDecodeSpanResult{
+            std::nullopt,
+            WavError{WavErrorCode::InvalidFmtChunk, "invalid WAV channel_count"}
+        };
+    }
+    const std::uint32_t expected_block_align =
+        static_cast<std::uint32_t>(meta.channel_count) * static_cast<std::uint32_t>(expected_bits / 8U);
+    if (meta.block_align == 0U || static_cast<std::uint32_t>(meta.block_align) != expected_block_align) {
+        return WavDecodeSpanResult{
+            std::nullopt,
+            WavError{WavErrorCode::InvalidFmtChunk, "WAV block_align does not match channel_count and bit depth"}
+        };
+    }
+    if (meta.data_size == 0U || meta.data_size % static_cast<std::size_t>(meta.block_align) != 0U) {
+        return WavDecodeSpanResult{
+            std::nullopt,
+            WavError{WavErrorCode::InvalidDataAlignment, "WAV data_size is zero or not a multiple of block_align"}
+        };
+    }
+    if (meta.frame_count == 0U ||
+        meta.frame_count > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+        return WavDecodeSpanResult{
+            std::nullopt,
+            WavError{WavErrorCode::InvalidChunkSize, "WAV frame_count is zero or exceeds size_t"}
+        };
+    }
+    const std::size_t frames = static_cast<std::size_t>(meta.frame_count);
+    if (frames > std::numeric_limits<std::size_t>::max() / static_cast<std::size_t>(meta.block_align) ||
+        frames * static_cast<std::size_t>(meta.block_align) != meta.data_size) {
+        return WavDecodeSpanResult{
+            std::nullopt,
+            WavError{WavErrorCode::InvalidChunkSize, "WAV frame_count * block_align does not match data_size"}
+        };
+    }
+    if (scratch.size() < static_cast<std::size_t>(meta.block_align)) {
         return WavDecodeSpanResult{
             std::nullopt,
             WavError{WavErrorCode::InvalidFmtChunk, "decoder scratch smaller than WAV block_align"}
         };
     }
 
-    const std::size_t frames = static_cast<std::size_t>(meta.frame_count);
     const std::size_t channels = static_cast<std::size_t>(meta.channel_count);
-    if (channels == 0U || frames > std::numeric_limits<std::size_t>::max() / channels) {
+    if (frames > std::numeric_limits<std::size_t>::max() / channels) {
         return WavDecodeSpanResult{
             std::nullopt,
             WavError{WavErrorCode::InvalidChunkSize, "sample count overflows size_t"}
@@ -635,15 +683,33 @@ WavDecodeSpanResult decode_wav_stream_into(
         };
     }
 
-    if (static_cast<std::uint64_t>(meta.data_offset) >
-        static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max())) {
+    if (meta.data_offset > std::numeric_limits<std::size_t>::max() - meta.data_size) {
         return WavDecodeSpanResult{
             std::nullopt,
-            WavError{WavErrorCode::InvalidChunkSize, "WAV data offset exceeds streamoff"}
+            WavError{WavErrorCode::InvalidChunkSize, "WAV data range overflows size_t"}
+        };
+    }
+    const std::uint64_t data_end =
+        static_cast<std::uint64_t>(meta.data_offset) + static_cast<std::uint64_t>(meta.data_size);
+    if (static_cast<std::uint64_t>(meta.data_offset) >
+            static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()) ||
+        data_end > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max())) {
+        return WavDecodeSpanResult{
+            std::nullopt,
+            WavError{WavErrorCode::InvalidChunkSize, "WAV data range exceeds streamoff"}
         };
     }
 
     stream.clear();
+    stream.seekg(0, std::ios::end);
+    const std::istream::pos_type stream_end = stream.tellg();
+    if (!stream || stream_end < 0 || data_end > static_cast<std::uint64_t>(stream_end)) {
+        return WavDecodeSpanResult{
+            std::nullopt,
+            WavError{WavErrorCode::TruncatedData, "WAV data range extends beyond stream length"}
+        };
+    }
+
     stream.seekg(static_cast<std::streamoff>(meta.data_offset), std::ios::beg);
     if (!stream) {
         return WavDecodeSpanResult{

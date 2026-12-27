@@ -925,8 +925,132 @@ void test_streaming_wav_compatibility() {
         meta.data_size = 8U;
         std::array<float, 4> out{};
         const auto dec = kestrel::decode_wav_stream_into(iss_trunc, meta, scratch, out);
-        require(!dec.ok() && dec.error.code == kestrel::WavErrorCode::IoError,
-                "truncated sample data mid-stream must fail with IoError");
+        require(!dec.ok() && dec.error.code == kestrel::WavErrorCode::TruncatedData,
+                "truncated sample data mid-stream must fail with TruncatedData");
+    }
+}
+
+void test_streaming_decoder_metadata_validation() {
+    // Build a valid 2-frame mono PCM16 WAV followed by a JUNK chunk containing NaN bit patterns.
+    std::vector<std::uint8_t> chunks;
+    append_fmt_chunk(chunks, 1U, 1U, 48000U, 16U, 2U);
+    append_tag(chunks, "data");
+    append_u32_le(chunks, 4U);
+    append_u16_le(chunks, 16384U);
+    append_u16_le(chunks, static_cast<std::uint16_t>(static_cast<std::int16_t>(-16384)));
+    append_tag(chunks, "JUNK");
+    append_u32_le(chunks, 8U);
+    append_u32_le(chunks, 0x7FC00000U); // NaN if mistakenly read as Float32
+    append_u32_le(chunks, 0x7FC00000U);
+    const auto wav = make_wav(chunks);
+    const std::string raw(reinterpret_cast<const char*>(wav.data()), wav.size());
+    std::array<std::uint8_t, 64> scratch{};
+
+    auto parse_valid_meta = [&]() {
+        std::istringstream iss(raw, std::ios::binary);
+        const auto res = kestrel::parse_wav_metadata_stream(iss, wav.size(), scratch);
+        require(res.ok(), "valid meta");
+        return *res.metadata;
+    };
+
+    const kestrel::WavMetadata base_meta = parse_valid_meta();
+
+    // 1. data_size smaller than frame_count * block_align
+    {
+        kestrel::WavMetadata bad = base_meta;
+        bad.data_size = 2U; // frame_count is 2, block_align is 2 -> 4 expected
+        std::istringstream iss(raw, std::ios::binary);
+        std::array<float, 2> out{};
+        require(!kestrel::decode_wav_stream_into(iss, bad, scratch, out).ok(),
+                "data_size < frame_count * block_align must fail");
+    }
+
+    // 2. data_size larger than frame_count * block_align
+    {
+        kestrel::WavMetadata bad = base_meta;
+        bad.data_size = 6U;
+        std::istringstream iss(raw, std::ios::binary);
+        std::array<float, 2> out{};
+        require(!kestrel::decode_wav_stream_into(iss, bad, scratch, out).ok(),
+                "data_size > frame_count * block_align must fail");
+    }
+
+    // 3. Invalid block alignment
+    {
+        kestrel::WavMetadata bad = base_meta;
+        bad.block_align = 4U;
+        std::istringstream iss(raw, std::ios::binary);
+        std::array<float, 2> out{};
+        require(!kestrel::decode_wav_stream_into(iss, bad, scratch, out).ok(),
+                "invalid block_align must fail");
+    }
+
+    // 4. Invalid channel count
+    {
+        kestrel::WavMetadata bad = base_meta;
+        bad.channel_count = 0U;
+        std::istringstream iss(raw, std::ios::binary);
+        std::array<float, 2> out{};
+        require(!kestrel::decode_wav_stream_into(iss, bad, scratch, out).ok(),
+                "zero channel_count must fail");
+    }
+    {
+        kestrel::WavMetadata bad = base_meta;
+        bad.channel_count = 65U;
+        std::istringstream iss(raw, std::ios::binary);
+        std::array<float, 2> out{};
+        require(!kestrel::decode_wav_stream_into(iss, bad, scratch, out).ok(),
+                "excessive channel_count must fail");
+    }
+
+    // 5. Invalid sample format enum
+    {
+        kestrel::WavMetadata bad = base_meta;
+        bad.format = static_cast<kestrel::WavSampleFormat>(99);
+        std::istringstream iss(raw, std::ios::binary);
+        std::array<float, 2> out{};
+        const auto res = kestrel::decode_wav_stream_into(iss, bad, scratch, out);
+        require(!res.ok() && res.error.code == kestrel::WavErrorCode::UnsupportedFormat,
+                "unrecognized WavSampleFormat must fail");
+    }
+
+    // 6. Mismatched sample format and bit depth
+    {
+        kestrel::WavMetadata bad = base_meta;
+        bad.format = kestrel::WavSampleFormat::Float32; // bits_per_sample is 16
+        std::istringstream iss(raw, std::ios::binary);
+        std::array<float, 2> out{};
+        require(!kestrel::decode_wav_stream_into(iss, bad, scratch, out).ok(),
+                "mismatched format/bits_per_sample must fail");
+    }
+
+    // 7. Invalid or overflowing data offset / range
+    {
+        kestrel::WavMetadata bad = base_meta;
+        bad.data_offset = std::numeric_limits<std::size_t>::max() - 1U;
+        std::istringstream iss(raw, std::ios::binary);
+        std::array<float, 2> out{};
+        require(!kestrel::decode_wav_stream_into(iss, bad, scratch, out).ok(),
+                "overflowing data_offset + data_size must fail");
+    }
+    {
+        kestrel::WavMetadata bad = base_meta;
+        bad.data_offset = wav.size() - 2U; // data_end exceeds stream length
+        std::istringstream iss(raw, std::ios::binary);
+        std::array<float, 2> out{};
+        const auto res = kestrel::decode_wav_stream_into(iss, bad, scratch, out);
+        require(!res.ok() && res.error.code == kestrel::WavErrorCode::TruncatedData,
+                "data range past stream length must fail");
+    }
+
+    // 8. data chunk followed by JUNK/LIST chunk: decoder stops at data_offset + data_size
+    {
+        std::istringstream iss(raw, std::ios::binary);
+        std::array<float, 2> out{};
+        const auto res = kestrel::decode_wav_stream_into(iss, base_meta, scratch, out);
+        require(res.ok(), "valid decode before JUNK chunk must succeed");
+        require(static_cast<std::size_t>(iss.tellg()) == base_meta.data_offset + base_meta.data_size,
+                "stream decoder must stop at exact end of declared data chunk");
     }
 }
 
@@ -943,6 +1067,7 @@ int main() {
         test_decode_wav_into_valid_formats();
         test_decode_wav_into_invalid_inputs();
         test_streaming_wav_compatibility();
+        test_streaming_decoder_metadata_validation();
         std::cout << "All WAV reader tests passed.\n";
         return 0;
     } catch (const std::exception& error) {

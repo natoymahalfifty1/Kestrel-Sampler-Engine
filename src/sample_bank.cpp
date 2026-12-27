@@ -34,11 +34,18 @@ namespace detail {
 namespace {
 void (*g_post_preflight_hook)(void*) = nullptr;
 void* g_post_preflight_hook_ctx = nullptr;
+void (*g_post_decode_hook)(void*) = nullptr;
+void* g_post_decode_hook_ctx = nullptr;
 } // namespace
 
 void set_sample_bank_post_preflight_hook_for_test(void (*hook)(void*), void* ctx) noexcept {
     g_post_preflight_hook = hook;
     g_post_preflight_hook_ctx = ctx;
+}
+
+void set_sample_bank_post_decode_hook_for_test(void (*hook)(void*), void* ctx) noexcept {
+    g_post_decode_hook = hook;
+    g_post_decode_hook_ctx = ctx;
 }
 } // namespace detail
 
@@ -1070,6 +1077,10 @@ SampleBankLoadResult load_sample_bank(
             return make_error(
                 SampleBankErrorCode::WavLoadFailed,
                 decode_res.error.message);
+        }
+
+        if (detail::g_post_decode_hook != nullptr) {
+            detail::g_post_decode_hook(detail::g_post_decode_hook_ctx);
         }
 
         file.clear();

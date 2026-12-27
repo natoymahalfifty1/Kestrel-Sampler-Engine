@@ -25,6 +25,7 @@
 
 namespace kestrel::detail {
 void set_sample_bank_post_preflight_hook_for_test(void (*hook)(void*), void* ctx) noexcept;
+void set_sample_bank_post_decode_hook_for_test(void (*hook)(void*), void* ctx) noexcept;
 } // namespace kestrel::detail
 
 // Zero-allocation instrumentation for aligned operator new / operator delete
@@ -840,6 +841,7 @@ void test_file_mutation_detection() {
     struct HookGuard final {
         ~HookGuard() {
             detail::set_sample_bank_post_preflight_hook_for_test(nullptr, nullptr);
+            detail::set_sample_bank_post_decode_hook_for_test(nullptr, nullptr);
         }
     } hook_guard;
 
@@ -862,6 +864,7 @@ void test_file_mutation_detection() {
         m.zones.push_back(make_zone("z0", "grow.wav"));
         GlobalAudioMemoryBudget budget;
         const auto res = load_sample_bank(m, tmp.path, budget);
+        detail::set_sample_bank_post_preflight_hook_for_test(nullptr, nullptr);
         require(!res.ok() && res.error.code == SampleBankErrorCode::WavLoadFailed,
                 "file growth between preflight and decode must fail");
         require(budget.total_reserved_bytes() == 0U, "file growth failure must release all budget");
@@ -885,16 +888,75 @@ void test_file_mutation_detection() {
         m.zones.push_back(make_zone("z0", "trunc.wav"));
         GlobalAudioMemoryBudget budget;
         const auto res = load_sample_bank(m, tmp.path, budget);
+        detail::set_sample_bank_post_preflight_hook_for_test(nullptr, nullptr);
         require(!res.ok() && res.error.code == SampleBankErrorCode::WavLoadFailed,
                 "file truncation between preflight and decode must fail");
         require(budget.total_reserved_bytes() == 0U, "file truncation failure must release all budget");
+    }
+
+    // 3. File grows AFTER successful stream decoding, before final post-decode verification
+    {
+        const auto post_grow_path = tmp.path / "post_grow.wav";
+        write_bytes(post_grow_path, make_float32_wav(48000U, 1U, {0.1F, 0.2F, 0.3F, 0.4F}));
+        struct PostGrowCtx final {
+            std::filesystem::path path;
+        } ctx{post_grow_path};
+
+        detail::set_sample_bank_post_decode_hook_for_test(
+            [](void* raw) {
+                const auto* c = static_cast<const PostGrowCtx*>(raw);
+                std::ofstream out(c->path, std::ios::binary | std::ios::app);
+                const char extra[4]{9, 8, 7, 6};
+                out.write(extra, 4);
+            },
+            &ctx);
+
+        InstrumentManifest m = make_basic_manifest("post_mut_grow");
+        m.zones.push_back(make_zone("z0", "post_grow.wav"));
+        GlobalAudioMemoryBudget budget;
+        const auto res = load_sample_bank(m, tmp.path, budget);
+        detail::set_sample_bank_post_decode_hook_for_test(nullptr, nullptr);
+        require(!res.ok() && !res.bank.has_value() && res.error.code == SampleBankErrorCode::WavLoadFailed,
+                "post-decode file growth must fail with WavLoadFailed");
+        require(budget.total_reserved_bytes() == 0U, "post-decode growth failure must release all budget");
+    }
+
+    // 4. File truncates AFTER successful stream decoding, before final post-decode verification
+    {
+        const auto post_trunc_path = tmp.path / "post_trunc.wav";
+        write_bytes(post_trunc_path, make_float32_wav(48000U, 1U, {0.1F, 0.2F, 0.3F, 0.4F}));
+        struct PostTruncCtx final {
+            std::filesystem::path path;
+        } ctx{post_trunc_path};
+
+        detail::set_sample_bank_post_decode_hook_for_test(
+            [](void* raw) {
+                const auto* c = static_cast<const PostTruncCtx*>(raw);
+                std::error_code ec;
+                std::filesystem::resize_file(c->path, 40U, ec);
+            },
+            &ctx);
+
+        InstrumentManifest m = make_basic_manifest("post_mut_trunc");
+        m.zones.push_back(make_zone("z0", "post_trunc.wav"));
+        GlobalAudioMemoryBudget budget;
+        const auto res = load_sample_bank(m, tmp.path, budget);
+        detail::set_sample_bank_post_decode_hook_for_test(nullptr, nullptr);
+        require(!res.ok() && !res.bank.has_value() && res.error.code == SampleBankErrorCode::WavLoadFailed,
+                "post-decode file truncation must fail with WavLoadFailed");
+        require(budget.total_reserved_bytes() == 0U, "post-decode truncation failure must release all budget");
     }
 }
 
 void test_256mib_single_instrument_rejection_before_retained_alloc() {
     TempDirGuard tmp("kestrel_sb_256mib");
-    const std::uint64_t over_data_bytes = static_cast<std::uint64_t>(kSingleInstrumentPreloadMaxBytes) + 4ULL;
-    const std::uint32_t data_u32 = static_cast<std::uint32_t>(over_data_bytes);
+    // PCM16 mono WAV: data = (256 MiB / 2) + 2 = 134,217,730 bytes (~128 MiB < 256 MiB max_wav_file_bytes)
+    // Decoded Float32 size = 67,108,865 frames * 4 bytes = 268,435,460 bytes = 256 MiB + 4 bytes.
+    const std::uint64_t pcm16_data_bytes = (static_cast<std::uint64_t>(kSingleInstrumentPreloadMaxBytes) / 2ULL) + 2ULL;
+    const std::uint64_t total_file_bytes = 44ULL + pcm16_data_bytes;
+    static_assert(((kSingleInstrumentPreloadMaxBytes / 2ULL) + 2ULL + 44ULL) < kMaxAllowedWavFileBytes);
+
+    const std::uint32_t data_u32 = static_cast<std::uint32_t>(pcm16_data_bytes);
     const std::uint32_t riff_u32 = 36U + data_u32;
 
     std::vector<std::uint8_t> hdr;
@@ -913,26 +975,26 @@ void test_256mib_single_instrument_rejection_before_retained_alloc() {
     push_u32(riff_u32);
     hdr.insert(hdr.end(), {'W', 'A', 'V', 'E', 'f', 'm', 't', ' '});
     push_u32(16U);
-    push_u16(3U); // IEEE Float32
+    push_u16(1U); // PCM16
     push_u16(1U); // Mono
     push_u32(48000U);
-    push_u32(48000U * 4U);
-    push_u16(4U);
-    push_u16(32U);
+    push_u32(48000U * 2U);
+    push_u16(2U);
+    push_u16(16U);
     hdr.insert(hdr.end(), {'d', 'a', 't', 'a'});
     push_u32(data_u32);
 
-    const auto sparse_path = tmp.path / "over_256mib.wav";
+    const auto sparse_path = tmp.path / "over_256mib_pcm16.wav";
     {
         std::ofstream out(sparse_path, std::ios::binary | std::ios::trunc);
         out.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
-        out.seekp(static_cast<std::streamoff>(44ULL + over_data_bytes - 1ULL), std::ios::beg);
+        out.seekp(static_cast<std::streamoff>(total_file_bytes - 1ULL), std::ios::beg);
         out.put('\0');
-        require(static_cast<bool>(out), "sparse WAV fixture creation must succeed");
+        require(static_cast<bool>(out), "sparse PCM16 WAV fixture creation must succeed");
     }
 
     InstrumentManifest m = make_basic_manifest("over_256");
-    m.zones.push_back(make_zone("z0", "over_256mib.wav"));
+    m.zones.push_back(make_zone("z0", "over_256mib_pcm16.wav"));
 
     GlobalAudioMemoryBudget budget;
     reset_trace();
@@ -942,6 +1004,8 @@ void test_256mib_single_instrument_rejection_before_retained_alloc() {
 
     require(!res.ok() && res.error.code == SampleBankErrorCode::MemoryBudgetExceeded,
             "> 256 MiB single instrument must fail with MemoryBudgetExceeded");
+    require(res.error.message.find("max_decoded_bytes") != std::string::npos,
+            "rejection must come from decoded-memory cap, not max_wav_file_bytes");
     require(g_aligned_alloc_count == 2U && g_aligned_free_count == 2U,
             "> 256 MiB rejection must occur in preflight before any retained allocations (only 2 temp arenas)");
     require(budget.total_reserved_bytes() == 0U, "budget must be zero after > 256 MiB rejection");
