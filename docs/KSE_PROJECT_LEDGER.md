@@ -111,7 +111,7 @@ Strict format policy: preserve exact 48 kHz requirement. Do not silently enable 
 
 ### Current live GitHub snapshot (verified 2026-12-27)
 - PR #40 KSE-007d remains OPEN and DRAFT; do not merge until its remaining verification and formal user acceptance.
-- PR #41 is the documentation/continuity update on branch `docs/kse-project-ledger`; it remains OPEN and UNMERGED. The branch is 8 commits ahead of `main`, 0 behind, with six documentation files changed/added. Latest observed head: `25f971e6e1dfee197608b22142ae1f61938fbdf5`.
+- PR #41 is the documentation/continuity update on branch `docs/kse-project-ledger`; it remains OPEN and UNMERGED, with six documentation files changed/added. Always verify the live head SHA and ahead/behind comparison at session startup rather than relying on a hard-coded commit snapshot.
 - PR #41 now carries Ledger Revision 1.3, the updated README and roadmap, root agent instructions, the session handoff, and a copyable new-session startup prompt. These updates are not yet in `main`.
 - Confirmed merged history includes PR #21 (KSE-005 IMP-011), #26 (DSP-004), #28 (DSP-005a), #29 (DSP-005b), #36 (DSP-007e), and #37–#39 (KSE-007a–c). Re-query GitHub before relying on this snapshot.
 - The README and roadmap have been reconciled on PR #41; verify the PR diff and merge before treating those revisions as the default-branch documentation.
