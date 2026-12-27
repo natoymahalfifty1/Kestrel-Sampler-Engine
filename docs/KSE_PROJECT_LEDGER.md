@@ -1,6 +1,6 @@
 # Kestrel Sampler Engine — Canonical Project Ledger
 
-**Revision:** 1.8  
+**Revision:** 1.9  
 **Updated:** 2026-12-27 (Asia/Manila)  
 **Status:** Active — canonical continuity and decision record  
 **Repository:** `natoymahalfifty1/Kestrel-Sampler-Engine`
@@ -111,11 +111,11 @@ Strict format policy: preserve exact 48 kHz requirement. Do not silently enable 
 
 ### Current live GitHub snapshot (verified 2026-12-27)
 - PR #40 KSE-007d remains OPEN and DRAFT on its separate branch; do not merge until its remaining physical verification and formal user acceptance.
-- PR #42 (`docs/kse-phase1-closeout-phase2-design`): OPEN, Draft, unmerged — Phase 1 inventory closeout + reproducible audit scripts/tests (`tools/phase1_audit/`) + Phase 2 Design Plan Revision R4 and specification-level DFD contract tests (`tools/phase2_design/`). The corrected R4 strict audit was rerun over all `20,074` local WAV files on 2026-12-27 and passed with `0` missing, orphaned, ambiguous, duplicate-basename or structurally invalid files; details are in `docs/KSE_PHASE1_SAMPLE_LIBRARY_INVENTORY.md` §8. The R4 design code head `8a0eaf3145bba89ae139c79b4a91dcfc2f8e1b5e` passed Kestrel CI run `52079430555` (Windows CTest 30/30, Ubuntu CTest 29/29, both PowerShell suites). Later documentation updates trigger a fresh CI run; verify the exact live head before relying on that result. R4 is pending formal user design acceptance; **no Phase 2 implementation is authorized**.
+- PR #42 (`docs/kse-phase1-closeout-phase2-design`): OPEN, Draft, unmerged while the acceptance record is synchronized — Phase 1 inventory closeout + reproducible audit scripts/tests + accepted Phase 2 R4 design. The corrected full-library audit is recorded in `docs/KSE_PHASE1_SAMPLE_LIBRARY_INVENTORY.md` §8. The final pre-acceptance documentation-sync head `7dd69be5243e82d9745a4aeab0dd139724e3f847` passed Kestrel CI run `52090025876`: Windows and Ubuntu jobs succeeded; both PowerShell contract suites, both platform builds/tests and audio artifact generation completed successfully. This PR contains documentation/audit tooling only; Phase 2 production code will be developed on a separate implementation branch/PR. Recheck the post-acceptance head and merge state in GitHub.
 - PR #41 `docs: define KSE product vision and agent continuity` was merged on 2026-12-27 after its documentation-only diff was reviewed and Kestrel CI run #199 succeeded. Squash merge commit: `f3f53b2c6e94e684a772a14655c3a74b2db60b8e`. PR #42 base / `origin/main` head at R4 preparation: `ae89e9deae8907733e7b32528713cd68bde7fc6f`; always re-query the live PR branch head, ahead/behind count and CI for the exact current commit.
 - PR #41 merged six files: `AGENTS.md`, `README.md`, `docs/KSE_NEW_SESSION_START_PROMPT.md`, `docs/KSE_PROJECT_LEDGER.md`, `docs/KSE_SESSION_HANDOFF.md`, and `docs/ROADMAP.md`.
 - Confirmed merged history includes PR #21 (KSE-005 IMP-011), #26 (DSP-004), #28 (DSP-005a), #29 (DSP-005b), #36 (DSP-007e), and #37–#39 (KSE-007a–c). Re-query GitHub before relying on this snapshot.
-- Phase 0 product-vision alignment and Phase 1 sample-library inventory are complete. The next product workstream is Phase 2 design review and formal acceptance, not further Phase 1 inventory or implementation.
+- Phase 0 product-vision alignment and Phase 1 sample-library inventory are complete. Phase 2 R4 design was formally accepted and production implementation authorized on 2026-12-27; implementation proceeds in small, reviewable production-code increments on a separate feature branch/PR.
 
 ## 6. Synthage evidence set
 
@@ -240,13 +240,13 @@ The prior CFX-only Gate A/B/C/D sequence is superseded as the overall product ro
 - [x] Built 12-category / 278-non-empty-group catalog (`[ PIANO ]`, `[ DX ]`, `[ ORGAN ]`, `[ ELECTRIC ]`, `[ ACOUSTIC ]`, `[ STRINGS ]`, `[ BRASS ]`, `[ SYNTH ]`, `[ LEAD ]`, `[ PADS ]`, `[ OTHER ]`, `[ DRUM ]`).
 - [x] Preserved original assets and provenance; recorded `UNKNOWN` Kontakt/KSP settings and distribution-rights gate in `docs/KSE_PHASE1_SAMPLE_LIBRARY_INVENTORY.md`.
 
-### Phase 2 — Universal instrument model and platform architecture <DESIGN ONLY proposed — Revision R4>
-- Proposed design document: `docs/KSE_PHASE2_DFD_AND_UNIVERSAL_MANIFEST_DESIGN_PLAN.md` (Revision R4 on PR #42, pending user review and formal design acceptance; **no Phase 2 implementation is authorized**). New specification-level tests (`tools/phase2_design/test_dfd_design_contracts.ps1`) pass 6 checks in Windows CI but do not exercise production C++ DFD code.
-- Define a versioned, validated, reusable instrument-definition format for categories, instruments, articulations, zones, sample references, tuning, gain, envelopes, modulation, group processing, sends and routing.
-- Define a category-based instrument browser contract and loading/unloading lifecycle.
-- Design bounded-memory sample streaming and cache/resource policies for the full library.
-- Map existing KSE-001 through KSE-007 work onto the platform architecture; reuse accepted code and avoid duplicate subsystems.
-- Produce a consolidated architecture/gap review before authorizing implementation work.
+### Phase 2 — Universal instrument model, memory governance and disk-streaming engine <R4 accepted; production implementation authorized 2026-12-27>
+- [x] Formally accepted all four R4 decisions: 492 MiB global hard cap and five pool caps; one RT audio thread plus one DFD worker; maximum phase increment 8.0 with 16,384 default preload frames; explicit `UNKNOWN` states retained with unresolved Kontakt/KSP behavior deferred to Phase 3.
+- [ ] Implement schema v2 manifest types/parser/validation and explicit `Configured`, `Disabled`, `Absent`, `Unsupported`, and `Unknown` states while preserving schema v1 compatibility.
+- [ ] Implement the shared `GlobalAudioMemoryBudget`, reserve-before-allocation behavior, per-pool accounting, RAII rollback and concurrent-load tests.
+- [ ] Implement fixed-capacity DFD rings, worker-only file/decode/cache operations, cancellation/retirement handshake, exact preload-to-stream/loop frame continuity and bounded starvation behavior.
+- [ ] Implement immutable runtime-package publication and off-RT epoch reclamation for consecutive instrument switches.
+- [ ] Add deterministic offline/streaming reference-parity tests, memory and performance measurements, and cross-compiler/CI coverage.
 
 ### Phase 3 — Complete reusable sampler and Synthage-like processing capabilities
 - Close measured gaps in per-voice envelopes/modulation, filter behavior, group processing, EQ, dynamics, sends, convolution/reverb, stereo delay, master processing and instrument-specific event behavior.
@@ -269,14 +269,14 @@ The prior CFX-only Gate A/B/C/D sequence is superseded as the overall product ro
 - Keep automated verification separate from physical-device verification and human listening.
 - A failed automated check blocks the affected change; a passing automated check does not establish sound-quality parity.
 
-**Current immediate next action:** review and, if satisfactory, formally accept **KSE Phase 2 — DFD Streaming & Universal Multi-Instrument Manifest Architecture Design Plan Revision R4** (`docs/KSE_PHASE2_DFD_AND_UNIVERSAL_MANIFEST_DESIGN_PLAN.md`) on PR #42, including its four unresolved decisions in §11. Design acceptance alone does not authorize implementation; obtain separate explicit implementation authorization. Review/accept PR #40 (`KSE-007d`) independently. Keep both PRs separate and unmerged until their respective acceptance gates are met.
+**Current immediate next action:** merge the accepted and CI-green Phase 1/R4 design baseline PR #42 after synchronizing the acceptance record, then begin the first Phase 2 production-code increment on a separate feature branch. Start with the schema/memory-budget foundation, preserve schema v1 behavior, add deterministic unit tests, and verify reserve-before-allocation and complete rollback. PR #40 (`KSE-007d`) remains separate and unchanged; its acceptance gate is independent.
 
 ## 11. Current overall project assessment
 
 - **Portable sampler/DSP foundation:** mature and substantially advanced through KSE-001–KSE-006, including offline rendering, resampling, voice processing, filters, group/bus routing, EQ, dynamics, auxiliary sends and offline convolution.
 - **Live Windows host:** KSE-007a–007c are recorded as merged; KSE-007d remains in progress in PR #40, open/draft/unmerged at the last live GitHub check. Do not merge before its own verification and formal milestone acceptance.
 - **Synthage CFX Premium reference parity:** materially unfinished. Full mapping and configuration evidence is incomplete; corrected test fixture covers only a small MIDI-60 subset; exact KSP/damper behavior, amplifier/modulation parity, full effects/sends behavior and controlled A/B evidence remain gaps.
-- **Full multisample library:** Phase 1 inventory is complete (`20,074` referenced WAV files reconciled `1:1` on disk, `20.982 GiB`, `0` missing/orphaned/invalid headers, `278` non-empty groups across `12` categories), while Kontakt/KSP internals (`UNKNOWN`) and usage/distribution-rights clearance remain open before packaging. Phase 2 DFD & universal manifest design (Revision R4) is proposed on PR #42 pending formal design acceptance; **no Phase 2 implementation is authorized**.
+- **Full multisample library:** Phase 1 inventory is complete (`20,074` referenced WAV files reconciled `1:1` on disk, `20.982 GiB`, `0` missing/orphaned/invalid headers, `278` non-empty groups across `12` categories), while Kontakt/KSP internals (`UNKNOWN`) and usage/distribution-rights clearance remain open before packaging. Phase 2 R4 architecture is accepted and production implementation is authorized; usage/distribution-rights clearance remains a separate release/redistribution gate.
 - **Product UI and mobile backends:** category-based instrument browser/mixer and Android backend remain future product work. The revised product goal requires the UI to browse a multi-instrument library rather than a CFX-only preset.
 - **Overall conclusion:** Kestrel has a strong audio-engine foundation, but the reusable Synthage-like instrument platform, complete library integration and close sound-quality target remain materially unfinished. Do not assign an arbitrary completion percentage without an explicit weighted metric.
 
