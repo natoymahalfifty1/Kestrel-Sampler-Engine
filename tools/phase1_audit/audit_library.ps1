@@ -233,10 +233,10 @@ foreach ($z in $json.zones) {
     } else {
         $baseName = [System.IO.Path]::GetFileName($relRef)
         if ($basenameBuckets.ContainsKey($baseName)) {
-            $matches = $basenameBuckets[$baseName]
-            if ($matches.Count -eq 1 -and -not $relRef.Contains('/')) {
-                $resolvedRel = $matches[0]
-            } elseif ($matches.Count -gt 1) {
+            $basenameMatches = $basenameBuckets[$baseName]
+            if ($basenameMatches.Count -eq 1 -and -not $relRef.Contains('/')) {
+                $resolvedRel = $basenameMatches[0]
+            } elseif ($basenameMatches.Count -gt 1) {
                 [void]$ambiguousRefs.Add($relRef)
                 continue
             }
