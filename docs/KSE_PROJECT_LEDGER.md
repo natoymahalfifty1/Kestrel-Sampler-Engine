@@ -1,6 +1,6 @@
 # Kestrel Sampler Engine — Canonical Project Ledger
 
-**Revision:** 1.5  
+**Revision:** 1.6  
 **Updated:** 2026-12-27 (Asia/Manila)  
 **Status:** Active — canonical continuity and decision record  
 **Repository:** `natoymahalfifty1/Kestrel-Sampler-Engine`
@@ -110,12 +110,12 @@ Recorded accepted and merged:
 Strict format policy: preserve exact 48 kHz requirement. Do not silently enable WASAPI `AUTOCONVERTPCM` or alter conversion policy without explicit user acceptance.
 
 ### Current live GitHub snapshot (verified 2026-12-27)
-- PR #40 KSE-007d remains OPEN and DRAFT; do not merge until its remaining verification and formal user acceptance.
-- PR #42 (`docs/kse-phase1-closeout-phase2-design`): OPEN, Draft, unmerged — Phase 1 inventory closeout + reproducible audit scripts/tests (`tools/phase1_audit/`) + Phase 2 Design Plan Revision R3 (`docs/KSE_PHASE2_DFD_AND_UNIVERSAL_MANIFEST_DESIGN_PLAN.md`). Pending formal design acceptance; **no Phase 2 implementation is authorized**.
-- PR #41 `docs: define KSE product vision and agent continuity` was merged on 2026-12-27 after its documentation-only diff was reviewed, GitHub reported it mergeable, and Kestrel CI run #199 completed successfully. Squash merge commit: `f3f53b2c6e94e684a772a14655c3a74b2db60b8e`. Current `origin/main` head: `ae89e9deae8907733e7b32528713cd68bde7fc6f`.
+- PR #40 KSE-007d remains OPEN and DRAFT on its separate branch; do not merge until its remaining physical verification and formal user acceptance.
+- PR #42 (`docs/kse-phase1-closeout-phase2-design`): OPEN, Draft, unmerged — Phase 1 inventory closeout + reproducible audit scripts/tests (`tools/phase1_audit/`) + Phase 2 Design Plan Revision R4 and specification-level DFD contract tests (`tools/phase2_design/`). R4 is pending formal user design acceptance; **no Phase 2 implementation is authorized**.
+- PR #41 `docs: define KSE product vision and agent continuity` was merged on 2026-12-27 after its documentation-only diff was reviewed and Kestrel CI run #199 succeeded. Squash merge commit: `f3f53b2c6e94e684a772a14655c3a74b2db60b8e`. Current PR #42 base / `origin/main` head: `ae89e9deae8907733e7b32528713cd68bde7fc6f` (PR #42 is 4 commits ahead, 0 behind at the R3 review; re-query after R4 commits).
 - PR #41 merged six files: `AGENTS.md`, `README.md`, `docs/KSE_NEW_SESSION_START_PROMPT.md`, `docs/KSE_PROJECT_LEDGER.md`, `docs/KSE_SESSION_HANDOFF.md`, and `docs/ROADMAP.md`.
 - Confirmed merged history includes PR #21 (KSE-005 IMP-011), #26 (DSP-004), #28 (DSP-005a), #29 (DSP-005b), #36 (DSP-007e), and #37–#39 (KSE-007a–c). Re-query GitHub before relying on this snapshot.
-- The Phase 0 project continuity/product-vision alignment is complete and present on `main`. The next product workstream is Phase 1: full sample-library and instrument inventory.
+- Phase 0 product-vision alignment and Phase 1 sample-library inventory are complete. The next product workstream is Phase 2 design review and formal acceptance, not further Phase 1 inventory or implementation.
 
 ## 6. Synthage evidence set
 
@@ -240,8 +240,8 @@ The prior CFX-only Gate A/B/C/D sequence is superseded as the overall product ro
 - [x] Built 12-category / 278-non-empty-group catalog (`[ PIANO ]`, `[ DX ]`, `[ ORGAN ]`, `[ ELECTRIC ]`, `[ ACOUSTIC ]`, `[ STRINGS ]`, `[ BRASS ]`, `[ SYNTH ]`, `[ LEAD ]`, `[ PADS ]`, `[ OTHER ]`, `[ DRUM ]`).
 - [x] Preserved original assets and provenance; recorded `UNKNOWN` Kontakt/KSP settings and distribution-rights gate in `docs/KSE_PHASE1_SAMPLE_LIBRARY_INVENTORY.md`.
 
-### Phase 2 — Universal instrument model and platform architecture <DESIGN ONLY proposed — Revision R3>
-- Proposed design document: `docs/KSE_PHASE2_DFD_AND_UNIVERSAL_MANIFEST_DESIGN_PLAN.md` (Revision R3 on PR #42, pending user review and formal design acceptance; **no Phase 2 implementation is authorized**).
+### Phase 2 — Universal instrument model and platform architecture <DESIGN ONLY proposed — Revision R4>
+- Proposed design document: `docs/KSE_PHASE2_DFD_AND_UNIVERSAL_MANIFEST_DESIGN_PLAN.md` (Revision R4 on PR #42, pending user review and formal design acceptance; **no Phase 2 implementation is authorized**).
 - Define a versioned, validated, reusable instrument-definition format for categories, instruments, articulations, zones, sample references, tuning, gain, envelopes, modulation, group processing, sends and routing.
 - Define a category-based instrument browser contract and loading/unloading lifecycle.
 - Design bounded-memory sample streaming and cache/resource policies for the full library.
@@ -269,14 +269,14 @@ The prior CFX-only Gate A/B/C/D sequence is superseded as the overall product ro
 - Keep automated verification separate from physical-device verification and human listening.
 - A failed automated check blocks the affected change; a passing automated check does not establish sound-quality parity.
 
-**Current immediate next action:** review and formally accept **KSE Phase 2 — DFD Streaming & Universal Multi-Instrument Manifest Architecture Design Plan** (`docs/KSE_PHASE2_DFD_AND_UNIVERSAL_MANIFEST_DESIGN_PLAN.md`) and separately review/accept **PR #40** (`KSE-007d`). No Phase 2 or Phase 3 implementation is authorized until design acceptance.
+**Current immediate next action:** review and, if satisfactory, formally accept **KSE Phase 2 — DFD Streaming & Universal Multi-Instrument Manifest Architecture Design Plan Revision R4** (`docs/KSE_PHASE2_DFD_AND_UNIVERSAL_MANIFEST_DESIGN_PLAN.md`) on PR #42, including its four unresolved decisions in §11. Design acceptance alone does not authorize implementation; obtain separate explicit implementation authorization. Review/accept PR #40 (`KSE-007d`) independently. Keep both PRs separate and unmerged until their respective acceptance gates are met.
 
 ## 11. Current overall project assessment
 
 - **Portable sampler/DSP foundation:** mature and substantially advanced through KSE-001–KSE-006, including offline rendering, resampling, voice processing, filters, group/bus routing, EQ, dynamics, auxiliary sends and offline convolution.
 - **Live Windows host:** KSE-007a–007c are recorded as merged; KSE-007d remains in progress in PR #40, open/draft/unmerged at the last live GitHub check. Do not merge before its own verification and formal milestone acceptance.
 - **Synthage CFX Premium reference parity:** materially unfinished. Full mapping and configuration evidence is incomplete; corrected test fixture covers only a small MIDI-60 subset; exact KSP/damper behavior, amplifier/modulation parity, full effects/sends behavior and controlled A/B evidence remain gaps.
-- **Full multisample library:** Phase 1 inventory is complete (`20,074` referenced WAV files reconciled `1:1` on disk, `20.982 GiB`, `0` missing/orphaned/invalid headers, `278` non-empty groups across `12` categories), while Kontakt/KSP internals (`UNKNOWN`) and usage/distribution-rights clearance remain open before packaging. Phase 2 DFD & universal manifest design (Revision R3) is proposed on PR #42 pending formal design acceptance; **no Phase 2 implementation is authorized**.
+- **Full multisample library:** Phase 1 inventory is complete (`20,074` referenced WAV files reconciled `1:1` on disk, `20.982 GiB`, `0` missing/orphaned/invalid headers, `278` non-empty groups across `12` categories), while Kontakt/KSP internals (`UNKNOWN`) and usage/distribution-rights clearance remain open before packaging. Phase 2 DFD & universal manifest design (Revision R4) is proposed on PR #42 pending formal design acceptance; **no Phase 2 implementation is authorized**.
 - **Product UI and mobile backends:** category-based instrument browser/mixer and Android backend remain future product work. The revised product goal requires the UI to browse a multi-instrument library rather than a CFX-only preset.
 - **Overall conclusion:** Kestrel has a strong audio-engine foundation, but the reusable Synthage-like instrument platform, complete library integration and close sound-quality target remain materially unfinished. Do not assign an arbitrary completion percentage without an explicit weighted metric.
 
