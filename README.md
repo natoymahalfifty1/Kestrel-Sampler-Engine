@@ -36,7 +36,7 @@ The target is to approach Synthage's sound and behavior as closely as controlled
 - The portable sampler/DSP foundation through KSE-006 is substantially advanced.
 - KSE-007a, 007b and 007c are recorded as merged; KSE-007d remains open in Draft PR #40 with its own verification and formal acceptance gate.
 - PR #41 established the project-vision and agent-continuity documents on `main`; squash merge: `f3f53b2c6e94e684a772a14655c3a74b2db60b8e`.
-- Phase 1 full sample-library inventory and strict audit are complete. See `docs/KSE_PHASE1_SAMPLE_LIBRARY_INVENTORY.md` and `tools/phase1_audit/` for the report and reproducible audit procedure.
+- Phase 1 full sample-library inventory and strict audit are complete. The corrected R4 audit was rerun on 2026-12-27 over all 20,074 WAVs and again returned zero missing, orphaned, ambiguous, duplicate-basename or structurally invalid files. See `docs/KSE_PHASE1_SAMPLE_LIBRARY_INVENTORY.md` and `tools/phase1_audit/` for the report and reproducible audit procedure.
 - Phase 2 DFD streaming and universal manifest architecture is proposed as design-only Revision R4 on Draft PR #42. It is pending formal design acceptance; no Phase 2 implementation is authorized.
 
 ## Project continuity for every agent
