@@ -53,18 +53,14 @@
 - [x] Keep README, roadmap, root agent instructions and session handoff synchronized.
 - [x] Review and merge documentation-only PR #41 after successful CI run #199.
 
-### Phase 1 — Full sample-library and instrument inventory
-- [ ] Reconcile the reported 20,074 unique sample references against actual local audio assets.
-- [ ] Inventory actual files, hashes, formats, durations, sample rates, channels, storage size, missing/orphaned references and duplicates.
-- [ ] Build instrument/category/group/articulation/mapping/configuration catalog.
-- [ ] Audit source provenance and usage/distribution rights before packaging or redistribution.
-- [ ] Deliver a completeness report and unresolved-evidence register.
+### Phase 1 — Full sample-library and instrument inventory <complete 2026-12-27>
+- [x] Reconciled `20,074` unique sample references against `20,074` physical `.wav` files (`20.982 GiB`, `0` missing, `0` orphaned, `0` invalid headers).
+- [x] Inventoried hashes (`115` SHA-256 duplicate pairs), formats (`11,025`/`22,050`/`48,000 Hz`, 16/24-bit PCM, mono/stereo), durations (`148.55` hours), and frames (`6,193,773,522`).
+- [x] Built 12-category / 278-non-empty-group / 38,274-zone catalog (`7,246` cross-group shared samples, `5,736` looped zones).
+- [x] Documented source provenance, `UNKNOWN` Kontakt/KSP fields, and distribution-rights gate (`docs/KSE_PHASE1_SAMPLE_LIBRARY_INVENTORY.md`).
 
-### Phase 2 — Universal instrument model and architecture
-- [ ] Define validated, versioned instrument definitions independent of any one piano.
-- [ ] Define category browser, instrument loading/unloading, presets/state and mixer contracts.
-- [ ] Design bounded-memory sample streaming and cache/resource accounting.
-- [ ] Reconcile existing engine capabilities against the full platform requirements.
+### Phase 2 — Universal instrument model and architecture <design proposed; no implementation authorized>
+- [ ] Review and accept `docs/KSE_PHASE2_DFD_AND_UNIVERSAL_MANIFEST_DESIGN_PLAN.md` (universal manifest, category browser, shared asset deduplication, DFD streaming, loop-aware prefetch, bounded cache/eviction).
 
 ### Phase 3 — Reusable sampler and Synthage-like processing
 - [ ] Close evidence-backed gaps in envelopes, modulation, filters, group processing, EQ, dynamics, sends, convolution, delay, master processing and instrument-specific behavior.

@@ -35,25 +35,11 @@ The Kontakt mapping export for `Synthage_Test_Extract` reports 356 groups, 38,27
 
 ## Current active task
 
-**Phase 0 — Project Continuity and Product-Vision Alignment: COMPLETE (2026-12-27).**
+**Phase 1 — Full Sample-Library and Instrument Inventory: COMPLETE (2026-12-27).**
 
-PR #41 was reviewed and merged after successful CI run #199. Ledger, README, ROADMAP, AGENTS.md, this handoff and the reusable startup prompt are now on `main`.
-
-The next product priority is **Phase 1 — Full Sample-Library and Instrument Inventory**, not another immediate full listening test and not an automatic new DSP implementation.
-
-## Phase 1 expected deliverable
-
-Reconcile mapping exports with actual local sample assets. Report:
-- Actual file count and total bytes.
-- Missing and orphaned references.
-- Duplicate content by hash.
-- Formats, sample rates, channel counts, bit depths and durations.
-- Instrument/category/group/articulation catalog.
-- Key/velocity coverage and mapping/configuration completeness.
-- Provenance, source dependencies and unknown fields.
-- Usage/distribution-rights questions that must be resolved before shipping assets.
-
-Do not claim that 20,074 audio files are all physically present merely because the export reports 20,074 unique references.
+- Independently verified `D:\Synthage WAV Test\Synthage_Mapping_Export.json` (`356` groups, `278` non-empty, `38,274` zones, `20,074` unique references) against `D:\Synthage WAV Test\Synthage_Test_Extract Samples` (`20,074` `.wav` files, `20.982 GiB`, `148.55` hours, `0` missing, `0` orphaned, `0` invalid headers, `115` SHA-256 duplicate pairs / `50.36 MiB`).
+- Full report: `docs/KSE_PHASE1_SAMPLE_LIBRARY_INVENTORY.md`.
+- **Next proposed phase (DESIGN ONLY):** **KSE Phase 2 — DFD Streaming & Universal Multi-Instrument Manifest Architecture** (`docs/KSE_PHASE2_DFD_AND_UNIVERSAL_MANIFEST_DESIGN_PLAN.md`), pending formal design review and acceptance. **No implementation is authorized.** PR #40 (`KSE-007d`) remains open/draft/unmerged and separate.
 
 ## Workflow rules
 

@@ -1,6 +1,6 @@
 # Kestrel Sampler Engine — Canonical Project Ledger
 
-**Revision:** 1.4  
+**Revision:** 1.5  
 **Updated:** 2026-12-27 (Asia/Manila)  
 **Status:** Active — canonical continuity and decision record  
 **Repository:** `natoymahalfifty1/Kestrel-Sampler-Engine`
@@ -232,15 +232,15 @@ The prior CFX-only Gate A/B/C/D sequence is superseded as the overall product ro
 - [x] Preserved PR #40 and its existing KSE-007d scope; no DSP or production-code scope was added.
 - [ ] Continue keeping the Ledger and Session Handoff current after future meaningful changes.
 
-### Phase 1 — Complete sample-library and instrument inventory
-- Reconcile the mapping exports (currently reporting 20,074 unique sample references overall) against the actual available local sample assets.
-- Report actual file counts, missing/orphaned references, duplicate content by hash, formats, sample rates, channel counts, bit depths, durations, total storage, and integrity/hash coverage.
-- Build a catalog of instrument names, categories, groups, articulations, key/velocity coverage and configuration evidence.
-- Identify missing mappings, incomplete instruments, unknown metadata and dependencies on Kontakt/KSP/NCW assets.
-- Preserve original assets and provenance. Establish usage and distribution rights before packaging or redistributing any source assets.
-- Deliver an evidence-backed library inventory and prioritized completeness report.
+### Phase 1 — Complete sample-library and instrument inventory <complete 2026-12-27>
+- [x] Reconciled `D:\Synthage WAV Test\Synthage_Mapping_Export.json` (`356` groups, `38,274` zones, `20,074` unique sample references) against `D:\Synthage WAV Test\Synthage_Test_Extract Samples` (`20,074` `.wav` files, `22,528,828,106` bytes / `20.982 GiB`, `148.55` audio hours).
+- [x] Verified `0` missing references, `0` orphaned files, `0` invalid RIFF/WAVE headers, `7,246` cross-group shared samples, `5,736` single-loop zones (`0` multi-loop zones), `26` fade zones, and `115` SHA-256 duplicate pairs (`52,808,922` bytes / `50.36 MiB`) across `7,628` size-matched candidates.
+- [x] Verified WAV format breakdown (all `AudioFormat=1` PCM): `3,811` mono 11,025 Hz/16-bit, `13,504` stereo 11,025 Hz/16-bit, `448` stereo 11,025 Hz/24-bit, `2,310` stereo 22,050 Hz/16-bit, `1` stereo 48,000 Hz/16-bit.
+- [x] Built 12-category / 278-non-empty-group catalog (`[ PIANO ]`, `[ DX ]`, `[ ORGAN ]`, `[ ELECTRIC ]`, `[ ACOUSTIC ]`, `[ STRINGS ]`, `[ BRASS ]`, `[ SYNTH ]`, `[ LEAD ]`, `[ PADS ]`, `[ OTHER ]`, `[ DRUM ]`).
+- [x] Preserved original assets and provenance; recorded `UNKNOWN` Kontakt/KSP settings and distribution-rights gate in `docs/KSE_PHASE1_SAMPLE_LIBRARY_INVENTORY.md`.
 
-### Phase 2 — Universal instrument model and platform architecture
+### Phase 2 — Universal instrument model and platform architecture <DESIGN ONLY proposed>
+- Proposed design document: `docs/KSE_PHASE2_DFD_AND_UNIVERSAL_MANIFEST_DESIGN_PLAN.md` (pending user review and formal design acceptance; **no implementation authorized**).
 - Define a versioned, validated, reusable instrument-definition format for categories, instruments, articulations, zones, sample references, tuning, gain, envelopes, modulation, group processing, sends and routing.
 - Define a category-based instrument browser contract and loading/unloading lifecycle.
 - Design bounded-memory sample streaming and cache/resource policies for the full library.
@@ -268,7 +268,7 @@ The prior CFX-only Gate A/B/C/D sequence is superseded as the overall product ro
 - Keep automated verification separate from physical-device verification and human listening.
 - A failed automated check blocks the affected change; a passing automated check does not establish sound-quality parity.
 
-**Current immediate next action:** begin Phase 1 — Full Sample-Library and Instrument Inventory. Do not start another full listening cycle as the immediate next task, and do not treat this roadmap update as blanket authorization for new DSP implementation.
+**Current immediate next action:** review and formally accept **KSE Phase 2 — DFD Streaming & Universal Multi-Instrument Manifest Architecture Design Plan** (`docs/KSE_PHASE2_DFD_AND_UNIVERSAL_MANIFEST_DESIGN_PLAN.md`) and separately review/accept **PR #40** (`KSE-007d`). No Phase 2 or Phase 3 implementation is authorized until design acceptance.
 
 ## 11. Current overall project assessment
 
