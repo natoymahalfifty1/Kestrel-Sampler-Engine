@@ -48,10 +48,10 @@
 
 ## Current product workstreams — proposed sequence, not blanket implementation authorization
 
-### Phase 0 — Project continuity and product-vision alignment
-- [ ] Update the canonical Ledger to the multi-instrument Synthage-like platform vision.
-- [ ] Keep README, roadmap, root agent instructions and session handoff synchronized.
-- [ ] Verify PR #41 documentation diff and merge only when the documentation change is reviewed and ready.
+### Phase 0 — Project continuity and product-vision alignment <complete 2026-12-27>
+- [x] Update the canonical Ledger to the multi-instrument Synthage-like platform vision.
+- [x] Keep README, roadmap, root agent instructions and session handoff synchronized.
+- [x] Review and merge documentation-only PR #41 after successful CI run #199.
 
 ### Phase 1 — Full sample-library and instrument inventory
 - [ ] Reconcile the reported 20,074 unique sample references against actual local audio assets.
