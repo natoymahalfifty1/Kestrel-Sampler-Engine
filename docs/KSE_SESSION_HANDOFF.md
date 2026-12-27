@@ -22,7 +22,7 @@ The Kontakt mapping export for `Synthage_Test_Extract` reports 356 groups, 38,27
 
 - Repository: `natoymahalfifty1/Kestrel-Sampler-Engine`; default branch: `main`.
 - PR #40: KSE-007d Windows host/diagnostics; OPEN, Draft, unmerged at the last live check. Do not merge before its own verification and formal user acceptance.
-- PR #41: documentation branch `docs/kse-project-ledger`; OPEN and not merged at last verification. It contains Ledger Revision 1.3, updated README and ROADMAP, root AGENTS.md, this handoff, and a reusable new-session startup prompt. These files are not yet in main. Always query the live PR head, mergeability and ahead/behind status rather than relying on a saved SHA.
+- PR #41 `docs: define KSE product vision and agent continuity` was merged on 2026-12-27 after successful CI run #199. Squash merge commit: `${mergeSha}`. All six documentation files are now on `main`.
 - KSE-007a/#37, KSE-007b/#38 and KSE-007c/#39 are recorded as merged. Verify latest GitHub state before relying on this snapshot.
 
 ## Existing technical context
@@ -35,11 +35,11 @@ The Kontakt mapping export for `Synthage_Test_Extract` reports 356 groups, 38,27
 
 ## Current active task
 
-**Phase 0 — Project Continuity and Product-Vision Alignment.**
+**Phase 0 — Project Continuity and Product-Vision Alignment: COMPLETE (2026-12-27).**
 
-The documentation updates have been written on PR #41. Remaining Phase 0 work: review the complete PR diff, run documentation consistency checks, then merge the documentation PR when it is verified and ready. Do not create another branch or PR for the same documentation work.
+PR #41 was reviewed and merged after successful CI run #199. Ledger, README, ROADMAP, AGENTS.md, this handoff and the reusable startup prompt are now on `main`.
 
-After Phase 0, the next product priority is **Phase 1 — Full Sample-Library and Instrument Inventory**, not another immediate full listening test and not an automatic new DSP implementation.
+The next product priority is **Phase 1 — Full Sample-Library and Instrument Inventory**, not another immediate full listening test and not an automatic new DSP implementation.
 
 ## Phase 1 expected deliverable
 
