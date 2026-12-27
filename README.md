@@ -2,7 +2,7 @@
 
 Kestrel is an independent, reusable **multisample virtual-instrument platform and application** built around a portable C++ sampler and DSP engine. Its product direction is Synthage-like: users browse instrument categories, choose an instrument, and play it through a shared engine with per-instrument sample mappings, articulations, modulation, effects and routing.
 
-The application is not limited to the CFX Premium piano. The extracted Synthage library is the intended initial instrument source collection, subject to complete asset reconciliation, provenance review and confirmation of applicable usage/distribution rights. The current Kontakt mapping export reports 20,074 unique sample references overall; the actual on-disk asset set and each instrument's completeness still need to be verified.
+The application is not limited to the CFX Premium piano. The Phase 1 inventory (2026-12-27) reconciled the Kontakt mapping export for Synthage_Test_Extract against the local extracted WAV directory: 20,074 unique sample references matched 20,074 physical WAV files (20.982 GiB), with zero missing references, orphaned files, ambiguous references, duplicate basenames, or structurally invalid WAV headers. The export represents one Kontakt instrument containing 356 groups and 38,274 zones; the 278 non-empty groups are not 278 proven standalone instruments. Per-instrument Kontakt/KSP behavior remains partly UNKNOWN, and usage/distribution rights must be confirmed before packaging or redistribution.
 
 ## Product goals
 
@@ -34,9 +34,10 @@ The target is to approach Synthage's sound and behavior as closely as controlled
 ## Current direction (2026-12-27)
 
 - The portable sampler/DSP foundation through KSE-006 is substantially advanced.
-- KSE-007a, 007b and 007c are recorded as merged; KSE-007d is still open in Draft PR #40 and must retain its separate acceptance gate.
-- The canonical Project Ledger Revision 1.4 and agent/session continuity documents were merged into `main` via PR #41 on 2026-12-27 (CI run #199 passed).
-- The next product task after documentation alignment is a full sample-library and instrument inventory, followed by universal instrument-model and architecture work.
+- KSE-007a, 007b and 007c are recorded as merged; KSE-007d remains open in Draft PR #40 with its own verification and formal acceptance gate.
+- PR #41 established the project-vision and agent-continuity documents on `main`; squash merge: `f3f53b2c6e94e684a772a14655c3a74b2db60b8e`.
+- Phase 1 full sample-library inventory and strict audit are complete. See `docs/KSE_PHASE1_SAMPLE_LIBRARY_INVENTORY.md` and `tools/phase1_audit/` for the report and reproducible audit procedure.
+- Phase 2 DFD streaming and universal manifest architecture is proposed as design-only Revision R4 on Draft PR #42. It is pending formal design acceptance; no Phase 2 implementation is authorized.
 
 ## Project continuity for every agent
 
