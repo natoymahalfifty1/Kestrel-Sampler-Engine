@@ -1,81 +1,91 @@
-# Kestrel Roadmap
+# Kestrel Product Roadmap
 
-## KSE-001 — Portable Core Foundation (verified)
-- [x] GitHub repository created and verified.
-- [x] C++20 CMake baseline.
-- [x] Minimal AudioBuffer abstraction and unit-test executable.
-- [x] Reference findings and architecture captured.
-- [x] Local configure/build/CTest verified on the user's Windows workstation.
-- [x] Add manifest and WAV metadata model.
+**Current product direction:** a reusable, Synthage-like multisample virtual-instrument platform and application, with category-based instrument selection and a large audited multisample library. CFX Premium is the first deep reference instrument, not the product boundary.
 
-**Exit gate:** Clean Windows build, passing tests, no platform-specific code in the core.
+**Source of truth:** `docs/KSE_PROJECT_LEDGER.md`. This roadmap is a navigational summary. Verify current PR/branch state in GitHub; do not infer state from checkboxes alone.
 
-## KSE-002 — WAV Reader and Instrument Manifest (accepted)
-- [x] Versioned JSON manifest (with float-narrowing overflow checks).
-- [x] Safe WAV RIFF parser and decoder (word-pad enforcement, bounded `cbSize`).
-- [x] PCM16/24/32, IEEE float32, and `WAVE_FORMAT_EXTENSIBLE` (`valid_bits == bits_per_sample`) coverage.
-- [x] Header, truncation, endian, overflow and malformed-file tests.
+## Completed / accepted engineering foundation
+
+### KSE-001 — Portable Core Foundation
+- [x] C++20 CMake baseline, AudioBuffer abstraction and test foundation.
+- [x] Initial reference architecture and WAV/instrument metadata model.
+
+### KSE-002 — WAV Reader and Instrument Manifest
+- [x] Versioned JSON manifest and safe WAV RIFF parser/decoder.
+- [x] PCM16/24/32, IEEE float32 and extensible WAV coverage.
+- [x] Malformed-file, truncation, endian, overflow and bounds tests.
 - [x] Sample provenance and local asset path policy.
 
-## KSE-003 — Zone Selector and Velocity Layers (accepted)
-- [x] 88-key map and 9 velocity-layer test fixture.
-- [x] Exact inclusive boundary rules documented.
-- [x] Root key (`0..127`) and tuning (`±1200` cents) validation.
+### KSE-003 — Zone Selector and Velocity Layers
+- [x] 88-key / nine-layer fixture, inclusive velocity boundaries and root-key/tuning validation.
 - [x] Separate normal and damper articulations.
-- [x] Full MIDI key-range bucket construction (`0..127`) without counter wraparound.
-- [x] Invalid articulation enum values explicitly rejected during selector construction and lookup.
-- [x] Windows Release CTest (4/4) and Linux GitHub Actions CI verified.
+- [x] Full MIDI key-range indexing and invalid-articulation rejection.
 
-## KSE-004 — Polyphonic Voice Engine (implemented; pending review)
-- [x] Note-on/off, per-voice IDs (`1..UINT64_MAX`), ADSR envelopes and sustain CC64.
-- [x] Deterministic voice stealing, repeated notes, panic/all-notes-off.
-- [x] Damper selection policy and finite one-shot Release-trigger behavior.
-- [x] Zero-allocation real-time verification and 5/5 CTest suites passing.
+### KSE-004 — Polyphonic Voice Engine
+- [x] Note-on/off, voice IDs, ADSR, sustain CC64, deterministic voice stealing, repeated notes, panic/all-notes-off.
+- [x] Damper selection policy, finite one-shot release behavior and zero-allocation real-time verification.
+- [ ] Reconcile any remaining review/acceptance bookkeeping against GitHub before treating this milestone as formally closed.
 
-## KSE-005 — Offline Renderer and Golden References
-- [x] Accepted KSE-005 v14 design specification (`docs/KSE-005_OFFLINE_RENDERER_SPEC.md`, commit `c42a8c706f482c008f0dffccc9b14433e9cd1f27`).
-- [x] IMP-001 — `BoundedArena` and `StringRef` foundation (PR #6 merged).
-- [x] IMP-002A — `decode_wav_into()` direct planar WAV decoder (PR #7 merged).
-- [x] IMP-002B — `SampleBank` bounded metadata and decoded-sample store (PR #8 merged).
-- [x] IMP-003 — Deterministic Standard MIDI File parser (PR #9 merged).
-- [x] IMP-004 — Portable tick-to-48kHz-frame scheduler (PR #10 merged).
-- [x] IMP-005 — Sample-exact `VoiceEngine::slot_voice_id()` and `advance_slot_envelope()` (PR #11 merged).
-- [x] IMP-006 — Arena-backed `BoundedZoneSelector` and `VoiceEngine` overload (PR #12 merged).
-- [x] IMP-007 — `SampleCursor` and sample playback core (accepted; PR #13 merged to `main`, merge commit `229069a2fe7dbc17b9f74103959b76a1d39a8349`).
-- [x] IMP-008 — Bounded-block float32 WAV stream writer (accepted; PR #16 merged to `main`, merge commit `955a577dbde62ddc8a15380ed1ab499651434826`).
-- [x] IMP-009 — Integrated offline MIDI-to-WAV renderer (accepted; PR #18 merged to `main`, merge commit `4775fdbc42345276485b8734891dfc077e074753`).
-- [x] IMP-010 — Deterministic audio analysis and FFT report (accepted; PR #20 merged to `main`, merge commit `c890aa417c2905eed9a17a2ca6bc8d5abb787854`).
-- [ ] IMP-011 — Controlled golden reference renders and matched-loudness listening tests (implemented; pending independent review and user listening).
+### KSE-005 — Offline Renderer and Golden References
+- [x] IMP-001 through IMP-010 implementation milestones recorded complete/merged.
+- [x] IMP-011 controlled golden reference renders and matched-loudness listening package — merged via PR #21 (2026-12-20).
 
-## KSE-006 — Playback Quality and DSP
-- [x] DSP-001a / DSP-001b — Linear, CubicHermite4, and WindowedSinc32 resampling (merged).
-- [x] DSP-002 — Velocity-to-amplitude curves (merged).
-- [x] DSP-003 — Per-voice State-Variable Filter & modulation (merged).
-- [x] DSP-004 — Group/bus routing and per-group/per-bus SVF (merged).
-- [x] DSP-005a — Per-bus and master 4-band Parametric EQ (merged via PR #28).
-- [x] DSP-005b — Per-bus and master peak-only Dynamics Compressor (merged and accepted via PR #29).
-- [x] DSP-006 IMP-001 — Auxiliary routing API, resolved plan representation, and off-RT validation (accepted as part of DSP-006 formal acceptance on 2026-12-25).
-- [x] DSP-006 IMP-002 — Auxiliary scratch/state allocation, 16 MiB accounting, candidate-state commit, and RT preflight (accepted as part of DSP-006 formal acceptance on 2026-12-25).
-- [x] DSP-006 IMP-003 — Deterministic pre/post-fader send accumulation, auxiliary return DSP, master integration, and aux tail handling (accepted as part of DSP-006 formal acceptance on 2026-12-25; no convolution/reverb or live plan publication).
-- [x] LST-001 — DSP-006 auxiliary sends listening evidence pack (accepted via user-authorized objective signal-quality review on 2026-12-25; GCC/Clang/MSVC and CI verified).
-- [x] DSP-007 — Partitioned Convolution Reverb (accepted 2026-12-25 after implementation across PR #32/#33/#34/#35/#36; DSP-007e benchmark evidence, 15-file reproducible listening pack, 26/26 Release CTest on MSVC/GCC/Clang, CI #169, independent PCM signal-quality checks, and the user's explicit acceptance of delegated objective signal-quality review. Human playback audition was not performed or claimed; the user explicitly accepted this alternative basis for this milestone).
+### KSE-006 — Playback Quality and DSP
+- [x] DSP-001a/001b resampling.
+- [x] DSP-002 velocity-to-amplitude response.
+- [x] DSP-003 per-voice SVF and modulation.
+- [x] DSP-004 group/bus routing and per-group/per-bus SVF (PR #26).
+- [x] DSP-005a parametric EQ (PR #28).
+- [x] DSP-005b peak-only dynamics compressor (PR #29).
+- [x] DSP-006 auxiliary sends.
+- [x] DSP-007 partitioned convolution reverb; PR #36 merged and accepted. The acceptance basis was objective QA; no human playback audition was claimed.
 
-## KSE-007 — Live Windows Host and MIDI
-- [x] **KSE-007a** — Portable `SpscRingBuffer` (non-wrapping generation recovery & `UINT64_MAX` fail-closed disablement), `LiveMidiEvent`, `SamplerSession` (rejecting live convolution, `base_phase_increment_` sidecar preserving 48-byte `SampleCursor`), and shared live/offline `offline_renderer` path (accepted and merged via PR #37, commit `54137c54cdd53c0bd0e0e050220ff19f37ad1ad6`).
-- [x] **KSE-007b** — `VoiceEngine` channel pitch-bend state + `SamplerSession` coordination (`±2` st default, asymmetric 14-bit normalization), `NoteOn` vel `0` -> `NoteOff`, `CC120` All Sound Off, `CC123` All Notes Off (accepted and merged via PR #38, commit `c38f14fb9bdf864e68588d6a54d81f98e928fb43`).
-- [ ] **KSE-007c** — `kestrel_platform_windows`: WASAPI Shared Mode + MMCSS (`Pro Audio` -> `Audio` -> degraded) + `IMidiInputDevice` (`WinMM` initial backend) + `LiveSessionController` (implemented; pending independent review).
-- [ ] **KSE-007d** — `kestrel_win_host` CLI host, live device latency/xrun diagnostics, and user device listening acceptance.
+### KSE-007 — Live Windows Host and MIDI
+- [x] KSE-007a portable live event/session foundation — PR #37 merged.
+- [x] KSE-007b pitch bend and MIDI channel event behavior — PR #38 merged.
+- [x] KSE-007c Windows WASAPI/WinMM host foundation and session controller — PR #39 merged.
+- [ ] KSE-007d Windows host CLI, diagnostics and device verification — PR #40 open, Draft and unmerged at last verification. Preserve its defined scope and obtain formal user acceptance before merging. See the Ledger for exact head SHA, CI and physical-verification state.
 
-## KSE-008 — Instrument Browser and Mixer UI
-- Grouped instrument browser.
-- Per-instrument faders and bus routing.
-- Presets and saved state.
-- UI remains separate from the real-time core.
+## Current product workstreams — proposed sequence, not blanket implementation authorization
 
-## KSE-009 — Android Backend
-- Oboe/AAudio integration as a platform adapter.
-- Android MIDI support and device tests.
-- Reuse the same sampler core; no Inpraise APK dependency.
+### Phase 0 — Project continuity and product-vision alignment
+- [ ] Update the canonical Ledger to the multi-instrument Synthage-like platform vision.
+- [ ] Keep README, roadmap, root agent instructions and session handoff synchronized.
+- [ ] Verify PR #41 documentation diff and merge only when the documentation change is reviewed and ready.
 
-## Milestone policy
-No milestone is accepted solely because code compiles. Every milestone must include tests, exact build evidence, known limitations and a user listening/device test when audio behavior is involved.
+### Phase 1 — Full sample-library and instrument inventory
+- [ ] Reconcile the reported 20,074 unique sample references against actual local audio assets.
+- [ ] Inventory actual files, hashes, formats, durations, sample rates, channels, storage size, missing/orphaned references and duplicates.
+- [ ] Build instrument/category/group/articulation/mapping/configuration catalog.
+- [ ] Audit source provenance and usage/distribution rights before packaging or redistribution.
+- [ ] Deliver a completeness report and unresolved-evidence register.
+
+### Phase 2 — Universal instrument model and architecture
+- [ ] Define validated, versioned instrument definitions independent of any one piano.
+- [ ] Define category browser, instrument loading/unloading, presets/state and mixer contracts.
+- [ ] Design bounded-memory sample streaming and cache/resource accounting.
+- [ ] Reconcile existing engine capabilities against the full platform requirements.
+
+### Phase 3 — Reusable sampler and Synthage-like processing
+- [ ] Close evidence-backed gaps in envelopes, modulation, filters, group processing, EQ, dynamics, sends, convolution, delay, master processing and instrument-specific behavior.
+- [ ] Separate common DSP features from per-instrument configuration.
+- [ ] Implement through reviewed phases with automated tests, performance evidence and explicit authorization.
+
+### Phase 4 — Library and application integration
+- [ ] Integrate multi-instrument catalog and category browser.
+- [ ] Support loading and switching representative instruments.
+- [ ] Add mixer, routing and saved instrument state while keeping UI out of the real-time core.
+
+### Phase 5 — Consolidated quality evaluation
+- [ ] Broad mapping/articulation/velocity/streaming/DSP/routing/performance tests.
+- [ ] Controlled reference renders across representative instruments, including CFX Premium.
+- [ ] Comprehensive human listening at major integration gates, not after every small task.
+- [ ] Evidence-driven correction and optimization cycles.
+
+## Continuous verification policy
+
+- Continue relevant automated unit, integration, regression, cross-compiler and CI tests for every implementation task.
+- Keep automated tests, physical-device verification, and human listening as distinct evidence categories.
+- A passing build or test suite does not establish Synthage sound-quality parity.
+- Exact Synthage replication is not promised; target the closest defensible sound/behavior match supported by evidence and technical constraints.
+
