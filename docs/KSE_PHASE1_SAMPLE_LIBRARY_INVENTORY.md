@@ -47,7 +47,7 @@ All `20,074` WAV files in `D:\Synthage WAV Test\Synthage_Test_Extract Samples` p
 - **Orphaned audio files:** **`0`** (100% of disk files are referenced by at least one zone).
 - **Cross-group sample sharing:** `7,246` unique WAV files are referenced by `> 1` group, explaining `38,274` total zones mapping to `20,074` unique files.
 - **Duplicate audio content (SHA-256 across all `7,628` size-matched candidate files):**
-  - **Duplicate hash sets:** `115`
+  - **Duplicate hash sets:** `115` (verified strictly `2x:115` two-file pairs = `230` total files)
   - **Extra duplicate files:** `115`
   - **Redundant bytes:** `52,808,922` B (`50.36 MiB`)
   - **Examples:** Drum snare pairs such as `SD_Ludwig_4x14_D#1_127_1.wav == SD_Ludwig_4x14_D1_127_1.wav`, `SD_Zildjian_6.5x14_D#1_95_1.wav == SD_Zildjian_6.5x14_D1_95_1.wav`, `SD_Gretsch_5x14_D#1_127_2.wav == SD_Gretsch_5x14_D1_127_2.wav`.
@@ -119,7 +119,7 @@ All `20,074` WAV files in `D:\Synthage WAV Test\Synthage_Test_Extract Samples` p
 
 ## 7. Independent Audit Verification (2026-12-27)
 
-An independent verification pass was executed against `inventory_audit.ps1`, `catalog_audit.ps1`, `task-6941.log`, `group_catalog.csv`, `Synthage_Mapping_Export.json`, and `D:\Synthage WAV Test\Synthage_Test_Extract Samples`:
+An independent verification pass was executed against `inventory_audit.ps1`, `catalog_audit.ps1`, `task-6941.log`, `group_catalog.csv`, `Synthage_Mapping_Export.json`, and `D:\Synthage WAV Test\Synthage_Test_Extract Samples`. A sanitized, parameterized reproduction script (`tools/phase1_audit/audit_library.ps1`) and aggregate machine-readable summary (`tools/phase1_audit/phase1_aggregate_summary.json`) are committed alongside this report without proprietary assets.
 
 1. **Stale progress line resolution:** During the initial Phase 1 execution, `task-6941` exceeded the 10 s synchronous wait threshold and emitted an interim status message (*"Scanning all 20,074 WAV headers and computing SHA-256 duplicate hashes. Waiting for completion."*). `task-6941.log` (lines 1–27) confirms `task-6941` subsequently ran to completion in `1m26s` with exit code `0`.
 2. **Hash audit completeness:** `inventory_audit.ps1` bucketed all `20,074` files by exact `FileInfo.Length` and computed SHA-256 on all `7,628` files in buckets with `Count > 1`. Because files of unequal byte length cannot have identical SHA-256 digests, this guarantees zero missed duplicates.
