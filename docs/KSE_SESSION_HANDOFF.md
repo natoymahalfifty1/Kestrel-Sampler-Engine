@@ -22,8 +22,7 @@ The Kontakt mapping export for `Synthage_Test_Extract` reports 356 groups, 38,27
 
 - Repository: `natoymahalfifty1/Kestrel-Sampler-Engine`; default branch: `main`.
 - PR #40: KSE-007d Windows host/diagnostics; OPEN, Draft, unmerged at the last live check. Do not merge before its own verification and formal user acceptance.
-- PR #41: documentation branch `docs/kse-project-ledger`; OPEN, not merged. Latest observed head `25f971e6e1dfee197608b22142ae1f61938fbdf5`; branch is 8 commits ahead of main and 0 behind.
-- PR #41 contains Ledger Revision 1.3, updated README and ROADMAP, root AGENTS.md, this handoff, and a reusable new-session startup prompt. These files are not yet in main.
+- PR #41: documentation branch `docs/kse-project-ledger`; OPEN and not merged at last verification. It contains Ledger Revision 1.3, updated README and ROADMAP, root AGENTS.md, this handoff, and a reusable new-session startup prompt. These files are not yet in main. Always query the live PR head, mergeability and ahead/behind status rather than relying on a saved SHA.
 - KSE-007a/#37, KSE-007b/#38 and KSE-007c/#39 are recorded as merged. Verify latest GitHub state before relying on this snapshot.
 
 ## Existing technical context
