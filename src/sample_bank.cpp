@@ -29,6 +29,19 @@
 #endif
 
 namespace kestrel {
+
+namespace detail {
+namespace {
+void (*g_post_preflight_hook)(void*) = nullptr;
+void* g_post_preflight_hook_ctx = nullptr;
+} // namespace
+
+void set_sample_bank_post_preflight_hook_for_test(void (*hook)(void*), void* ctx) noexcept {
+    g_post_preflight_hook = hook;
+    g_post_preflight_hook_ctx = ctx;
+}
+} // namespace detail
+
 namespace {
 
 struct ZonePathRef final {
@@ -36,11 +49,45 @@ struct ZonePathRef final {
     std::size_t zone_index;
 };
 
+struct UniqueAssetPreflight final {
+    std::uint32_t sample_rate;
+    std::uint16_t channel_count;
+    std::uint16_t bits_per_sample;
+    std::uint16_t block_align;
+    WavSampleFormat format;
+    std::uint64_t frame_count;
+    std::size_t data_offset;
+    std::size_t data_size;
+    std::uint64_t initial_file_size;
+    std::size_t run_start;
+    std::size_t run_end;
+    std::size_t sample_count;
+    std::size_t exact_bytes;
+
+    [[nodiscard]] WavMetadata to_wav_metadata() const noexcept {
+        return WavMetadata{
+            sample_rate,
+            channel_count,
+            bits_per_sample,
+            block_align,
+            format,
+            frame_count,
+            data_offset,
+            data_size
+        };
+    }
+};
+
 static_assert(std::is_trivially_default_constructible_v<ZonePathRef>);
 static_assert(std::is_trivially_copyable_v<ZonePathRef>);
 static_assert(std::is_trivially_destructible_v<ZonePathRef>);
 static_assert(std::is_aggregate_v<ZonePathRef>);
 static_assert(alignof(ZonePathRef) <= kestrel::BoundedArena::kMaxAlignment);
+
+static_assert(std::is_trivially_default_constructible_v<UniqueAssetPreflight>);
+static_assert(std::is_trivially_copyable_v<UniqueAssetPreflight>);
+static_assert(std::is_trivially_destructible_v<UniqueAssetPreflight>);
+static_assert(alignof(UniqueAssetPreflight) <= kestrel::BoundedArena::kMaxAlignment);
 
 [[nodiscard]] SampleBankLoadResult make_error(
     const SampleBankErrorCode code,
@@ -603,30 +650,38 @@ SampleBankLoadResult load_sample_bank(
 
     const std::size_t zone_count = manifest.zones.size();
 
-    // Temporary reservations for deduplication and bounded WAV decoder scratch
-    // (automatically released on return via RAII).
+    // Temporary reservations for deduplication, preflight records, and bounded
+    // WAV decoder scratch. Declared BEFORE temporary arenas so every arena is
+    // destroyed before temp_guard releases its reservations.
     BudgetReservationGuard temp_guard(budget);
-
-    // Temporary bounded deduplication arena (scoped to load_sample_bank()).
     BoundedArena dedup_arena;
+    BoundedArena scratch_arena;
     std::span<ZonePathRef> dedup_refs;
+    std::span<UniqueAssetPreflight> preflight_records;
+    std::span<std::uint8_t> scratch_bytes;
     std::size_t unique_asset_count = 0U;
     std::size_t unique_path_bytes = 0U;
     std::size_t zone_id_bytes = 0U;
+    std::size_t total_decoded_bytes = 0U;
 
     if (zone_count > 0U) {
-        std::size_t dedup_bytes = 0U;
-        if (!checked_mul(zone_count, sizeof(ZonePathRef), dedup_bytes)) {
+        std::size_t temp_meta_bytes = 0U;
+        if (!checked_align_add(temp_meta_bytes, alignof(ZonePathRef), zone_count, sizeof(ZonePathRef)) ||
+            !checked_align_add(temp_meta_bytes, alignof(UniqueAssetPreflight), zone_count, sizeof(UniqueAssetPreflight))) {
             return make_error(
                 SampleBankErrorCode::MetadataLimitExceeded,
-                "dedup arena size overflows size_t");
+                "temporary preflight arena size overflows size_t");
         }
-        if (!temp_guard.try_reserve(AudioMemoryPool::MetadataAndSelector, dedup_bytes)) {
+
+        // Reserve ALL temporary pools before allocating any temporary arena.
+        if (!temp_guard.try_reserve(AudioMemoryPool::MetadataAndSelector, temp_meta_bytes) ||
+            !temp_guard.try_reserve(AudioMemoryPool::DecoderScratch, kSampleBankDecoderScratchBytes)) {
             return make_error(
                 SampleBankErrorCode::MemoryBudgetExceeded,
-                "deduplication arena exceeds MetadataAndSelector global budget");
+                "temporary deduplication or decoder scratch exceeds global budget");
         }
-        auto dedup_opt = BoundedArena::create(dedup_bytes);
+
+        auto dedup_opt = BoundedArena::create(temp_meta_bytes);
         if (!dedup_opt.has_value()) {
             return make_error(
                 SampleBankErrorCode::MetadataLimitExceeded,
@@ -638,6 +693,26 @@ SampleBankLoadResult load_sample_bank(
             return make_error(
                 SampleBankErrorCode::MetadataLimitExceeded,
                 "failed to allocate ZonePathRef array");
+        }
+        preflight_records = dedup_arena.allocate_array<UniqueAssetPreflight>(zone_count);
+        if (preflight_records.empty()) {
+            return make_error(
+                SampleBankErrorCode::MetadataLimitExceeded,
+                "failed to allocate UniqueAssetPreflight array");
+        }
+
+        auto scratch_opt = BoundedArena::create(kSampleBankDecoderScratchBytes);
+        if (!scratch_opt.has_value()) {
+            return make_error(
+                SampleBankErrorCode::MemoryBudgetExceeded,
+                "failed to allocate bounded decoder scratch arena");
+        }
+        scratch_arena = std::move(*scratch_opt);
+        scratch_bytes = scratch_arena.allocate_array<std::uint8_t>(kSampleBankDecoderScratchBytes);
+        if (scratch_bytes.size() != kSampleBankDecoderScratchBytes) {
+            return make_error(
+                SampleBankErrorCode::MemoryBudgetExceeded,
+                "failed to reserve decoder scratch byte span");
         }
 
         for (std::size_t i = 0U; i < zone_count; ++i) {
@@ -707,18 +782,153 @@ SampleBankLoadResult load_sample_bank(
             "required metadata arena bytes exceed configured max_metadata_bytes");
     }
 
-    // Single authoritative cleanup owner throughout construction.
+    // Phase A: Preflight every unique WAV asset (metadata + zone bounds + exact decoded bytes)
+    // BEFORE reserving or allocating any retained SampleBank storage.
+    {
+        std::size_t ref_cursor = 0U;
+        std::size_t asset_index = 0U;
+        while (ref_cursor < zone_count) {
+            const std::string_view rel_path = as_string_view(dedup_refs[ref_cursor].path);
+            std::size_t run_end = ref_cursor + 1U;
+            while (run_end < zone_count && as_string_view(dedup_refs[run_end].path) == rel_path) {
+                ++run_end;
+            }
+
+            std::filesystem::path candidate;
+            if (!resolve_and_verify_asset_path(canonical_root, rel_path, candidate, error)) {
+                return SampleBankLoadResult{std::nullopt, std::move(error)};
+            }
+
+            std::ifstream file(candidate, std::ios::binary | std::ios::ate);
+            if (!file) {
+                return make_error(
+                    SampleBankErrorCode::WavLoadFailed,
+                    "failed to open WAV asset file");
+            }
+            const std::ifstream::pos_type end_pos = file.tellg();
+            if (end_pos < 0) {
+                return make_error(
+                    SampleBankErrorCode::WavLoadFailed,
+                    "failed to determine WAV asset file size");
+            }
+            const std::uint64_t file_size_u64 = static_cast<std::uint64_t>(end_pos);
+            if (file_size_u64 > static_cast<std::uint64_t>(config.max_wav_file_bytes)) {
+                return make_error(
+                    SampleBankErrorCode::MemoryBudgetExceeded,
+                    "WAV file exceeds configured max_wav_file_bytes");
+            }
+            if (file_size_u64 == 0ULL) {
+                return make_error(
+                    SampleBankErrorCode::WavLoadFailed,
+                    "WAV asset file is empty");
+            }
+
+            const WavMetadataResult meta_res =
+                parse_wav_metadata_stream(file, file_size_u64, scratch_bytes);
+            if (!meta_res.ok()) {
+                return make_error(
+                    SampleBankErrorCode::WavLoadFailed,
+                    meta_res.error.message);
+            }
+
+            std::error_code fs_ec;
+            const std::uint64_t fs_size_after_meta = std::filesystem::file_size(candidate, fs_ec);
+            if (fs_ec || fs_size_after_meta != file_size_u64) {
+                return make_error(
+                    SampleBankErrorCode::WavLoadFailed,
+                    "WAV asset file size mutated during metadata parsing");
+            }
+
+            const WavMetadata& meta = *meta_res.metadata;
+            if (meta.channel_count != 1U && meta.channel_count != 2U) {
+                return make_error(
+                    SampleBankErrorCode::UnsupportedChannelCount,
+                    "SampleBank supports only mono (1) or stereo (2) WAV assets");
+            }
+            if (meta.frame_count == 0U) {
+                return make_error(
+                    SampleBankErrorCode::WavLoadFailed,
+                    "WAV asset contains zero frames");
+            }
+
+            for (std::size_t r = ref_cursor; r < run_end; ++r) {
+                const ZoneDefinition& zone = manifest.zones[dedup_refs[r].zone_index];
+                if (!validate_zone_against_wav(zone, meta, error)) {
+                    return SampleBankLoadResult{std::nullopt, std::move(error)};
+                }
+            }
+
+            if (meta.frame_count > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+                return make_error(
+                    SampleBankErrorCode::MemoryBudgetExceeded,
+                    "decoded frame count exceeds size_t");
+            }
+            std::size_t sample_count = 0U;
+            std::size_t exact_bytes = 0U;
+            std::size_t projected_decoded = 0U;
+            if (!checked_mul(static_cast<std::size_t>(meta.channel_count),
+                             static_cast<std::size_t>(meta.frame_count),
+                             sample_count) ||
+                !checked_mul(sample_count, sizeof(float), exact_bytes) ||
+                !checked_add(total_decoded_bytes, exact_bytes, projected_decoded)) {
+                return make_error(
+                    SampleBankErrorCode::MemoryBudgetExceeded,
+                    "decoded sample byte calculation overflows size_t");
+            }
+            if (projected_decoded > config.max_decoded_bytes) {
+                return make_error(
+                    SampleBankErrorCode::MemoryBudgetExceeded,
+                    "cumulative decoded sample bytes exceed configured max_decoded_bytes");
+            }
+
+            preflight_records[asset_index] = UniqueAssetPreflight{
+                meta.sample_rate,
+                meta.channel_count,
+                meta.bits_per_sample,
+                meta.block_align,
+                meta.format,
+                meta.frame_count,
+                meta.data_offset,
+                meta.data_size,
+                file_size_u64,
+                ref_cursor,
+                run_end,
+                sample_count,
+                exact_bytes
+            };
+            total_decoded_bytes = projected_decoded;
+            ref_cursor = run_end;
+            ++asset_index;
+        }
+    }
+
+    if (detail::g_post_preflight_hook != nullptr) {
+        detail::g_post_preflight_hook(detail::g_post_preflight_hook_ctx);
+    }
+
+    // Phase B: Reserve ALL retained pools BEFORE any retained allocation.
+    // Once both reservations succeed, no further try_reserve() calls occur on bank.budget_guard_.
     SampleBank bank;
     bank.budget_guard_.emplace(budget);
 
+    if (required_metadata_bytes > 0U &&
+        !bank.budget_guard_->try_reserve(
+            AudioMemoryPool::MetadataAndSelector,
+            required_metadata_bytes)) {
+        return make_error(
+            SampleBankErrorCode::MemoryBudgetExceeded,
+            "retained metadata arena exceeds MetadataAndSelector global budget");
+    }
+    if (total_decoded_bytes > 0U &&
+        !bank.budget_guard_->try_reserve(
+            AudioMemoryPool::SampleRamAndPreload,
+            total_decoded_bytes)) {
+        return make_error(
+            SampleBankErrorCode::MemoryBudgetExceeded,
+            "aggregate decoded sample bytes exceed SampleRamAndPreload global budget");
+    }
+
     if (required_metadata_bytes > 0U) {
-        if (!bank.budget_guard_->try_reserve(
-                AudioMemoryPool::MetadataAndSelector,
-                required_metadata_bytes)) {
-            return make_error(
-                SampleBankErrorCode::MemoryBudgetExceeded,
-                "retained metadata arena exceeds MetadataAndSelector global budget");
-        }
         auto meta_opt = BoundedArena::create(required_metadata_bytes);
         if (!meta_opt.has_value()) {
             return make_error(
@@ -798,40 +1008,10 @@ SampleBankLoadResult load_sample_bank(
         }
     }
 
-    // Bounded <= 4 MiB decoder scratch arena reused across all unique assets.
-    BoundedArena scratch_arena;
-    std::span<std::uint8_t> scratch_bytes;
-    if (unique_asset_count > 0U) {
-        if (!temp_guard.try_reserve(AudioMemoryPool::DecoderScratch, kSampleBankDecoderScratchBytes)) {
-            return make_error(
-                SampleBankErrorCode::MemoryBudgetExceeded,
-                "decoder scratch exceeds DecoderScratch global budget");
-        }
-        auto scratch_opt = BoundedArena::create(kSampleBankDecoderScratchBytes);
-        if (!scratch_opt.has_value()) {
-            return make_error(
-                SampleBankErrorCode::MemoryBudgetExceeded,
-                "failed to allocate bounded decoder scratch arena");
-        }
-        scratch_arena = std::move(*scratch_opt);
-        scratch_bytes = scratch_arena.allocate_array<std::uint8_t>(kSampleBankDecoderScratchBytes);
-        if (scratch_bytes.size() != kSampleBankDecoderScratchBytes) {
-            return make_error(
-                SampleBankErrorCode::MemoryBudgetExceeded,
-                "failed to reserve decoder scratch byte span");
-        }
-    }
-
-    // Load, validate, and decode each unique asset exactly once.
-    std::size_t ref_cursor = 0U;
-    std::size_t asset_index = 0U;
-    while (ref_cursor < zone_count) {
-        const std::string_view rel_path = as_string_view(dedup_refs[ref_cursor].path);
-        std::size_t run_end = ref_cursor + 1U;
-        while (run_end < zone_count && as_string_view(dedup_refs[run_end].path) == rel_path) {
-            ++run_end;
-        }
-
+    // Allocate and decode each unique asset using pre-reserved SampleRamAndPreload budget.
+    for (std::size_t asset_index = 0U; asset_index < unique_asset_count; ++asset_index) {
+        const UniqueAssetPreflight& pf = preflight_records[asset_index];
+        const std::string_view rel_path = as_string_view(dedup_refs[pf.run_start].path);
         bank.asset_path_slices_[asset_index] = copy_string_slice(rel_path);
 
         std::filesystem::path candidate;
@@ -839,94 +1019,7 @@ SampleBankLoadResult load_sample_bank(
             return SampleBankLoadResult{std::nullopt, std::move(error)};
         }
 
-        std::ifstream file(candidate, std::ios::binary | std::ios::ate);
-        if (!file) {
-            return make_error(
-                SampleBankErrorCode::WavLoadFailed,
-                "failed to open WAV asset file");
-        }
-        const std::ifstream::pos_type end_pos = file.tellg();
-        if (end_pos < 0) {
-            return make_error(
-                SampleBankErrorCode::WavLoadFailed,
-                "failed to determine WAV asset file size");
-        }
-        const std::uint64_t file_size_u64 = static_cast<std::uint64_t>(end_pos);
-        if (file_size_u64 > static_cast<std::uint64_t>(config.max_wav_file_bytes)) {
-            return make_error(
-                SampleBankErrorCode::MemoryBudgetExceeded,
-                "WAV file exceeds configured max_wav_file_bytes");
-        }
-        const std::size_t file_size = static_cast<std::size_t>(file_size_u64);
-        if (file_size == 0U) {
-            return make_error(
-                SampleBankErrorCode::WavLoadFailed,
-                "WAV asset file is empty");
-        }
-
-        // Parse metadata via bounded stream reader (no full-file allocation).
-        const WavMetadataResult meta_res =
-            parse_wav_metadata_stream(file, file_size_u64, scratch_bytes);
-        if (!meta_res.ok()) {
-            return make_error(
-                SampleBankErrorCode::WavLoadFailed,
-                meta_res.error.message);
-        }
-        const WavMetadata& meta = *meta_res.metadata;
-        if (meta.channel_count != 1U && meta.channel_count != 2U) {
-            return make_error(
-                SampleBankErrorCode::UnsupportedChannelCount,
-                "SampleBank supports only mono (1) or stereo (2) WAV assets");
-        }
-        if (meta.frame_count == 0U) {
-            return make_error(
-                SampleBankErrorCode::WavLoadFailed,
-                "WAV asset contains zero frames");
-        }
-
-        // Validate every zone bound referencing this unique asset before allocating decode storage.
-        for (std::size_t r = ref_cursor; r < run_end; ++r) {
-            const ZoneDefinition& zone = manifest.zones[dedup_refs[r].zone_index];
-            if (!validate_zone_against_wav(zone, meta, error)) {
-                return SampleBankLoadResult{std::nullopt, std::move(error)};
-            }
-        }
-
-        // Overflow-safe decoded-size and cumulative budget checks.
-        if (meta.frame_count > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
-            return make_error(
-                SampleBankErrorCode::MemoryBudgetExceeded,
-                "decoded frame count exceeds size_t");
-        }
-        std::size_t sample_count = 0U;
-        std::size_t exact_bytes = 0U;
-        std::size_t projected_decoded = 0U;
-        if (!checked_mul(static_cast<std::size_t>(meta.channel_count),
-                         static_cast<std::size_t>(meta.frame_count),
-                         sample_count) ||
-            !checked_mul(sample_count, sizeof(float), exact_bytes) ||
-            !checked_add(bank.total_decoded_bytes_, exact_bytes, projected_decoded)) {
-            return make_error(
-                SampleBankErrorCode::MemoryBudgetExceeded,
-                "decoded sample byte calculation overflows size_t");
-        }
-        if (projected_decoded > config.max_decoded_bytes) {
-            return make_error(
-                SampleBankErrorCode::MemoryBudgetExceeded,
-                "cumulative decoded sample bytes exceed configured max_decoded_bytes");
-        }
-
-        // Reserve from global SampleRamAndPreload pool BEFORE allocating decoded storage.
-        if (!bank.budget_guard_->try_reserve(
-                AudioMemoryPool::SampleRamAndPreload,
-                exact_bytes)) {
-            return make_error(
-                SampleBankErrorCode::MemoryBudgetExceeded,
-                "decoded sample bytes exceed SampleRamAndPreload global budget");
-        }
-
-        // Create asset sample arena and transfer ownership immediately BEFORE float allocation/decode.
-        auto created_opt = BoundedArena::create(exact_bytes);
+        auto created_opt = BoundedArena::create(pf.exact_bytes);
         if (!created_opt.has_value()) {
             return make_error(
                 SampleBankErrorCode::MemoryBudgetExceeded,
@@ -949,46 +1042,72 @@ SampleBankLoadResult load_sample_bank(
                 "live sample arena handle slot is invalid");
         }
 
-        std::span<float> out_planar = live_handle->allocate_array<float>(sample_count);
-        if (out_planar.size() != sample_count) {
+        std::span<float> out_planar = live_handle->allocate_array<float>(pf.sample_count);
+        if (out_planar.size() != pf.sample_count) {
             return make_error(
                 SampleBankErrorCode::MemoryBudgetExceeded,
                 "failed to allocate decoded float array in sample arena");
         }
 
+        std::ifstream file(candidate, std::ios::binary | std::ios::ate);
+        if (!file) {
+            return make_error(
+                SampleBankErrorCode::WavLoadFailed,
+                "failed to reopen WAV asset file for decoding");
+        }
+        const std::ifstream::pos_type pre_decode_end = file.tellg();
+        if (pre_decode_end < 0 ||
+            static_cast<std::uint64_t>(pre_decode_end) != pf.initial_file_size) {
+            return make_error(
+                SampleBankErrorCode::WavLoadFailed,
+                "WAV asset file mutated before streaming decode");
+        }
+
+        const WavMetadata pf_meta = pf.to_wav_metadata();
         const WavDecodeSpanResult decode_res =
-            decode_wav_stream_into(file, meta, scratch_bytes, out_planar);
+            decode_wav_stream_into(file, pf_meta, scratch_bytes, out_planar);
         if (!decode_res.ok()) {
             return make_error(
                 SampleBankErrorCode::WavLoadFailed,
                 decode_res.error.message);
         }
+
+        file.clear();
+        file.seekg(0, std::ios::end);
+        const std::ifstream::pos_type post_decode_end = file.tellg();
+        std::error_code fs_ec;
+        const std::uint64_t fs_size_after_decode = std::filesystem::file_size(candidate, fs_ec);
+        if (!file || post_decode_end < 0 ||
+            static_cast<std::uint64_t>(post_decode_end) != pf.initial_file_size ||
+            fs_ec || fs_size_after_decode != pf.initial_file_size) {
+            return make_error(
+                SampleBankErrorCode::WavLoadFailed,
+                "WAV asset file mutated during streaming decode");
+        }
         file.close();
 
         bank.assets_[asset_index] = BoundedSampleAsset{
-            meta.sample_rate,
-            meta.channel_count,
-            meta.frame_count,
-            sample_count,
+            pf_meta.sample_rate,
+            pf_meta.channel_count,
+            pf_meta.frame_count,
+            pf.sample_count,
             out_planar.data()
         };
 
-        for (std::size_t r = ref_cursor; r < run_end; ++r) {
+        for (std::size_t r = pf.run_start; r < pf.run_end; ++r) {
             const std::size_t z_idx = dedup_refs[r].zone_index;
             const ZoneDefinition& zone = manifest.zones[z_idx];
             bank.zone_bindings_[z_idx] = ZoneAssetBinding{
                 asset_index,
                 zone.sample_start,
-                zone.sample_end.value_or(meta.frame_count),
+                zone.sample_end.value_or(pf_meta.frame_count),
                 zone.loop.enabled,
                 zone.loop.start_frame,
                 zone.loop.end_frame
             };
         }
 
-        bank.total_decoded_bytes_ = projected_decoded;
-        ref_cursor = run_end;
-        ++asset_index;
+        bank.total_decoded_bytes_ += pf.exact_bytes;
     }
 
     return SampleBankLoadResult{std::move(bank), SampleBankError{SampleBankErrorCode::None, ""}};

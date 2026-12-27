@@ -248,7 +248,7 @@ Rig build_rig(
     const auto manifest = make_single_zone_manifest(
         "sinc_test", wav_name, sample_start, sample_end, loop_enabled, loop_start, loop_end);
 
-    kestrel::GlobalAudioMemoryBudget budget;
+    static kestrel::GlobalAudioMemoryBudget budget;
     auto bank_res = kestrel::load_sample_bank(manifest, dir, budget);
     if (!bank_res.ok()) {
         throw std::runtime_error("load_sample_bank failed (" + wav_name + "): " + bank_res.error.message);

@@ -73,20 +73,21 @@ struct ParsedFmt final {
     std::uint16_t block_align{0};
 };
 
-[[nodiscard]] bool parse_fmt_chunk(
-    const std::span<const std::uint8_t> chunk,
+[[nodiscard]] bool parse_fmt_chunk_prefix(
+    const std::span<const std::uint8_t> chunk_prefix,
+    const std::uint64_t declared_chunk_size,
     ParsedFmt& out,
     WavError& error) noexcept {
-    if (chunk.size() < 16U) {
+    if (declared_chunk_size < 16ULL || chunk_prefix.size() < 16U) {
         error = WavError{WavErrorCode::InvalidFmtChunk, "fmt chunk smaller than 16 bytes"};
         return false;
     }
 
-    const std::uint16_t audio_format = read_u16_le(chunk, 0U);
-    const std::uint16_t channels = read_u16_le(chunk, 2U);
-    const std::uint32_t sample_rate = read_u32_le(chunk, 4U);
-    const std::uint16_t block_align = read_u16_le(chunk, 12U);
-    const std::uint16_t bits_per_sample = read_u16_le(chunk, 14U);
+    const std::uint16_t audio_format = read_u16_le(chunk_prefix, 0U);
+    const std::uint16_t channels = read_u16_le(chunk_prefix, 2U);
+    const std::uint32_t sample_rate = read_u32_le(chunk_prefix, 4U);
+    const std::uint16_t block_align = read_u16_le(chunk_prefix, 12U);
+    const std::uint16_t bits_per_sample = read_u16_le(chunk_prefix, 14U);
 
     if (channels == 0U || channels > kMaxChannels) {
         error = WavError{WavErrorCode::InvalidFmtChunk, "invalid channel count"};
@@ -100,13 +101,13 @@ struct ParsedFmt final {
     std::uint16_t resolved_format = audio_format;
     std::uint16_t valid_bits = bits_per_sample;
     if (audio_format == kFormatExtensible) {
-        if (chunk.size() < 40U) {
+        if (declared_chunk_size < 40ULL || chunk_prefix.size() < 40U) {
             error = WavError{WavErrorCode::InvalidFmtChunk, "extensible fmt chunk smaller than 40 bytes"};
             return false;
         }
-        const std::uint16_t cb_size = read_u16_le(chunk, 16U);
-        valid_bits = read_u16_le(chunk, 18U);
-        if (cb_size < 22U || static_cast<std::size_t>(cb_size) > chunk.size() - 18U) {
+        const std::uint16_t cb_size = read_u16_le(chunk_prefix, 16U);
+        valid_bits = read_u16_le(chunk_prefix, 18U);
+        if (cb_size < 22U || static_cast<std::uint64_t>(cb_size) > declared_chunk_size - 18ULL) {
             error = WavError{WavErrorCode::InvalidFmtChunk, "extensible fmt cbSize inconsistent with chunk size"};
             return false;
         }
@@ -115,7 +116,7 @@ struct ParsedFmt final {
             return false;
         }
         std::array<std::uint8_t, 16> subformat{};
-        std::memcpy(subformat.data(), chunk.data() + 24U, subformat.size());
+        std::memcpy(subformat.data(), chunk_prefix.data() + 24U, subformat.size());
         if (subformat == kSubformatPcm) {
             resolved_format = kFormatPcm;
             if (valid_bits != bits_per_sample) {
@@ -299,7 +300,7 @@ WavMetadataResult parse_wav_metadata(const std::span<const std::uint8_t> bytes) 
         if (tag_equals(bytes, offset, "fmt ")) {
             if (!has_fmt) {
                 WavError fmt_error;
-                if (!parse_fmt_chunk(bytes.subspan(payload_offset, chunk_size), fmt, fmt_error)) {
+                if (!parse_fmt_chunk_prefix(bytes.subspan(payload_offset, chunk_size), chunk_size_u64, fmt, fmt_error)) {
                     return WavMetadataResult{std::nullopt, fmt_error};
                 }
                 has_fmt = true;
@@ -524,23 +525,29 @@ WavMetadataResult parse_wav_metadata_stream(
         }
 
         if (tag_equals(chunk_hdr, 0U, "fmt ") && !has_fmt) {
-            if (chunk_size_u64 > static_cast<std::uint64_t>(scratch.size())) {
-                return make_meta_error(WavErrorCode::InvalidFmtChunk, "fmt chunk exceeds bounded decoder scratch");
-            }
-            const std::size_t fmt_bytes = static_cast<std::size_t>(chunk_size_u64);
-            if (fmt_bytes > 0U &&
-                !stream.read(reinterpret_cast<char*>(scratch.data()), static_cast<std::streamsize>(fmt_bytes))) {
+            std::array<std::uint8_t, 40> fmt_prefix{};
+            const std::size_t fmt_read = static_cast<std::size_t>(std::min<std::uint64_t>(chunk_size_u64, 40ULL));
+            if (fmt_read > 0U &&
+                (!stream.read(reinterpret_cast<char*>(fmt_prefix.data()), static_cast<std::streamsize>(fmt_read)) ||
+                 static_cast<std::size_t>(stream.gcount()) != fmt_read)) {
                 return make_meta_error(WavErrorCode::IoError, "failed to read fmt chunk payload");
             }
             WavError fmt_error;
-            if (!parse_fmt_chunk(scratch.first(fmt_bytes), fmt, fmt_error)) {
+            if (!parse_fmt_chunk_prefix(std::span<const std::uint8_t>(fmt_prefix.data(), fmt_read),
+                                        chunk_size_u64,
+                                        fmt,
+                                        fmt_error)) {
                 return WavMetadataResult{std::nullopt, fmt_error};
             }
             has_fmt = true;
-            if ((chunk_size_u64 & 1ULL) != 0ULL) {
-                stream.seekg(1, std::ios::cur);
+            const std::uint64_t remaining_skip = padded_size_u64 - static_cast<std::uint64_t>(fmt_read);
+            if (remaining_skip > 0ULL) {
+                if (remaining_skip > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max())) {
+                    return make_meta_error(WavErrorCode::InvalidChunkSize, "fmt chunk skip offset exceeds streamoff");
+                }
+                stream.seekg(static_cast<std::streamoff>(remaining_skip), std::ios::cur);
                 if (!stream) {
-                    return make_meta_error(WavErrorCode::IoError, "failed to skip fmt chunk pad byte");
+                    return make_meta_error(WavErrorCode::IoError, "failed to skip trailing fmt chunk bytes");
                 }
             }
         } else {
@@ -628,6 +635,14 @@ WavDecodeSpanResult decode_wav_stream_into(
         };
     }
 
+    if (static_cast<std::uint64_t>(meta.data_offset) >
+        static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max())) {
+        return WavDecodeSpanResult{
+            std::nullopt,
+            WavError{WavErrorCode::InvalidChunkSize, "WAV data offset exceeds streamoff"}
+        };
+    }
+
     stream.clear();
     stream.seekg(static_cast<std::streamoff>(meta.data_offset), std::ios::beg);
     if (!stream) {
@@ -638,7 +653,17 @@ WavDecodeSpanResult decode_wav_stream_into(
     }
 
     const std::size_t bytes_per_sample = static_cast<std::size_t>(meta.bits_per_sample / 8U);
-    const std::size_t max_frames_per_chunk = scratch.size() / static_cast<std::size_t>(meta.block_align);
+    const std::size_t max_stream_bytes = static_cast<std::size_t>(
+        std::min<std::uint64_t>(
+            static_cast<std::uint64_t>(scratch.size()),
+            static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max())));
+    const std::size_t max_frames_per_chunk = max_stream_bytes / static_cast<std::size_t>(meta.block_align);
+    if (max_frames_per_chunk == 0U) {
+        return WavDecodeSpanResult{
+            std::nullopt,
+            WavError{WavErrorCode::InvalidFmtChunk, "decoder scratch smaller than WAV block_align"}
+        };
+    }
 
     std::size_t frame_offset = 0U;
     while (frame_offset < frames) {

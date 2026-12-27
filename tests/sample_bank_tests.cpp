@@ -23,6 +23,10 @@
 #include <malloc.h>
 #endif
 
+namespace kestrel::detail {
+void set_sample_bank_post_preflight_hook_for_test(void (*hook)(void*), void* ctx) noexcept;
+} // namespace kestrel::detail
+
 // Zero-allocation instrumentation for aligned operator new / operator delete
 // used strictly by this test TU to verify exact 1:1 allocation/deallocation,
 // reverse-order destruction, and genuine BoundedArena::create() failure injection.
@@ -798,6 +802,297 @@ void test_concurrent_budget_loading() {
     require(budget.total_reserved_bytes() == 0U, "budget must be zero after concurrent loads finish");
 }
 
+SampleBank helper_return_bank(
+    const InstrumentManifest& manifest,
+    const std::filesystem::path& dir,
+    GlobalAudioMemoryBudget& out_budget) {
+    auto res = load_sample_bank(manifest, dir, out_budget);
+    require(res.ok(), "helper_return_bank load must succeed");
+    return std::move(*res.bank);
+}
+
+void test_returned_bank_budget_lifetime() {
+    TempDirGuard tmp("kestrel_sb_lifetime");
+    write_bytes(tmp.path / "a.wav", make_float32_wav(48000U, 1U, {0.1F, 0.2F, 0.3F, 0.4F}));
+    InstrumentManifest m = make_basic_manifest("lifetime");
+    m.zones.push_back(make_zone("z0", "a.wav"));
+
+    GlobalAudioMemoryBudget budget;
+    {
+        SampleBank bank = helper_return_bank(m, tmp.path, budget);
+        require(budget.reserved_bytes(AudioMemoryPool::SampleRamAndPreload) == bank.total_decoded_bytes(),
+                "returned SampleBank must keep SampleRamAndPreload reserved");
+        require(budget.reserved_bytes(AudioMemoryPool::MetadataAndSelector) == bank.total_metadata_bytes(),
+                "returned SampleBank must keep MetadataAndSelector reserved");
+        require(bank.asset_channel_data(0U, 0U)[0] == 0.1F, "returned SampleBank samples valid");
+    }
+    require(budget.total_reserved_bytes() == 0U,
+            "destroying returned SampleBank must release all reservations");
+}
+
+void test_file_mutation_detection() {
+    TempDirGuard tmp("kestrel_sb_mutate");
+    const auto grow_path = tmp.path / "grow.wav";
+    const auto trunc_path = tmp.path / "trunc.wav";
+    write_bytes(grow_path, make_float32_wav(48000U, 1U, {0.1F, 0.2F, 0.3F, 0.4F}));
+    write_bytes(trunc_path, make_float32_wav(48000U, 1U, {0.1F, 0.2F, 0.3F, 0.4F}));
+
+    struct HookGuard final {
+        ~HookGuard() {
+            detail::set_sample_bank_post_preflight_hook_for_test(nullptr, nullptr);
+        }
+    } hook_guard;
+
+    // 1. File grows between preflight and decode
+    {
+        struct GrowCtx final {
+            std::filesystem::path path;
+        } ctx{grow_path};
+
+        detail::set_sample_bank_post_preflight_hook_for_test(
+            [](void* raw) {
+                const auto* c = static_cast<const GrowCtx*>(raw);
+                std::ofstream out(c->path, std::ios::binary | std::ios::app);
+                const char extra[4]{1, 2, 3, 4};
+                out.write(extra, 4);
+            },
+            &ctx);
+
+        InstrumentManifest m = make_basic_manifest("mut_grow");
+        m.zones.push_back(make_zone("z0", "grow.wav"));
+        GlobalAudioMemoryBudget budget;
+        const auto res = load_sample_bank(m, tmp.path, budget);
+        require(!res.ok() && res.error.code == SampleBankErrorCode::WavLoadFailed,
+                "file growth between preflight and decode must fail");
+        require(budget.total_reserved_bytes() == 0U, "file growth failure must release all budget");
+    }
+
+    // 2. File shrinks/truncates between preflight and decode
+    {
+        struct TruncCtx final {
+            std::filesystem::path path;
+        } ctx{trunc_path};
+
+        detail::set_sample_bank_post_preflight_hook_for_test(
+            [](void* raw) {
+                const auto* c = static_cast<const TruncCtx*>(raw);
+                std::error_code ec;
+                std::filesystem::resize_file(c->path, 48U, ec);
+            },
+            &ctx);
+
+        InstrumentManifest m = make_basic_manifest("mut_trunc");
+        m.zones.push_back(make_zone("z0", "trunc.wav"));
+        GlobalAudioMemoryBudget budget;
+        const auto res = load_sample_bank(m, tmp.path, budget);
+        require(!res.ok() && res.error.code == SampleBankErrorCode::WavLoadFailed,
+                "file truncation between preflight and decode must fail");
+        require(budget.total_reserved_bytes() == 0U, "file truncation failure must release all budget");
+    }
+}
+
+void test_256mib_single_instrument_rejection_before_retained_alloc() {
+    TempDirGuard tmp("kestrel_sb_256mib");
+    const std::uint64_t over_data_bytes = static_cast<std::uint64_t>(kSingleInstrumentPreloadMaxBytes) + 4ULL;
+    const std::uint32_t data_u32 = static_cast<std::uint32_t>(over_data_bytes);
+    const std::uint32_t riff_u32 = 36U + data_u32;
+
+    std::vector<std::uint8_t> hdr;
+    hdr.reserve(44U);
+    auto push_u16 = [&](const std::uint16_t v) {
+        hdr.push_back(static_cast<std::uint8_t>(v & 0xFFU));
+        hdr.push_back(static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
+    };
+    auto push_u32 = [&](const std::uint32_t v) {
+        hdr.push_back(static_cast<std::uint8_t>(v & 0xFFU));
+        hdr.push_back(static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
+        hdr.push_back(static_cast<std::uint8_t>((v >> 16U) & 0xFFU));
+        hdr.push_back(static_cast<std::uint8_t>((v >> 24U) & 0xFFU));
+    };
+    hdr.insert(hdr.end(), {'R', 'I', 'F', 'F'});
+    push_u32(riff_u32);
+    hdr.insert(hdr.end(), {'W', 'A', 'V', 'E', 'f', 'm', 't', ' '});
+    push_u32(16U);
+    push_u16(3U); // IEEE Float32
+    push_u16(1U); // Mono
+    push_u32(48000U);
+    push_u32(48000U * 4U);
+    push_u16(4U);
+    push_u16(32U);
+    hdr.insert(hdr.end(), {'d', 'a', 't', 'a'});
+    push_u32(data_u32);
+
+    const auto sparse_path = tmp.path / "over_256mib.wav";
+    {
+        std::ofstream out(sparse_path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+        out.seekp(static_cast<std::streamoff>(44ULL + over_data_bytes - 1ULL), std::ios::beg);
+        out.put('\0');
+        require(static_cast<bool>(out), "sparse WAV fixture creation must succeed");
+    }
+
+    InstrumentManifest m = make_basic_manifest("over_256");
+    m.zones.push_back(make_zone("z0", "over_256mib.wav"));
+
+    GlobalAudioMemoryBudget budget;
+    reset_trace();
+    g_trace_enabled = true;
+    const auto res = load_sample_bank(m, tmp.path, budget);
+    g_trace_enabled = false;
+
+    require(!res.ok() && res.error.code == SampleBankErrorCode::MemoryBudgetExceeded,
+            "> 256 MiB single instrument must fail with MemoryBudgetExceeded");
+    require(g_aligned_alloc_count == 2U && g_aligned_free_count == 2U,
+            "> 256 MiB rejection must occur in preflight before any retained allocations (only 2 temp arenas)");
+    require(budget.total_reserved_bytes() == 0U, "budget must be zero after > 256 MiB rejection");
+}
+
+void test_reservation_failures_and_concurrency_caps() {
+    TempDirGuard tmp("kestrel_sb_res_fail");
+    write_bytes(tmp.path / "a.wav", make_float32_wav(48000U, 1U, {0.1F, 0.2F, 0.3F, 0.4F}));
+    write_bytes(tmp.path / "b.wav", make_float32_wav(48000U, 1U, {0.5F, 0.6F, 0.7F, 0.8F}));
+
+    InstrumentManifest m_two = make_basic_manifest("two_assets");
+    m_two.zones.push_back(make_zone("z0", "a.wav"));
+    m_two.zones.push_back(make_zone("z1", "b.wav"));
+
+    InstrumentManifest m_one = make_basic_manifest("one_asset");
+    m_one.zones.push_back(make_zone("z0", "a.wav"));
+
+    GlobalAudioMemoryBudget budget;
+
+    // 1. Aggregate multi-asset decoded reservation failure before any retained allocation
+    {
+        BudgetReservationGuard filler(budget);
+        require(filler.try_reserve(AudioMemoryPool::SampleRamAndPreload,
+                                   kSampleRamAndPreloadCapBytes - 16U),
+                "pre-reserve leaving 16B");
+        reset_trace();
+        g_trace_enabled = true;
+        const auto res = load_sample_bank(m_two, tmp.path, budget);
+        g_trace_enabled = false;
+        require(!res.ok() && res.error.code == SampleBankErrorCode::MemoryBudgetExceeded,
+                "32B multi-asset bank must fail when only 16B remains");
+        require(g_aligned_alloc_count == 2U && g_aligned_free_count == 2U,
+                "aggregate decoded reservation failure must occur before retained allocations");
+        require(budget.reserved_bytes(AudioMemoryPool::SampleRamAndPreload) == kSampleRamAndPreloadCapBytes - 16U,
+                "SampleRamAndPreload must remain unchanged");
+        require(budget.reserved_bytes(AudioMemoryPool::MetadataAndSelector) == 0U,
+                "MetadataAndSelector must be rolled back");
+    }
+    require(budget.total_reserved_bytes() == 0U, "budget zero after aggregate failure");
+
+    // 2. Decoder scratch reservation failure before ANY temporary or retained allocation
+    {
+        BudgetReservationGuard scratch_filler(budget);
+        require(scratch_filler.try_reserve(AudioMemoryPool::DecoderScratch,
+                                           kDecoderScratchCapBytes - kSampleBankDecoderScratchBytes + 1U),
+                "pre-reserve DecoderScratch");
+        reset_trace();
+        g_trace_enabled = true;
+        const auto res = load_sample_bank(m_one, tmp.path, budget);
+        g_trace_enabled = false;
+        require(!res.ok() && res.error.code == SampleBankErrorCode::MemoryBudgetExceeded,
+                "DecoderScratch reservation failure must fail");
+        require(g_aligned_alloc_count == 0U && g_aligned_free_count == 0U,
+                "DecoderScratch reservation failure must make zero arena allocations");
+    }
+    require(budget.total_reserved_bytes() == 0U, "budget zero after scratch failure");
+
+    // 3. Temporary dedup reservation failure before ANY allocation
+    {
+        BudgetReservationGuard meta_filler(budget);
+        require(meta_filler.try_reserve(AudioMemoryPool::MetadataAndSelector, kMetadataAndSelectorCapBytes),
+                "pre-reserve full MetadataAndSelector");
+        reset_trace();
+        g_trace_enabled = true;
+        const auto res = load_sample_bank(m_one, tmp.path, budget);
+        g_trace_enabled = false;
+        require(!res.ok() && res.error.code == SampleBankErrorCode::MemoryBudgetExceeded,
+                "temp dedup reservation failure must fail");
+        require(g_aligned_alloc_count == 0U && g_aligned_free_count == 0U,
+                "temp dedup reservation failure must make zero arena allocations");
+    }
+    require(budget.total_reserved_bytes() == 0U, "budget zero after temp dedup failure");
+
+    // 4. Previously loaded SampleBank remains valid when another load fails
+    {
+        auto b1_res = load_sample_bank(m_one, tmp.path, budget);
+        require(b1_res.ok(), "load b1");
+        const std::size_t b1_dec = b1_res.bank->total_decoded_bytes();
+        const std::size_t b1_meta = b1_res.bank->total_metadata_bytes();
+
+        BudgetReservationGuard filler(budget);
+        require(filler.try_reserve(AudioMemoryPool::SampleRamAndPreload,
+                                   kSampleRamAndPreloadCapBytes - b1_dec - 8U),
+                "leave 8B free");
+        const auto b2_res = load_sample_bank(m_two, tmp.path, budget);
+        require(!b2_res.ok() && b2_res.error.code == SampleBankErrorCode::MemoryBudgetExceeded,
+                "b2 must fail");
+        require(b1_res.bank->asset_channel_data(0U, 0U)[0] == 0.1F,
+                "previously loaded b1 must remain valid");
+        require(budget.reserved_bytes(AudioMemoryPool::SampleRamAndPreload) ==
+                    kSampleRamAndPreloadCapBytes - 8U,
+                "b1 + filler reservations must remain intact");
+        require(budget.reserved_bytes(AudioMemoryPool::MetadataAndSelector) == b1_meta,
+                "b1 metadata reservation must remain intact");
+    }
+    require(budget.total_reserved_bytes() == 0U, "budget zero after b1 + failed b2");
+
+    // 5. Concurrent loaders competing for a single remaining 16B slot never oversubscribe
+    {
+        BudgetReservationGuard filler(budget);
+        require(filler.try_reserve(AudioMemoryPool::SampleRamAndPreload,
+                                   kSampleRamAndPreloadCapBytes - 16U),
+                "leave exactly one 16B slot");
+
+        constexpr std::size_t kThreads = 4U;
+        std::atomic<std::size_t> ready{0U};
+        std::atomic<bool> go{false};
+        std::atomic<std::size_t> successes{0U};
+        std::atomic<std::size_t> unexpected_failures{0U};
+        std::atomic<std::size_t> oversubscribed{0U};
+
+        std::vector<std::thread> threads;
+        threads.reserve(kThreads);
+        for (std::size_t t = 0U; t < kThreads; ++t) {
+            threads.emplace_back([&]() {
+                ready.fetch_add(1U, std::memory_order_release);
+                while (!go.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                for (std::size_t i = 0U; i < 10U; ++i) {
+                    auto res = load_sample_bank(m_one, tmp.path, budget);
+                    if (budget.reserved_bytes(AudioMemoryPool::SampleRamAndPreload) > kSampleRamAndPreloadCapBytes ||
+                        budget.total_reserved_bytes() > kGlobalAudioMemoryCeilingBytes) {
+                        oversubscribed.fetch_add(1U, std::memory_order_relaxed);
+                    }
+                    if (res.ok()) {
+                        successes.fetch_add(1U, std::memory_order_relaxed);
+                    } else if (res.error.code != SampleBankErrorCode::MemoryBudgetExceeded) {
+                        unexpected_failures.fetch_add(1U, std::memory_order_relaxed);
+                    }
+                }
+            });
+        }
+        while (ready.load(std::memory_order_acquire) < kThreads) {
+            std::this_thread::yield();
+        }
+        go.store(true, std::memory_order_release);
+        for (auto& th : threads) {
+            th.join();
+        }
+
+        require(oversubscribed.load(std::memory_order_relaxed) == 0U,
+                "concurrent loaders must never oversubscribe shared pool");
+        require(unexpected_failures.load(std::memory_order_relaxed) == 0U,
+                "concurrent contention may only fail with MemoryBudgetExceeded");
+        require(successes.load(std::memory_order_relaxed) > 0U,
+                "at least one concurrent loader must succeed");
+    }
+    require(budget.total_reserved_bytes() == 0U, "budget zero after concurrent cap test");
+}
+
 } // namespace
 
 int main() {
@@ -812,6 +1107,10 @@ int main() {
         test_partial_load_rollback();
         test_large_wav_bounded_decoder_scratch();
         test_concurrent_budget_loading();
+        test_returned_bank_budget_lifetime();
+        test_file_mutation_detection();
+        test_256mib_single_instrument_rejection_before_retained_alloc();
+        test_reservation_failures_and_concurrency_caps();
         std::cout << "kestrel_sample_bank_tests: ALL PASSED\n";
         return 0;
     } catch (const std::exception& ex) {

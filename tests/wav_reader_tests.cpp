@@ -1,11 +1,13 @@
 #include "kestrel/wav_reader.hpp"
 
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <exception>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 #include <vector>
 
@@ -731,6 +733,203 @@ void test_decode_wav_into_invalid_inputs() {
     }
 }
 
+void test_streaming_wav_compatibility() {
+    auto verify_valid_parity = [](const std::vector<std::uint8_t>& wav,
+                                  const std::size_t scratch_size,
+                                  const char* label) {
+        const auto ref_meta = kestrel::parse_wav_metadata(wav);
+        require(ref_meta.ok(), label);
+        const std::size_t sample_count =
+            static_cast<std::size_t>(ref_meta.metadata->channel_count) *
+            static_cast<std::size_t>(ref_meta.metadata->frame_count);
+        std::vector<float> ref_samples(sample_count, 0.0F);
+        const auto ref_dec = kestrel::decode_wav_into(wav, ref_samples);
+        require(ref_dec.ok(), label);
+
+        std::string raw(reinterpret_cast<const char*>(wav.data()), wav.size());
+        std::istringstream iss(raw, std::ios::binary);
+        std::vector<std::uint8_t> scratch(scratch_size, 0U);
+        const auto st_meta = kestrel::parse_wav_metadata_stream(iss, wav.size(), scratch);
+        require(st_meta.ok(), label);
+        require(st_meta.metadata->sample_rate == ref_meta.metadata->sample_rate &&
+                    st_meta.metadata->channel_count == ref_meta.metadata->channel_count &&
+                    st_meta.metadata->bits_per_sample == ref_meta.metadata->bits_per_sample &&
+                    st_meta.metadata->block_align == ref_meta.metadata->block_align &&
+                    st_meta.metadata->format == ref_meta.metadata->format &&
+                    st_meta.metadata->frame_count == ref_meta.metadata->frame_count &&
+                    st_meta.metadata->data_offset == ref_meta.metadata->data_offset &&
+                    st_meta.metadata->data_size == ref_meta.metadata->data_size,
+                label);
+
+        std::vector<float> st_samples(sample_count, 0.0F);
+        const auto st_dec = kestrel::decode_wav_stream_into(iss, *st_meta.metadata, scratch, st_samples);
+        require(st_dec.ok(), label);
+        for (std::size_t i = 0U; i < sample_count; ++i) {
+            require(std::bit_cast<std::uint32_t>(st_samples[i]) ==
+                        std::bit_cast<std::uint32_t>(ref_samples[i]),
+                    label);
+        }
+    };
+
+    // 1. PCM16 stereo with odd JUNK chunk + pad
+    {
+        std::vector<std::uint8_t> chunks;
+        append_tag(chunks, "JUNK");
+        append_u32_le(chunks, 3U);
+        chunks.push_back(0x11U);
+        chunks.push_back(0x22U);
+        chunks.push_back(0x33U);
+        chunks.push_back(0x00U);
+        append_fmt_chunk(chunks, 1U, 2U, 48000U, 16U, 4U);
+        append_tag(chunks, "data");
+        append_u32_le(chunks, 8U);
+        append_u16_le(chunks, 16384U);
+        append_u16_le(chunks, static_cast<std::uint16_t>(static_cast<std::int16_t>(-16384)));
+        append_u16_le(chunks, static_cast<std::uint16_t>(static_cast<std::int16_t>(-32768)));
+        append_u16_le(chunks, 0U);
+        verify_valid_parity(make_wav(chunks), 24U, "stream PCM16 stereo + odd JUNK");
+    }
+
+    // 2. PCM24 mono
+    {
+        std::vector<std::uint8_t> chunks;
+        append_fmt_chunk(chunks, 1U, 1U, 44100U, 24U, 3U);
+        append_tag(chunks, "data");
+        append_u32_le(chunks, 6U);
+        chunks.push_back(0x00U);
+        chunks.push_back(0x00U);
+        chunks.push_back(0x40U);
+        chunks.push_back(0x00U);
+        chunks.push_back(0x00U);
+        chunks.push_back(0x80U);
+        verify_valid_parity(make_wav(chunks), 16U, "stream PCM24 mono");
+    }
+
+    // 3. PCM32 stereo + data placed BEFORE fmt + extra LIST chunk
+    {
+        std::vector<std::uint8_t> chunks;
+        append_tag(chunks, "data");
+        append_u32_le(chunks, 8U);
+        append_u32_le(chunks, 0x40000000U);
+        append_u32_le(chunks, 0xC0000000U);
+        append_tag(chunks, "LIST");
+        append_u32_le(chunks, 5U);
+        chunks.insert(chunks.end(), {1U, 2U, 3U, 4U, 5U, 0U});
+        append_fmt_chunk(chunks, 1U, 2U, 96000U, 32U, 8U);
+        verify_valid_parity(make_wav(chunks), 16U, "stream PCM32 data-before-fmt");
+    }
+
+    // 4. Float32 stereo multi-chunk decode with small scratch (16 bytes -> 2 frames per chunk)
+    {
+        std::vector<std::uint8_t> chunks;
+        append_fmt_chunk(chunks, 3U, 2U, 48000U, 32U, 8U);
+        append_tag(chunks, "data");
+        append_u32_le(chunks, 100U * 8U);
+        for (std::uint32_t i = 0U; i < 200U; ++i) {
+            const float v = (static_cast<float>(i % 37U) - 18.0F) * 0.025F;
+            append_u32_le(chunks, std::bit_cast<std::uint32_t>(v));
+        }
+        verify_valid_parity(make_wav(chunks), 16U, "stream Float32 multi-chunk");
+    }
+
+    // 5. fmt chunk exceeding scratch size (64-byte fmt chunk, 20-byte scratch)
+    {
+        std::vector<std::uint8_t> chunks;
+        append_tag(chunks, "fmt ");
+        append_u32_le(chunks, 64U);
+        append_u16_le(chunks, 1U);
+        append_u16_le(chunks, 1U);
+        append_u32_le(chunks, 48000U);
+        append_u32_le(chunks, 96000U);
+        append_u16_le(chunks, 2U);
+        append_u16_le(chunks, 16U);
+        for (std::size_t i = 16U; i < 64U; ++i) {
+            chunks.push_back(static_cast<std::uint8_t>(i));
+        }
+        append_tag(chunks, "data");
+        append_u32_le(chunks, 4U);
+        append_u16_le(chunks, 16384U);
+        append_u16_le(chunks, static_cast<std::uint16_t>(static_cast<std::int16_t>(-16384)));
+        verify_valid_parity(make_wav(chunks), 20U, "stream fmt > scratch");
+    }
+
+    // 6. Error cases: truncated header, truncated chunk, truncated data, invalid block align, non-finite float32
+    auto expect_stream_meta_err = [](const std::vector<std::uint8_t>& wav,
+                                     const kestrel::WavErrorCode expected,
+                                     const char* msg) {
+        std::string raw(reinterpret_cast<const char*>(wav.data()), wav.size());
+        std::istringstream iss(raw, std::ios::binary);
+        std::array<std::uint8_t, 64> scratch{};
+        const auto res = kestrel::parse_wav_metadata_stream(iss, wav.size(), scratch);
+        require(!res.ok() && res.error.code == expected, msg);
+    };
+    expect_stream_meta_err({0x52U, 0x49U, 0x46U}, kestrel::WavErrorCode::TruncatedHeader, "stream truncated header");
+    {
+        std::vector<std::uint8_t> chunks;
+        append_tag(chunks, "fmt ");
+        append_u32_le(chunks, 16U);
+        chunks.resize(chunks.size() + 8U, 0U); // truncated fmt
+        expect_stream_meta_err(make_wav(chunks), kestrel::WavErrorCode::TruncatedChunk, "stream truncated chunk");
+    }
+    {
+        std::vector<std::uint8_t> chunks;
+        append_fmt_chunk(chunks, 1U, 2U, 48000U, 16U, 4U);
+        append_tag(chunks, "data");
+        append_u32_le(chunks, 6U); // not multiple of 4
+        chunks.resize(chunks.size() + 6U, 0U);
+        expect_stream_meta_err(make_wav(chunks), kestrel::WavErrorCode::InvalidDataAlignment, "stream invalid alignment");
+    }
+    {
+        std::vector<std::uint8_t> chunks;
+        append_fmt_chunk(chunks, 3U, 1U, 48000U, 32U, 4U);
+        append_tag(chunks, "data");
+        append_u32_le(chunks, 8U);
+        append_u32_le(chunks, std::bit_cast<std::uint32_t>(0.5F));
+        append_u32_le(chunks, 0x7FC00000U); // NaN
+        const auto wav = make_wav(chunks);
+        std::string raw(reinterpret_cast<const char*>(wav.data()), wav.size());
+        std::istringstream iss(raw, std::ios::binary);
+        std::array<std::uint8_t, 64> scratch{};
+        const auto meta = kestrel::parse_wav_metadata_stream(iss, wav.size(), scratch);
+        require(meta.ok(), "nan meta ok");
+        std::array<float, 2> out{};
+        const auto dec = kestrel::decode_wav_stream_into(iss, *meta.metadata, scratch, out);
+        require(!dec.ok() && dec.error.code == kestrel::WavErrorCode::InvalidSampleData,
+                "stream non-finite float32 rejected");
+    }
+    {
+        // Truncated sample data mid-stream (data chunk header says 8 bytes, stream truncated to 4 bytes of data)
+        std::vector<std::uint8_t> chunks;
+        append_fmt_chunk(chunks, 1U, 1U, 48000U, 16U, 2U);
+        append_tag(chunks, "data");
+        append_u32_le(chunks, 8U);
+        append_u16_le(chunks, 100U);
+        append_u16_le(chunks, 200U);
+        const auto wav = make_wav(chunks);
+        std::string raw(reinterpret_cast<const char*>(wav.data()), wav.size());
+        std::istringstream iss_full(raw, std::ios::binary);
+        // Valid metadata when file_size matches header, then truncate stream payload before decode
+        std::vector<std::uint8_t> trunc_wav = wav;
+        trunc_wav.pop_back();
+        std::string raw_trunc(reinterpret_cast<const char*>(trunc_wav.data()), trunc_wav.size());
+        std::istringstream iss_trunc(raw_trunc, std::ios::binary);
+        std::array<std::uint8_t, 64> scratch{};
+        kestrel::WavMetadata meta{};
+        meta.sample_rate = 48000U;
+        meta.channel_count = 1U;
+        meta.bits_per_sample = 16U;
+        meta.block_align = 2U;
+        meta.format = kestrel::WavSampleFormat::Pcm16;
+        meta.frame_count = 4U;
+        meta.data_offset = 44U;
+        meta.data_size = 8U;
+        std::array<float, 4> out{};
+        const auto dec = kestrel::decode_wav_stream_into(iss_trunc, meta, scratch, out);
+        require(!dec.ok() && dec.error.code == kestrel::WavErrorCode::IoError,
+                "truncated sample data mid-stream must fail with IoError");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -743,6 +942,7 @@ int main() {
         test_malformed_and_truncated_files();
         test_decode_wav_into_valid_formats();
         test_decode_wav_into_invalid_inputs();
+        test_streaming_wav_compatibility();
         std::cout << "All WAV reader tests passed.\n";
         return 0;
     } catch (const std::exception& error) {
