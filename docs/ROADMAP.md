@@ -46,7 +46,7 @@
 - [x] KSE-007c Windows WASAPI/WinMM host foundation and session controller — PR #39 merged.
 - [ ] KSE-007d Windows host CLI, diagnostics and device verification — PR #40 open, Draft and unmerged at last verification. Preserve its defined scope and obtain formal user acceptance before merging. See the Ledger for exact head SHA, CI and physical-verification state.
 
-## Current product workstreams — proposed sequence, not blanket implementation authorization
+## Current product workstreams — accepted sequencing and explicit authorization boundaries
 
 ### Phase 0 — Project continuity and product-vision alignment <complete 2026-12-27>
 - [x] Update the canonical Ledger to the multi-instrument Synthage-like platform vision.
@@ -59,9 +59,13 @@
 - [x] Built 12-category / 278-non-empty-group / 38,274-zone catalog (`7,246` cross-group shared samples, `5,736` looped zones).
 - [x] Documented source provenance, `UNKNOWN` Kontakt/KSP fields, and distribution-rights gate (`docs/KSE_PHASE1_SAMPLE_LIBRARY_INVENTORY.md`).
 
-### Phase 2 — Universal instrument model and architecture <design-only Revision R4 proposed; no implementation authorized>
-- [ ] Review and formally accept `docs/KSE_PHASE2_DFD_AND_UNIVERSAL_MANIFEST_DESIGN_PLAN.md` Revision R4 on PR #42, including global memory accounting, DFD cancellation/slot ownership, exact frame-index continuity, and the four unresolved decisions in §11.
-- [ ] After design acceptance, separately authorize implementation scope and phases; design acceptance alone is not implementation authorization.
+### Phase 2 — Universal instrument model, memory governance and DFD streaming <R4 accepted; production implementation authorized 2026-12-27>
+- [x] Accept Revision R4, including the 492 MiB global memory ceiling and pool caps, one RT audio thread plus one DFD worker, max phase increment 8.0 / 16,384 preload frames, and explicit `UNKNOWN` fields deferred to Phase 3 evidence.
+- [ ] Implement schema v2 manifest types, five-state parameter semantics and schema v1 compatibility.
+- [ ] Implement the shared 492 MiB `GlobalAudioMemoryBudget`, reserve-before-allocation, per-pool accounting, RAII rollback and concurrency tests.
+- [ ] Implement fixed-capacity DFD rings, worker-only file/decode/cache operations, race-safe cancellation/retirement, frame-index continuity, and starvation behavior.
+- [ ] Implement immutable runtime-package publication and off-RT epoch reclamation for instrument switches.
+- [ ] Add offline/streaming parity, memory/performance measurements, cross-compiler tests and CI coverage.
 
 ### Phase 3 — Reusable sampler and Synthage-like processing
 - [ ] Close evidence-backed gaps in envelopes, modulation, filters, group processing, EQ, dynamics, sends, convolution, delay, master processing and instrument-specific behavior.
