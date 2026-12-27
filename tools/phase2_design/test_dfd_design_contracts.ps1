@@ -70,20 +70,20 @@ function Invoke-OpenCancellationModel {
 }
 
 # Test 1: cancellation while Open is queued, before worker dequeue.
-$queued = Invoke-OpenCancellationModel -CancelBeforeDequeue
+$queued = Invoke-OpenCancellationModel -CancelBeforeDequeue $true
 Assert-True ($queued.open_count -eq 0) "Queued Open cancellation must not open the asset"
 Assert-True ($queued.ring_writes -eq 0) "Queued Open cancellation must not write ring data"
 Assert-True ($queued.retired_generation -eq 7) "Queued Open cancellation must publish retirement for generation 7"
 
 # Test 2: Open dequeued and file opened, but cancellation occurs before first write.
-$preWrite = Invoke-OpenCancellationModel -CancelAfterOpenBeforeFirstWrite
+$preWrite = Invoke-OpenCancellationModel -CancelAfterOpenBeforeFirstWrite $true
 Assert-True ($preWrite.open_count -eq 1) "Pre-write cancellation model should dequeue and open once"
 Assert-True ($preWrite.close_count -eq 1) "Pre-write cancellation must close the opened asset before retirement"
 Assert-True ($preWrite.ring_writes -eq 0) "Pre-write cancellation must produce zero ring writes"
 Assert-True ($preWrite.retired_generation -eq 7) "Pre-write cancellation must publish retirement for generation 7"
 
 # Test 3: cancellation after one bounded write has been admitted.
-$inFlight = Invoke-OpenCancellationModel -CancelAfterFirstWrite
+$inFlight = Invoke-OpenCancellationModel -CancelAfterFirstWrite $true
 Assert-True ($inFlight.ring_writes -eq 1) "At most the already-admitted bounded write may complete"
 Assert-True ($inFlight.close_count -eq 1) "Worker must close the asset before retirement"
 Assert-True ($inFlight.retired_generation -eq 7) "Retirement must follow completion of the bounded in-flight write"
