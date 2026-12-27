@@ -74,7 +74,7 @@ try {
     $r1 = Get-Content -Raw $t1OutPath | ConvertFrom-Json
     Assert-True ($r1.physical_wav_files -eq 3) "Expected 3 physical files"
     Assert-True ($r1.duplicate_basenames -eq 1) "Expected 1 duplicate basename group"
-    Assert-True ($r1.ambiguous_references -eq 1) "Expected 1 ambiguous bare-basename reference"
+    Assert-True ($r1.ambiguous_references -eq 1) "Expected 1 ambiguous bare-basename reference, got $($r1.ambiguous_references)"
     Assert-True ($r1.duplicate_sha256_sets -eq 1 -and $r1.duplicate_extra_files -eq 1) "Expected 1 duplicate SHA-256 pair"
     Assert-True ($r1.invalid_wav_headers -eq 0) "Expected 0 invalid headers in Test 1"
 
