@@ -54,13 +54,14 @@
 - [x] Review and merge documentation-only PR #41 after successful CI run #199.
 
 ### Phase 1 — Full sample-library and instrument inventory <complete 2026-12-27>
-- [x] Reconciled `20,074` unique sample references against `20,074` physical `.wav` files (`20.982 GiB`, `0` missing, `0` orphaned, `0` invalid headers).
+- [x] Reconciled `20,074` unique sample references against `20,074` physical `.wav` files (`20.982 GiB`); strict audit returned `0` missing, `0` orphaned, `0` ambiguous references, `0` duplicate basenames, and `0` structurally invalid WAV headers.
 - [x] Inventoried hashes (`115` SHA-256 duplicate pairs), formats (`11,025`/`22,050`/`48,000 Hz`, 16/24-bit PCM, mono/stereo), durations (`148.55` hours), and frames (`6,193,773,522`).
 - [x] Built 12-category / 278-non-empty-group / 38,274-zone catalog (`7,246` cross-group shared samples, `5,736` looped zones).
 - [x] Documented source provenance, `UNKNOWN` Kontakt/KSP fields, and distribution-rights gate (`docs/KSE_PHASE1_SAMPLE_LIBRARY_INVENTORY.md`).
 
-### Phase 2 — Universal instrument model and architecture <design proposed; no implementation authorized>
-- [ ] Review and accept `docs/KSE_PHASE2_DFD_AND_UNIVERSAL_MANIFEST_DESIGN_PLAN.md` (universal manifest, category browser, shared asset deduplication, DFD streaming, loop-aware prefetch, bounded cache/eviction).
+### Phase 2 — Universal instrument model and architecture <design-only Revision R4 proposed; no implementation authorized>
+- [ ] Review and formally accept `docs/KSE_PHASE2_DFD_AND_UNIVERSAL_MANIFEST_DESIGN_PLAN.md` Revision R4 on PR #42, including global memory accounting, DFD cancellation/slot ownership, exact frame-index continuity, and the four unresolved decisions in §11.
+- [ ] After design acceptance, separately authorize implementation scope and phases; design acceptance alone is not implementation authorization.
 
 ### Phase 3 — Reusable sampler and Synthage-like processing
 - [ ] Close evidence-backed gaps in envelopes, modulation, filters, group processing, EQ, dynamics, sends, convolution, delay, master processing and instrument-specific behavior.
