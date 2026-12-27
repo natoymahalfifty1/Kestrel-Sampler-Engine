@@ -127,3 +127,34 @@ An independent verification pass was executed against `inventory_audit.ps1`, `ca
    - `totalGroups = 356`, `nonEmpty = 278`, `catHeaders = 12`, `separators = 65`, `emptyOther = 1` (`Empty`, group 3).
    - `sumZones = 38,274`, `sumLoops = 5,736` (`0` zones with `> 1` loop entry), `sumFades = 26`.
    - `Disk Check`: `count = 20,074`, `bytes = 22,528,828,106` (`20.982 GiB`).
+
+## 8. R4 Strict Full-Library Reproduction (2026-12-27)
+
+After the R4 path-normalization correction, the current committed `tools/phase1_audit/audit_library.ps1` was executed again against the full local mapping export and all physical WAV files at branch HEAD `8a0eaf3145bba89ae139c79e4a91dcfc2f8e1b5e` (the local worktree reported this same HEAD). The workstation did not have PowerShell 7 (`pwsh`); the run used Windows PowerShell 5.1:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "D:\\Projects\\KSE-Phase1-Phase2-Docs\\tools\\phase1_audit\\audit_library.ps1" -MappingJsonPath "D:\\Synthage WAV Test\\Synthage_Mapping_Export.json" -SamplesDir "D:\\Synthage WAV Test\\Synthage_Test_Extract Samples" -OutputSummaryPath "C:\\Users\\Caleb\\AppData\\Local\\Temp\\phase1_r4_strict_audit.json" -FailOnDuplicateBasename -FailOnInvalidWav
+```
+
+**Result:** exit code `0`; sanitized aggregate summary written successfully. The R4 run reconfirmed:
+
+| Check | R4 result |
+|---|---:|
+| Unique sample references | `20,074` |
+| Physical WAV files | `20,074` |
+| Reference/file reconciliation | `20,074 : 20,074` |
+| Missing references | `0` |
+| Orphaned files | `0` |
+| Ambiguous references | `0` |
+| Duplicate basenames | `0` |
+| Structurally invalid WAV headers | `0` |
+| SHA-256 duplicate sets | `115` |
+| Extra duplicate files | `115` |
+| Total bytes | `22,528,828,106` (`20.982 GiB`) |
+| Total frames | `6,193,773,522` |
+| Total audio duration | `148.55 hours` |
+| Size-matched SHA-256 candidates | `7,628` |
+
+The format counts, group/zone counts, sharing counts, loop counts and fade counts were unchanged from the inventory above: `3,811` mono 11,025 Hz PCM16, `13,504` stereo 11,025 Hz PCM16, `448` stereo 11,025 Hz PCM24, `2,310` stereo 22,050 Hz PCM16, `1` stereo 48,000 Hz PCM16; `356` groups, `38,274` zones, `7,246` shared samples, `5,736` single-loop zones, `0` multi-loop zones and `26` fade zones.
+
+The accompanying synthetic audit regression suite also passed on this R4 worktree: `test_audit_library.ps1: PASS (all assertions passed)`. The R4 strict audit establishes mapping/path reconciliation and structural RIFF/WAVE validation; it does **not** claim that every PCM sample frame was decoded or that Kontakt/KSP behavior and asset redistribution rights are fully resolved.
