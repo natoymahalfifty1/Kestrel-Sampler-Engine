@@ -11,7 +11,7 @@
 
 Build a **reusable, Synthage-like multisample virtual-instrument platform and application**. The product is not limited to reconstructing the CFX Premium piano. Users should be able to browse instrument categories, choose an instrument, and play it through a common sampler/DSP engine using the available extracted multisample library.
 
-The current Synthage evidence export for `Synthage_Test_Extract` reports 356 groups, 38,274 zones, and 20,074 unique sample references overall. This is a strong initial inventory signal, not yet proof that every referenced audio file is present, valid, correctly categorized, fully mapped, or cleared for redistribution. The first library workstream must reconcile the export against the actual local asset collection and preserve source provenance.
+The Synthage evidence export for `Synthage_Test_Extract` reports 356 groups, 38,274 zones, and 20,074 unique sample references overall. Phase 1 inventory and reconciliation (2026-12-27) verified all 20,074 referenced WAV files are physically present (`20.982 GiB`, `0` missing, `0` orphaned, `0` invalid headers, `115` duplicate two-file pairs); usage/distribution rights remain unverified and must be resolved before packaging or redistribution.
 
 **CFX Premium is the first deep reference instrument, not the product boundary.** Its Kontakt mapping, KSP behavior, processing chain and controlled renders remain valuable for validating the platform's sound engine. The longer-term target is a broad instrument library with category-based selection and per-instrument configurations.
 
@@ -111,7 +111,7 @@ Strict format policy: preserve exact 48 kHz requirement. Do not silently enable 
 
 ### Current live GitHub snapshot (verified 2026-12-27)
 - PR #40 KSE-007d remains OPEN and DRAFT; do not merge until its remaining verification and formal user acceptance.
-- PR #42 (`docs/kse-phase1-closeout-phase2-design`): OPEN, Draft, unmerged — Phase 1 inventory closeout + reproducible audit scripts/tests (`tools/phase1_audit/`) + Phase 2 Design Plan Revision R2 (`docs/KSE_PHASE2_DFD_AND_UNIVERSAL_MANIFEST_DESIGN_PLAN.md`).
+- PR #42 (`docs/kse-phase1-closeout-phase2-design`): OPEN, Draft, unmerged — Phase 1 inventory closeout + reproducible audit scripts/tests (`tools/phase1_audit/`) + Phase 2 Design Plan Revision R3 (`docs/KSE_PHASE2_DFD_AND_UNIVERSAL_MANIFEST_DESIGN_PLAN.md`). Pending formal design acceptance; **no Phase 2 implementation is authorized**.
 - PR #41 `docs: define KSE product vision and agent continuity` was merged on 2026-12-27 after its documentation-only diff was reviewed, GitHub reported it mergeable, and Kestrel CI run #199 completed successfully. Squash merge commit: `f3f53b2c6e94e684a772a14655c3a74b2db60b8e`. Current `origin/main` head: `ae89e9deae8907733e7b32528713cd68bde7fc6f`.
 - PR #41 merged six files: `AGENTS.md`, `README.md`, `docs/KSE_NEW_SESSION_START_PROMPT.md`, `docs/KSE_PROJECT_LEDGER.md`, `docs/KSE_SESSION_HANDOFF.md`, and `docs/ROADMAP.md`.
 - Confirmed merged history includes PR #21 (KSE-005 IMP-011), #26 (DSP-004), #28 (DSP-005a), #29 (DSP-005b), #36 (DSP-007e), and #37–#39 (KSE-007a–c). Re-query GitHub before relying on this snapshot.
@@ -234,14 +234,14 @@ The prior CFX-only Gate A/B/C/D sequence is superseded as the overall product ro
 - [ ] Continue keeping the Ledger and Session Handoff current after future meaningful changes.
 
 ### Phase 1 — Complete sample-library and instrument inventory <complete 2026-12-27>
-- [x] Reconciled `D:\Synthage WAV Test\Synthage_Mapping_Export.json` (`356` groups, `38,274` zones, `20,074` unique sample references) against `D:\Synthage WAV Test\Synthage_Test_Extract Samples` (`20,074` `.wav` files, `22,528,828,106` bytes / `20.982 GiB`, `148.55` audio hours).
-- [x] Verified `0` missing references, `0` orphaned files, `0` invalid RIFF/WAVE headers, `7,246` cross-group shared samples, `5,736` single-loop zones (`0` multi-loop zones), `26` fade zones, and `115` SHA-256 duplicate pairs (`52,808,922` bytes / `50.36 MiB`) across `7,628` size-matched candidates.
+- [x] Phase 1 inventory is complete: the `20,074` file/reference reconciliation was executed against `D:\Synthage WAV Test\Synthage_Mapping_Export.json` (`356` groups, `38,274` zones) and `D:\Synthage WAV Test\Synthage_Test_Extract Samples` (`20,074` `.wav` files, `22,528,828,106` bytes / `20.982 GiB`, `148.55` audio hours).
+- [x] Strict R2 audit (`audit_library.ps1 -FailOnDuplicateBasename -FailOnInvalidWav`) returned `0` duplicate basenames, `0` ambiguous references, `0` missing references, `0` orphaned files, and `0` invalid WAV headers, with `7,246` cross-group shared samples, `5,736` single-loop zones (`0` multi-loop zones), `26` fade zones, and `115` SHA-256 duplicate two-file pairs (`52,808,922` bytes / `50.36 MiB`) across `7,628` size-matched candidates.
 - [x] Verified WAV format breakdown (all `AudioFormat=1` PCM): `3,811` mono 11,025 Hz/16-bit, `13,504` stereo 11,025 Hz/16-bit, `448` stereo 11,025 Hz/24-bit, `2,310` stereo 22,050 Hz/16-bit, `1` stereo 48,000 Hz/16-bit.
 - [x] Built 12-category / 278-non-empty-group catalog (`[ PIANO ]`, `[ DX ]`, `[ ORGAN ]`, `[ ELECTRIC ]`, `[ ACOUSTIC ]`, `[ STRINGS ]`, `[ BRASS ]`, `[ SYNTH ]`, `[ LEAD ]`, `[ PADS ]`, `[ OTHER ]`, `[ DRUM ]`).
 - [x] Preserved original assets and provenance; recorded `UNKNOWN` Kontakt/KSP settings and distribution-rights gate in `docs/KSE_PHASE1_SAMPLE_LIBRARY_INVENTORY.md`.
 
-### Phase 2 — Universal instrument model and platform architecture <DESIGN ONLY proposed — Revision R2>
-- Proposed design document: `docs/KSE_PHASE2_DFD_AND_UNIVERSAL_MANIFEST_DESIGN_PLAN.md` (Revision R2, pending user review and formal design acceptance; **no implementation authorized**).
+### Phase 2 — Universal instrument model and platform architecture <DESIGN ONLY proposed — Revision R3>
+- Proposed design document: `docs/KSE_PHASE2_DFD_AND_UNIVERSAL_MANIFEST_DESIGN_PLAN.md` (Revision R3 on PR #42, pending user review and formal design acceptance; **no Phase 2 implementation is authorized**).
 - Define a versioned, validated, reusable instrument-definition format for categories, instruments, articulations, zones, sample references, tuning, gain, envelopes, modulation, group processing, sends and routing.
 - Define a category-based instrument browser contract and loading/unloading lifecycle.
 - Design bounded-memory sample streaming and cache/resource policies for the full library.
@@ -276,7 +276,7 @@ The prior CFX-only Gate A/B/C/D sequence is superseded as the overall product ro
 - **Portable sampler/DSP foundation:** mature and substantially advanced through KSE-001–KSE-006, including offline rendering, resampling, voice processing, filters, group/bus routing, EQ, dynamics, auxiliary sends and offline convolution.
 - **Live Windows host:** KSE-007a–007c are recorded as merged; KSE-007d remains in progress in PR #40, open/draft/unmerged at the last live GitHub check. Do not merge before its own verification and formal milestone acceptance.
 - **Synthage CFX Premium reference parity:** materially unfinished. Full mapping and configuration evidence is incomplete; corrected test fixture covers only a small MIDI-60 subset; exact KSP/damper behavior, amplifier/modulation parity, full effects/sends behavior and controlled A/B evidence remain gaps.
-- **Full multisample library:** the current export reports 20,074 unique sample references across the extracted instrument structure, but actual file reconciliation, instrument/category cataloguing, complete mapping/configuration audit and rights review remain required.
+- **Full multisample library:** Phase 1 inventory is complete (`20,074` referenced WAV files reconciled `1:1` on disk, `20.982 GiB`, `0` missing/orphaned/invalid headers, `278` non-empty groups across `12` categories), while Kontakt/KSP internals (`UNKNOWN`) and usage/distribution-rights clearance remain open before packaging. Phase 2 DFD & universal manifest design (Revision R3) is proposed on PR #42 pending formal design acceptance; **no Phase 2 implementation is authorized**.
 - **Product UI and mobile backends:** category-based instrument browser/mixer and Android backend remain future product work. The revised product goal requires the UI to browse a multi-instrument library rather than a CFX-only preset.
 - **Overall conclusion:** Kestrel has a strong audio-engine foundation, but the reusable Synthage-like instrument platform, complete library integration and close sound-quality target remain materially unfinished. Do not assign an arbitrary completion percentage without an explicit weighted metric.
 
