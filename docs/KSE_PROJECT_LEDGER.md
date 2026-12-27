@@ -109,11 +109,12 @@ Recorded accepted and merged:
 
 Strict format policy: preserve exact 48 kHz requirement. Do not silently enable WASAPI `AUTOCONVERTPCM` or alter conversion policy without explicit user acceptance.
 
-### Current live GitHub snapshot (verified 2026-12-26)
-- PR #40 KSE-007d remains OPEN and DRAFT; do not merge until remaining verification and formal user acceptance.
-- PR #41 adds this Ledger and remains OPEN pending review/merge. The Ledger is currently on branch `docs/kse-project-ledger`, not yet part of `main`.
-- Confirmed merged history includes PR #21 (KSE-005 IMP-011), #26 (DSP-004), #28 (DSP-005a), #29 (DSP-005b), #36 (DSP-007e), and #37–#39 (KSE-007a–c).
-- The repository `docs/ROADMAP.md` is stale in several places: it still marks IMP-011 pending, KSE-007c pending, and omits or misstates later merged DSP work. Do not use its unchecked boxes as current truth without reconciling against merged PRs.
+### Current live GitHub snapshot (verified 2026-12-27)
+- PR #40 KSE-007d remains OPEN and DRAFT; do not merge until its remaining verification and formal user acceptance.
+- PR #41 is the documentation/continuity update on branch `docs/kse-project-ledger`; it remains OPEN and UNMERGED. The branch is 8 commits ahead of `main`, 0 behind, with six documentation files changed/added. Latest observed head: `25f971e6e1dfee197608b22142ae1f61938fbdf5`.
+- PR #41 now carries Ledger Revision 1.3, the updated README and roadmap, root agent instructions, the session handoff, and a copyable new-session startup prompt. These updates are not yet in `main`.
+- Confirmed merged history includes PR #21 (KSE-005 IMP-011), #26 (DSP-004), #28 (DSP-005a), #29 (DSP-005b), #36 (DSP-007e), and #37–#39 (KSE-007a–c). Re-query GitHub before relying on this snapshot.
+- The README and roadmap have been reconciled on PR #41; verify the PR diff and merge before treating those revisions as the default-branch documentation.
 
 ## 6. Synthage evidence set
 
@@ -276,11 +277,11 @@ The prior CFX-only Gate A/B/C/D sequence is superseded as the overall product ro
 - **Product UI and mobile backends:** category-based instrument browser/mixer and Android backend remain future product work. The revised product goal requires the UI to browse a multi-instrument library rather than a CFX-only preset.
 - **Overall conclusion:** Kestrel has a strong audio-engine foundation, but the reusable Synthage-like instrument platform, complete library integration and close sound-quality target remain materially unfinished. Do not assign an arbitrary completion percentage without an explicit weighted metric.
 
-## 12. Repository documentation reconciliation backlog
+## 12. Documentation and continuity status
 
-- Reconcile `docs/ROADMAP.md` against actual merged PR history. In particular, update IMP-011, DSP-004, DSP-005a/b, DSP-006, DSP-007 and KSE-007a/b/c status rows.
-- Update stale README.md current-status language that still describes KSE-001 as in progress.
-- Keep this Ledger canonical; after reconciliation, the roadmap should be a navigational summary rather than a competing source of truth.
+- The product-vision/documentation reconciliation is implemented on PR #41: Ledger Revision 1.3, `README.md`, `docs/ROADMAP.md`, root `AGENTS.md`, `docs/KSE_SESSION_HANDOFF.md`, and `docs/KSE_NEW_SESSION_START_PROMPT.md`.
+- These changes are on `docs/kse-project-ledger` and remain outside `main` until PR #41 is merged.
+- After merge, verify the default-branch versions and keep the roadmap/README as navigational summaries. The Ledger remains the canonical decision/evidence record; the handoff remains the operational snapshot.
 
 ## 13. Agent continuity protocol
 
