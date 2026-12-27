@@ -23,7 +23,7 @@ The Kontakt mapping export for `Synthage_Test_Extract` reports 356 groups, 38,27
 - Repository: `natoymahalfifty1/Kestrel-Sampler-Engine`; default branch: `main`.
 - PR #40: KSE-007d Windows host/diagnostics; OPEN, Draft, unmerged at the last live check. Do not merge before its own verification and formal user acceptance.
 - PR #41 `docs: define KSE product vision and agent continuity` was merged on 2026-12-27 after successful CI run #199. Squash merge commit: `f3f53b2c6e94e684a772a14655c3a74b2db60b8e`. All six documentation files are now on `main` (current `origin/main` head: `ae89e9deae8907733e7b32528713cd68bde7fc6f`).
-- PR #42 (`docs/kse-phase1-closeout-phase2-design`): Phase 1 inventory closeout + reproducible audit scripts/tests + Phase 2 Design Plan (Revision R4) + specification-level DFD design contract tests; OPEN, Draft, unmerged, pending formal design acceptance. R3 CI passed; verify CI against the latest R4 branch head before relying on it. **No Phase 2 implementation is authorized.**
+- PR #42 (`docs/kse-phase1-closeout-phase2-design`): Phase 1 inventory closeout + reproducible audit scripts/tests + Phase 2 Design Plan (Revision R4) + specification-level DFD design contract tests; OPEN, Draft, unmerged, pending formal design acceptance. CI must always be verified against the exact current PR head; results from earlier commits do not verify later documentation changes. **No Phase 2 implementation is authorized.**
 - KSE-007a/#37, KSE-007b/#38 and KSE-007c/#39 are recorded as merged. Verify latest GitHub state before relying on this snapshot.
 
 ## Existing technical context
