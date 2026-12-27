@@ -18,6 +18,7 @@ add_library(kestrel_core
     src/dsp_eq.cpp
     src/dsp_fft.cpp
     src/filter_svf.cpp
+    src/global_audio_memory_budget.cpp
     src/instrument_manifest.cpp
     src/json_parser.cpp
     src/live_session_controller.cpp
@@ -441,6 +442,18 @@ if(KESTREL_BUILD_TESTS)
         target_compile_options(kestrel_live_session_controller_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
     add_test(NAME kestrel_live_session_controller_tests COMMAND kestrel_live_session_controller_tests)
+
+    add_executable(kestrel_global_audio_memory_budget_tests
+        tests/global_audio_memory_budget_tests.cpp
+    )
+    target_link_libraries(kestrel_global_audio_memory_budget_tests PRIVATE kestrel_core)
+    target_compile_features(kestrel_global_audio_memory_budget_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(kestrel_global_audio_memory_budget_tests PRIVATE /W4 /WX /permissive-)
+    else()
+        target_compile_options(kestrel_global_audio_memory_budget_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME kestrel_global_audio_memory_budget_tests COMMAND kestrel_global_audio_memory_budget_tests)
 
     if(WIN32)
         add_executable(kestrel_platform_windows_tests

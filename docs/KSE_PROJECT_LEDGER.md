@@ -1,6 +1,6 @@
 # Kestrel Sampler Engine — Canonical Project Ledger
 
-**Revision:** 2.0  
+**Revision:** 2.1
 **Updated:** 2026-12-27 (Asia/Manila)  
 **Status:** Active — canonical continuity and decision record  
 **Repository:** `natoymahalfifty1/Kestrel-Sampler-Engine`
@@ -243,7 +243,7 @@ The prior CFX-only Gate A/B/C/D sequence is superseded as the overall product ro
 ### Phase 2 — Universal instrument model, memory governance and disk-streaming engine <R4 accepted; production implementation authorized 2026-12-27>
 - [x] Formally accepted all four R4 decisions: 492 MiB global hard cap and five pool caps; one RT audio thread plus one DFD worker; maximum phase increment 8.0 with 16,384 default preload frames; explicit `UNKNOWN` states retained with unresolved Kontakt/KSP behavior deferred to Phase 3.
 - [ ] Implement schema v2 manifest types/parser/validation and explicit `Configured`, `Disabled`, `Absent`, `Unsupported`, and `Unknown` states while preserving schema v1 compatibility.
-- [ ] Implement the shared `GlobalAudioMemoryBudget`, reserve-before-allocation behavior, per-pool accounting, RAII rollback and concurrent-load tests.
+- [x] Implement the shared `GlobalAudioMemoryBudget` (`include/kestrel/global_audio_memory_budget.hpp`, `src/global_audio_memory_budget.cpp`, `tests/global_audio_memory_budget_tests.cpp` — 2A-001), reserve-before-allocation behavior, five-pool 492 MiB accounting, `BudgetReservationGuard` RAII rollback, and concurrency/boundary tests (MSVC 31/31, GCC 30/30, Clang 30/30). *Note: `SampleBank` integration, schema v2, and DFD streaming implementation remain pending.*
 - [ ] Implement fixed-capacity DFD rings, worker-only file/decode/cache operations, cancellation/retirement handshake, exact preload-to-stream/loop frame continuity and bounded starvation behavior.
 - [ ] Implement immutable runtime-package publication and off-RT epoch reclamation for consecutive instrument switches.
 - [ ] Add deterministic offline/streaming reference-parity tests, memory and performance measurements, and cross-compiler/CI coverage.
