@@ -1,6 +1,6 @@
 # Kestrel Sampler Engine — Canonical Project Ledger
 
-**Revision:** 1.3  
+**Revision:** 1.4  
 **Updated:** 2026-12-27 (Asia/Manila)  
 **Status:** Active — canonical continuity and decision record  
 **Repository:** `natoymahalfifty1/Kestrel-Sampler-Engine`
@@ -111,10 +111,10 @@ Strict format policy: preserve exact 48 kHz requirement. Do not silently enable 
 
 ### Current live GitHub snapshot (verified 2026-12-27)
 - PR #40 KSE-007d remains OPEN and DRAFT; do not merge until its remaining verification and formal user acceptance.
-- PR #41 is the documentation/continuity update on branch `docs/kse-project-ledger`; it remains OPEN and UNMERGED, with six documentation files changed/added. Always verify the live head SHA and ahead/behind comparison at session startup rather than relying on a hard-coded commit snapshot.
-- PR #41 now carries Ledger Revision 1.3, the updated README and roadmap, root agent instructions, the session handoff, and a copyable new-session startup prompt. These updates are not yet in `main`.
+- PR #41 `docs: define KSE product vision and agent continuity` was merged on 2026-12-27 after its documentation-only diff was reviewed, GitHub reported it mergeable, and Kestrel CI run #199 completed successfully. Squash merge commit: `f3f53b2c6e94e684a772a14655c3a74b2db60b8e`.
+- PR #41 merged six files: `AGENTS.md`, `README.md`, `docs/KSE_NEW_SESSION_START_PROMPT.md`, `docs/KSE_PROJECT_LEDGER.md`, `docs/KSE_SESSION_HANDOFF.md`, and `docs/ROADMAP.md`.
 - Confirmed merged history includes PR #21 (KSE-005 IMP-011), #26 (DSP-004), #28 (DSP-005a), #29 (DSP-005b), #36 (DSP-007e), and #37–#39 (KSE-007a–c). Re-query GitHub before relying on this snapshot.
-- The README and roadmap have been reconciled on PR #41; verify the PR diff and merge before treating those revisions as the default-branch documentation.
+- The Phase 0 project continuity/product-vision alignment is complete and present on `main`. The next product workstream is Phase 1: full sample-library and instrument inventory.
 
 ## 6. Synthage evidence set
 
@@ -225,10 +225,12 @@ Evidence is from Kontakt Edit Mode screenshots and Antigravity forensic report. 
 
 The prior CFX-only Gate A/B/C/D sequence is superseded as the overall product roadmap. Its evidence requirements remain valid for CFX reference parity, but the next project priority is to establish the complete multisample-instrument platform and library picture before scheduling repeated full listening sessions.
 
-### Phase 0 — Project continuity and product-vision alignment
-- Update this Ledger, README, roadmap and agent startup/handoff documents.
-- Keep PR #41 as the documentation vehicle until the revised documents are reviewed and verified.
-- Preserve PR #40 and its existing KSE-007d scope; do not silently expand or merge it as part of this product-vision change.
+### Phase 0 — Project continuity and product-vision alignment <complete 2026-12-27>
+- [x] Updated this Ledger to the reusable Synthage-like multi-instrument platform vision (Revision 1.3).
+- [x] Synchronized README, roadmap, root `AGENTS.md`, session handoff and copyable new-session startup prompt.
+- [x] Reviewed and merged documentation-only PR #41 after GitHub CI run #199 succeeded.
+- [x] Preserved PR #40 and its existing KSE-007d scope; no DSP or production-code scope was added.
+- [ ] Continue keeping the Ledger and Session Handoff current after future meaningful changes.
 
 ### Phase 1 — Complete sample-library and instrument inventory
 - Reconcile the mapping exports (currently reporting 20,074 unique sample references overall) against the actual available local sample assets.
@@ -266,7 +268,7 @@ The prior CFX-only Gate A/B/C/D sequence is superseded as the overall product ro
 - Keep automated verification separate from physical-device verification and human listening.
 - A failed automated check blocks the affected change; a passing automated check does not establish sound-quality parity.
 
-**Current immediate next action:** finish and verify Phase 0 documentation continuity updates on PR #41. Then begin Phase 1 sample-library/instrument inventory. Do not start another full listening cycle as the immediate next task, and do not treat this roadmap update as blanket authorization for new DSP implementation.
+**Current immediate next action:** begin Phase 1 — Full Sample-Library and Instrument Inventory. Do not start another full listening cycle as the immediate next task, and do not treat this roadmap update as blanket authorization for new DSP implementation.
 
 ## 11. Current overall project assessment
 
@@ -279,9 +281,9 @@ The prior CFX-only Gate A/B/C/D sequence is superseded as the overall product ro
 
 ## 12. Documentation and continuity status
 
-- The product-vision/documentation reconciliation is implemented on PR #41: Ledger Revision 1.3, `README.md`, `docs/ROADMAP.md`, root `AGENTS.md`, `docs/KSE_SESSION_HANDOFF.md`, and `docs/KSE_NEW_SESSION_START_PROMPT.md`.
-- These changes are on `docs/kse-project-ledger` and remain outside `main` until PR #41 is merged.
-- After merge, verify the default-branch versions and keep the roadmap/README as navigational summaries. The Ledger remains the canonical decision/evidence record; the handoff remains the operational snapshot.
+- Phase 0 product-vision/documentation reconciliation was merged via PR #41 on 2026-12-27 (squash merge `f3f53b2c6e94e684a772a14655c3a74b2db60b8e`).
+- The default-branch versions of Ledger Revision 1.3, README, ROADMAP, root `AGENTS.md`, session handoff and new-session startup prompt were fetched and verified after merge.
+- The Ledger remains the canonical decision/evidence record; the handoff remains the operational snapshot; README and roadmap are navigational summaries.
 
 ## 13. Agent continuity protocol
 
