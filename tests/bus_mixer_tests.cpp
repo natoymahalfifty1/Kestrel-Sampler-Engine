@@ -1,6 +1,7 @@
 #include "kestrel/bus_mixer.hpp"
 #include "kestrel/convolution_ir.hpp"
 #include "kestrel/filter_svf.hpp"
+#include "kestrel/global_audio_memory_budget.hpp"
 #include "kestrel/instrument_manifest.hpp"
 #include "kestrel/midi_file.hpp"
 #include "kestrel/offline_renderer.hpp"
@@ -265,7 +266,8 @@ void write_test_wav(
 [[nodiscard]] kestrel::SampleBank load_bank(
     const kestrel::InstrumentManifest& manifest,
     const std::filesystem::path& dir) {
-    kestrel::SampleBankLoadResult res = kestrel::load_sample_bank(manifest, dir);
+    static kestrel::GlobalAudioMemoryBudget budget;
+    kestrel::SampleBankLoadResult res = kestrel::load_sample_bank(manifest, dir, budget);
     require(res.ok(), res.error.message.c_str());
     return std::move(*res.bank);
 }

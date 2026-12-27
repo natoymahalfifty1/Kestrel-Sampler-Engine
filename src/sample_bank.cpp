@@ -382,7 +382,8 @@ static_assert(alignof(ZonePathRef) <= kestrel::BoundedArena::kMaxAlignment);
 } // namespace
 
 SampleBank::SampleBank(SampleBank&& other) noexcept
-    : metadata_arena_(std::move(other.metadata_arena_)),
+    : budget_guard_(std::move(other.budget_guard_)),
+      metadata_arena_(std::move(other.metadata_arena_)),
       instrument_id_(other.instrument_id_),
       zone_id_slices_(other.zone_id_slices_),
       asset_path_slices_(other.asset_path_slices_),
@@ -392,6 +393,7 @@ SampleBank::SampleBank(SampleBank&& other) noexcept
       sample_arena_capacity_(other.sample_arena_capacity_),
       constructed_sample_arena_count_(other.constructed_sample_arena_count_),
       total_decoded_bytes_(other.total_decoded_bytes_) {
+    other.budget_guard_.reset();
     other.clear_owning_view();
 }
 
@@ -400,7 +402,11 @@ SampleBank& SampleBank::operator=(SampleBank&& other) noexcept {
         return *this;
     }
     release_live_handles();
+    metadata_arena_ = BoundedArena{};
     clear_owning_view();
+    budget_guard_.reset();
+
+    budget_guard_ = std::move(other.budget_guard_);
     metadata_arena_ = std::move(other.metadata_arena_);
     instrument_id_ = other.instrument_id_;
     zone_id_slices_ = other.zone_id_slices_;
@@ -411,13 +417,17 @@ SampleBank& SampleBank::operator=(SampleBank&& other) noexcept {
     sample_arena_capacity_ = other.sample_arena_capacity_;
     constructed_sample_arena_count_ = other.constructed_sample_arena_count_;
     total_decoded_bytes_ = other.total_decoded_bytes_;
+
+    other.budget_guard_.reset();
     other.clear_owning_view();
     return *this;
 }
 
 SampleBank::~SampleBank() {
     release_live_handles();
+    metadata_arena_ = BoundedArena{};
     clear_owning_view();
+    budget_guard_.reset();
 }
 
 void* SampleBank::raw_handle_slot(const std::size_t index) noexcept {
@@ -576,6 +586,7 @@ bool SampleBank::matches_manifest(const InstrumentManifest& manifest) const noex
 SampleBankLoadResult load_sample_bank(
     const InstrumentManifest& manifest,
     const std::filesystem::path& asset_root,
+    GlobalAudioMemoryBudget& budget,
     const SampleBankConfig& config) {
     SampleBankError error;
     if (!validate_config(config, error)) {
@@ -592,6 +603,10 @@ SampleBankLoadResult load_sample_bank(
 
     const std::size_t zone_count = manifest.zones.size();
 
+    // Temporary reservations for deduplication and bounded WAV decoder scratch
+    // (automatically released on return via RAII).
+    BudgetReservationGuard temp_guard(budget);
+
     // Temporary bounded deduplication arena (scoped to load_sample_bank()).
     BoundedArena dedup_arena;
     std::span<ZonePathRef> dedup_refs;
@@ -605,6 +620,11 @@ SampleBankLoadResult load_sample_bank(
             return make_error(
                 SampleBankErrorCode::MetadataLimitExceeded,
                 "dedup arena size overflows size_t");
+        }
+        if (!temp_guard.try_reserve(AudioMemoryPool::MetadataAndSelector, dedup_bytes)) {
+            return make_error(
+                SampleBankErrorCode::MemoryBudgetExceeded,
+                "deduplication arena exceeds MetadataAndSelector global budget");
         }
         auto dedup_opt = BoundedArena::create(dedup_bytes);
         if (!dedup_opt.has_value()) {
@@ -689,8 +709,16 @@ SampleBankLoadResult load_sample_bank(
 
     // Single authoritative cleanup owner throughout construction.
     SampleBank bank;
+    bank.budget_guard_.emplace(budget);
 
     if (required_metadata_bytes > 0U) {
+        if (!bank.budget_guard_->try_reserve(
+                AudioMemoryPool::MetadataAndSelector,
+                required_metadata_bytes)) {
+            return make_error(
+                SampleBankErrorCode::MemoryBudgetExceeded,
+                "retained metadata arena exceeds MetadataAndSelector global budget");
+        }
         auto meta_opt = BoundedArena::create(required_metadata_bytes);
         if (!meta_opt.has_value()) {
             return make_error(
@@ -770,6 +798,30 @@ SampleBankLoadResult load_sample_bank(
         }
     }
 
+    // Bounded <= 4 MiB decoder scratch arena reused across all unique assets.
+    BoundedArena scratch_arena;
+    std::span<std::uint8_t> scratch_bytes;
+    if (unique_asset_count > 0U) {
+        if (!temp_guard.try_reserve(AudioMemoryPool::DecoderScratch, kSampleBankDecoderScratchBytes)) {
+            return make_error(
+                SampleBankErrorCode::MemoryBudgetExceeded,
+                "decoder scratch exceeds DecoderScratch global budget");
+        }
+        auto scratch_opt = BoundedArena::create(kSampleBankDecoderScratchBytes);
+        if (!scratch_opt.has_value()) {
+            return make_error(
+                SampleBankErrorCode::MemoryBudgetExceeded,
+                "failed to allocate bounded decoder scratch arena");
+        }
+        scratch_arena = std::move(*scratch_opt);
+        scratch_bytes = scratch_arena.allocate_array<std::uint8_t>(kSampleBankDecoderScratchBytes);
+        if (scratch_bytes.size() != kSampleBankDecoderScratchBytes) {
+            return make_error(
+                SampleBankErrorCode::MemoryBudgetExceeded,
+                "failed to reserve decoder scratch byte span");
+        }
+    }
+
     // Load, validate, and decode each unique asset exactly once.
     std::size_t ref_cursor = 0U;
     std::size_t asset_index = 0U;
@@ -812,37 +864,9 @@ SampleBankLoadResult load_sample_bank(
                 "WAV asset file is empty");
         }
 
-        // Scoped raw-input BoundedArena released before loading the next asset.
-        auto raw_arena_opt = BoundedArena::create(file_size);
-        if (!raw_arena_opt.has_value()) {
-            return make_error(
-                SampleBankErrorCode::MemoryBudgetExceeded,
-                "failed to allocate raw WAV input arena");
-        }
-        BoundedArena raw_arena = std::move(*raw_arena_opt);
-        std::span<std::uint8_t> raw_bytes = raw_arena.allocate_array<std::uint8_t>(file_size);
-        if (raw_bytes.size() != file_size) {
-            return make_error(
-                SampleBankErrorCode::MemoryBudgetExceeded,
-                "failed to reserve raw WAV byte span");
-        }
-
-        file.seekg(0, std::ios::beg);
-        file.read(reinterpret_cast<char*>(raw_bytes.data()), static_cast<std::streamsize>(file_size));
-        if (!file || static_cast<std::size_t>(file.gcount()) != file_size) {
-            return make_error(
-                SampleBankErrorCode::WavLoadFailed,
-                "failed to read complete WAV asset file");
-        }
-        if (file.peek() != std::ifstream::traits_type::eof()) {
-            return make_error(
-                SampleBankErrorCode::WavLoadFailed,
-                "WAV asset file grew during read");
-        }
-        file.close();
-
-        // Parse metadata from the exact in-memory bytes.
-        const WavMetadataResult meta_res = parse_wav_metadata(raw_bytes);
+        // Parse metadata via bounded stream reader (no full-file allocation).
+        const WavMetadataResult meta_res =
+            parse_wav_metadata_stream(file, file_size_u64, scratch_bytes);
         if (!meta_res.ok()) {
             return make_error(
                 SampleBankErrorCode::WavLoadFailed,
@@ -892,6 +916,15 @@ SampleBankLoadResult load_sample_bank(
                 "cumulative decoded sample bytes exceed configured max_decoded_bytes");
         }
 
+        // Reserve from global SampleRamAndPreload pool BEFORE allocating decoded storage.
+        if (!bank.budget_guard_->try_reserve(
+                AudioMemoryPool::SampleRamAndPreload,
+                exact_bytes)) {
+            return make_error(
+                SampleBankErrorCode::MemoryBudgetExceeded,
+                "decoded sample bytes exceed SampleRamAndPreload global budget");
+        }
+
         // Create asset sample arena and transfer ownership immediately BEFORE float allocation/decode.
         auto created_opt = BoundedArena::create(exact_bytes);
         if (!created_opt.has_value()) {
@@ -923,12 +956,14 @@ SampleBankLoadResult load_sample_bank(
                 "failed to allocate decoded float array in sample arena");
         }
 
-        const WavDecodeSpanResult decode_res = decode_wav_into(raw_bytes, out_planar);
+        const WavDecodeSpanResult decode_res =
+            decode_wav_stream_into(file, meta, scratch_bytes, out_planar);
         if (!decode_res.ok()) {
             return make_error(
                 SampleBankErrorCode::WavLoadFailed,
                 decode_res.error.message);
         }
+        file.close();
 
         bank.assets_[asset_index] = BoundedSampleAsset{
             meta.sample_rate,

@@ -1,6 +1,7 @@
 #include "kestrel/bus_mixer.hpp"
 #include "kestrel/dsp_eq.hpp"
 #include "kestrel/filter_svf.hpp"
+#include "kestrel/global_audio_memory_budget.hpp"
 #include "kestrel/instrument_manifest.hpp"
 #include "kestrel/midi_file.hpp"
 #include "kestrel/offline_renderer.hpp"
@@ -462,7 +463,8 @@ SampleBank make_test_bank(const InstrumentManifest& m) {
     const WavWriteResult wr = write_wav_float32_file(tmp_dir / "sine.wav", buf, 48000U);
     require(wr.ok(), "test wav write failed");
 
-    SampleBankLoadResult res = load_sample_bank(m, tmp_dir);
+    static GlobalAudioMemoryBudget budget;
+    SampleBankLoadResult res = load_sample_bank(m, tmp_dir, budget);
     std::error_code ec;
     std::filesystem::remove_all(tmp_dir, ec);
     require(res.ok(), "load_sample_bank failed");

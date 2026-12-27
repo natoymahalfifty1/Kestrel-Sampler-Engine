@@ -464,4 +464,211 @@ WavDecodeResult decode_wav_file(
     return decode_wav(bytes);
 }
 
+WavMetadataResult parse_wav_metadata_stream(
+    std::istream& stream,
+    const std::uint64_t file_size,
+    const std::span<std::uint8_t> scratch) noexcept {
+    if (file_size < 12ULL) {
+        return make_meta_error(WavErrorCode::TruncatedHeader, "file smaller than 12-byte RIFF header");
+    }
+    if (scratch.size() < 12U) {
+        return make_meta_error(WavErrorCode::InvalidFmtChunk, "decoder scratch smaller than 12-byte RIFF header");
+    }
+
+    stream.clear();
+    stream.seekg(0, std::ios::beg);
+    if (!stream || !stream.read(reinterpret_cast<char*>(scratch.data()), 12)) {
+        return make_meta_error(WavErrorCode::IoError, "failed to read 12-byte RIFF/WAVE header");
+    }
+
+    const std::span<const std::uint8_t> hdr = scratch.first(12U);
+    if (tag_equals(hdr, 0U, "RIFX")) {
+        return make_meta_error(WavErrorCode::UnsupportedEndianness, "big-endian RIFX container is not supported");
+    }
+    if (!tag_equals(hdr, 0U, "RIFF") || !tag_equals(hdr, 8U, "WAVE")) {
+        return make_meta_error(WavErrorCode::InvalidHeader, "missing RIFF/WAVE header");
+    }
+
+    const std::uint32_t riff_size = read_u32_le(hdr, 4U);
+    if (riff_size < 4U) {
+        return make_meta_error(WavErrorCode::InvalidHeader, "RIFF chunk size smaller than 4 bytes");
+    }
+    const std::uint64_t riff_end = 8ULL + static_cast<std::uint64_t>(riff_size);
+    if (riff_end > file_size) {
+        return make_meta_error(WavErrorCode::TruncatedHeader, "RIFF payload is truncated");
+    }
+
+    bool has_fmt = false;
+    ParsedFmt fmt{};
+    bool has_data = false;
+    std::size_t data_offset = 0U;
+    std::size_t data_size = 0U;
+
+    std::uint64_t offset = 12ULL;
+    while (offset < riff_end) {
+        if (riff_end - offset < 8ULL) {
+            return make_meta_error(WavErrorCode::TruncatedChunk, "truncated RIFF chunk header");
+        }
+        if (!stream.read(reinterpret_cast<char*>(scratch.data()), 8)) {
+            return make_meta_error(WavErrorCode::IoError, "failed to read RIFF chunk header");
+        }
+
+        const std::span<const std::uint8_t> chunk_hdr = scratch.first(8U);
+        const std::uint32_t chunk_size_u32 = read_u32_le(chunk_hdr, 4U);
+        const std::uint64_t payload_offset_u64 = offset + 8ULL;
+        const std::uint64_t chunk_size_u64 = static_cast<std::uint64_t>(chunk_size_u32);
+        const std::uint64_t padded_size_u64 = chunk_size_u64 + (chunk_size_u64 & 1ULL);
+
+        if (padded_size_u64 > riff_end - payload_offset_u64) {
+            return make_meta_error(WavErrorCode::TruncatedChunk, "RIFF chunk payload or pad byte extends past container boundary");
+        }
+
+        if (tag_equals(chunk_hdr, 0U, "fmt ") && !has_fmt) {
+            if (chunk_size_u64 > static_cast<std::uint64_t>(scratch.size())) {
+                return make_meta_error(WavErrorCode::InvalidFmtChunk, "fmt chunk exceeds bounded decoder scratch");
+            }
+            const std::size_t fmt_bytes = static_cast<std::size_t>(chunk_size_u64);
+            if (fmt_bytes > 0U &&
+                !stream.read(reinterpret_cast<char*>(scratch.data()), static_cast<std::streamsize>(fmt_bytes))) {
+                return make_meta_error(WavErrorCode::IoError, "failed to read fmt chunk payload");
+            }
+            WavError fmt_error;
+            if (!parse_fmt_chunk(scratch.first(fmt_bytes), fmt, fmt_error)) {
+                return WavMetadataResult{std::nullopt, fmt_error};
+            }
+            has_fmt = true;
+            if ((chunk_size_u64 & 1ULL) != 0ULL) {
+                stream.seekg(1, std::ios::cur);
+                if (!stream) {
+                    return make_meta_error(WavErrorCode::IoError, "failed to skip fmt chunk pad byte");
+                }
+            }
+        } else {
+            if (tag_equals(chunk_hdr, 0U, "data") && !has_data) {
+                if (payload_offset_u64 > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()) ||
+                    chunk_size_u64 > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+                    return make_meta_error(WavErrorCode::InvalidChunkSize, "data chunk offset or size exceeds size_t");
+                }
+                has_data = true;
+                data_offset = static_cast<std::size_t>(payload_offset_u64);
+                data_size = static_cast<std::size_t>(chunk_size_u64);
+            }
+            if (padded_size_u64 > 0ULL) {
+                if (padded_size_u64 > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max())) {
+                    return make_meta_error(WavErrorCode::InvalidChunkSize, "chunk skip offset exceeds streamoff");
+                }
+                stream.seekg(static_cast<std::streamoff>(padded_size_u64), std::ios::cur);
+                if (!stream) {
+                    return make_meta_error(WavErrorCode::IoError, "failed to seek past RIFF chunk");
+                }
+            }
+        }
+
+        offset = payload_offset_u64 + padded_size_u64;
+    }
+
+    if (!has_fmt) {
+        return make_meta_error(WavErrorCode::MissingFmtChunk, "missing fmt chunk");
+    }
+    if (!has_data) {
+        return make_meta_error(WavErrorCode::MissingDataChunk, "missing data chunk");
+    }
+    if (data_size % static_cast<std::size_t>(fmt.block_align) != 0U) {
+        return make_meta_error(WavErrorCode::InvalidDataAlignment, "data chunk size is not a multiple of block_align");
+    }
+
+    WavMetadata meta;
+    meta.sample_rate = fmt.sample_rate;
+    meta.channel_count = fmt.channel_count;
+    meta.bits_per_sample = fmt.bits_per_sample;
+    meta.block_align = fmt.block_align;
+    meta.format = fmt.format;
+    meta.frame_count = static_cast<std::uint64_t>(data_size / static_cast<std::size_t>(fmt.block_align));
+    meta.data_offset = data_offset;
+    meta.data_size = data_size;
+    return WavMetadataResult{meta, WavError{WavErrorCode::None, ""}};
+}
+
+WavDecodeSpanResult decode_wav_stream_into(
+    std::istream& stream,
+    const WavMetadata& meta,
+    const std::span<std::uint8_t> scratch,
+    const std::span<float> out_planar_samples) noexcept {
+    if (meta.frame_count == 0U) {
+        return WavDecodeSpanResult{
+            std::nullopt,
+            WavError{WavErrorCode::TruncatedData, "data chunk contains zero frames"}
+        };
+    }
+    if (meta.frame_count > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+        return WavDecodeSpanResult{
+            std::nullopt,
+            WavError{WavErrorCode::InvalidChunkSize, "frame count exceeds addressable memory"}
+        };
+    }
+    if (meta.block_align == 0U || scratch.size() < static_cast<std::size_t>(meta.block_align)) {
+        return WavDecodeSpanResult{
+            std::nullopt,
+            WavError{WavErrorCode::InvalidFmtChunk, "decoder scratch smaller than WAV block_align"}
+        };
+    }
+
+    const std::size_t frames = static_cast<std::size_t>(meta.frame_count);
+    const std::size_t channels = static_cast<std::size_t>(meta.channel_count);
+    if (channels == 0U || frames > std::numeric_limits<std::size_t>::max() / channels) {
+        return WavDecodeSpanResult{
+            std::nullopt,
+            WavError{WavErrorCode::InvalidChunkSize, "sample count overflows size_t"}
+        };
+    }
+    if (out_planar_samples.size() != channels * frames) {
+        return WavDecodeSpanResult{
+            std::nullopt,
+            WavError{WavErrorCode::InvalidSampleData, "output span size does not match channel_count * frame_count"}
+        };
+    }
+
+    stream.clear();
+    stream.seekg(static_cast<std::streamoff>(meta.data_offset), std::ios::beg);
+    if (!stream) {
+        return WavDecodeSpanResult{
+            std::nullopt,
+            WavError{WavErrorCode::IoError, "failed to seek to WAV data chunk"}
+        };
+    }
+
+    const std::size_t bytes_per_sample = static_cast<std::size_t>(meta.bits_per_sample / 8U);
+    const std::size_t max_frames_per_chunk = scratch.size() / static_cast<std::size_t>(meta.block_align);
+
+    std::size_t frame_offset = 0U;
+    while (frame_offset < frames) {
+        const std::size_t chunk_frames = std::min(max_frames_per_chunk, frames - frame_offset);
+        const std::size_t chunk_bytes = chunk_frames * static_cast<std::size_t>(meta.block_align);
+        if (!stream.read(reinterpret_cast<char*>(scratch.data()), static_cast<std::streamsize>(chunk_bytes)) ||
+            static_cast<std::size_t>(stream.gcount()) != chunk_bytes) {
+            return WavDecodeSpanResult{
+                std::nullopt,
+                WavError{WavErrorCode::IoError, "failed to read WAV PCM chunk"}
+            };
+        }
+
+        for (std::size_t f = 0U; f < chunk_frames; ++f) {
+            const std::uint8_t* frame_ptr = scratch.data() + (f * static_cast<std::size_t>(meta.block_align));
+            for (std::size_t ch = 0U; ch < channels; ++ch) {
+                const float value = decode_sample(frame_ptr + (ch * bytes_per_sample), meta.format);
+                if (meta.format == WavSampleFormat::Float32 && !std::isfinite(value)) {
+                    return WavDecodeSpanResult{
+                        std::nullopt,
+                        WavError{WavErrorCode::InvalidSampleData, "non-finite IEEE float32 sample encountered"}
+                    };
+                }
+                out_planar_samples[(ch * frames) + frame_offset + f] = value;
+            }
+        }
+        frame_offset += chunk_frames;
+    }
+
+    return WavDecodeSpanResult{meta, WavError{WavErrorCode::None, ""}};
+}
+
 } // namespace kestrel

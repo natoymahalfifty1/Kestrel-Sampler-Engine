@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kestrel/bounded_arena.hpp"
+#include "kestrel/global_audio_memory_budget.hpp"
 #include "kestrel/instrument_manifest.hpp"
 
 #include <cstddef>
@@ -31,10 +32,20 @@ inline constexpr std::size_t kMaxAllowedWavFileBytes =
     256ULL * 1024ULL * 1024ULL;
 
 inline constexpr std::size_t kMaxAllowedDecodedBytes =
-    512ULL * 1024ULL * 1024ULL;
+    kSingleInstrumentPreloadMaxBytes;
 
 inline constexpr std::size_t kMaxSampleBankMetadataBytes =
     16ULL * 1024ULL * 1024ULL;
+
+inline constexpr std::size_t kSampleBankDecoderScratchBytes =
+    1024ULL * 1024ULL;
+
+static_assert(
+    kSampleBankDecoderScratchBytes <= kDecoderScratchCapBytes,
+    "SampleBank decoder scratch must not exceed 4 MiB DecoderScratch cap");
+static_assert(
+    kMaxSampleBankMetadataBytes <= kMetadataAndSelectorCapBytes,
+    "SampleBank metadata cap must not exceed 24 MiB MetadataAndSelector cap");
 
 enum class SampleBankErrorCode : std::uint8_t {
     None = 0,
@@ -142,6 +153,7 @@ private:
     friend SampleBankLoadResult load_sample_bank(
         const InstrumentManifest& manifest,
         const std::filesystem::path& asset_root,
+        GlobalAudioMemoryBudget& budget,
         const SampleBankConfig& config);
 
     struct StringSlice final {
@@ -163,6 +175,9 @@ private:
 
     void release_live_handles() noexcept;
     void clear_owning_view() noexcept;
+
+    // Declared FIRST so it is destroyed LAST (after release_live_handles() and metadata_arena_).
+    std::optional<BudgetReservationGuard> budget_guard_;
 
     BoundedArena metadata_arena_;
 
@@ -192,9 +207,12 @@ struct SampleBankLoadResult final {
 
 /// Non-real-time offline WAV preflight loader.
 /// Must only be called on loader/worker threads, never on the audio callback.
+/// All retained and temporary allocations are accounted against `budget`, which
+/// must outlive the returned SampleBank.
 [[nodiscard]] SampleBankLoadResult load_sample_bank(
     const InstrumentManifest& manifest,
     const std::filesystem::path& asset_root,
+    GlobalAudioMemoryBudget& budget,
     const SampleBankConfig& config = {});
 
 } // namespace kestrel

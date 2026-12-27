@@ -1,5 +1,7 @@
+#include "kestrel/global_audio_memory_budget.hpp"
 #include "kestrel/sample_bank.hpp"
 
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -13,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -252,33 +255,43 @@ void test_successful_loading_and_planar_layout() {
     zs.loop = LoopDefinition{true, 1U, 3U};
     m.zones.push_back(zs);
 
-    const auto res = load_sample_bank(m, tmp.path);
-    require(res.ok() && res.error.code == SampleBankErrorCode::None, "basic load must succeed");
-    const SampleBank& bank = *res.bank;
-    require(bank.instrument_id() == "basic", "instrument_id mismatch");
-    require(bank.asset_count() == 2U && bank.zone_count() == 2U, "count mismatch");
-    require(bank.total_decoded_bytes() == (4U + 6U) * sizeof(float), "decoded bytes mismatch");
-    require(bank.total_metadata_bytes() > 0U &&
-                bank.metadata_high_water_bytes() <= bank.total_metadata_bytes(),
-            "metadata byte accounting invalid");
+    GlobalAudioMemoryBudget budget;
+    {
+        const auto res = load_sample_bank(m, tmp.path, budget);
+        require(res.ok() && res.error.code == SampleBankErrorCode::None, "basic load must succeed");
+        const SampleBank& bank = *res.bank;
+        require(bank.instrument_id() == "basic", "instrument_id mismatch");
+        require(bank.asset_count() == 2U && bank.zone_count() == 2U, "count mismatch");
+        require(bank.total_decoded_bytes() == (4U + 6U) * sizeof(float), "decoded bytes mismatch");
+        require(bank.total_metadata_bytes() > 0U &&
+                    bank.metadata_high_water_bytes() <= bank.total_metadata_bytes(),
+                "metadata byte accounting invalid");
+        require(budget.reserved_bytes(AudioMemoryPool::SampleRamAndPreload) == bank.total_decoded_bytes(),
+                "budget SampleRamAndPreload must equal total_decoded_bytes");
+        require(budget.reserved_bytes(AudioMemoryPool::MetadataAndSelector) == bank.total_metadata_bytes(),
+                "budget MetadataAndSelector must equal total_metadata_bytes");
+        require(budget.reserved_bytes(AudioMemoryPool::DecoderScratch) == 0U,
+                "DecoderScratch must be released after load");
 
-    // Sorted order: "mono.wav" (0), "stereo.wav" (1)
-    require(bank.asset_path(0U) == "mono.wav" && bank.asset_path(1U) == "stereo.wav",
-            "deterministic asset path ordering mismatch");
-    const float* mono_ch0 = bank.asset_channel_data(0U, 0U);
-    require(mono_ch0 != nullptr && mono_ch0[0] == 0.25F && mono_ch0[3] == 1.0F, "mono samples mismatch");
-    require(bank.asset_channel_data(0U, 1U) == nullptr, "mono ch1 must be nullptr");
+        // Sorted order: "mono.wav" (0), "stereo.wav" (1)
+        require(bank.asset_path(0U) == "mono.wav" && bank.asset_path(1U) == "stereo.wav",
+                "deterministic asset path ordering mismatch");
+        const float* mono_ch0 = bank.asset_channel_data(0U, 0U);
+        require(mono_ch0 != nullptr && mono_ch0[0] == 0.25F && mono_ch0[3] == 1.0F, "mono samples mismatch");
+        require(bank.asset_channel_data(0U, 1U) == nullptr, "mono ch1 must be nullptr");
 
-    const float* st_l = bank.asset_channel_data(1U, 0U);
-    const float* st_r = bank.asset_channel_data(1U, 1U);
-    require(st_l != nullptr && st_r != nullptr, "stereo channel pointers must be non-null");
-    require(std::abs(st_l[0] - 0.1F) < 1e-6F && std::abs(st_l[2] - 0.3F) < 1e-6F, "stereo L mismatch");
-    require(std::abs(st_r[0] + 0.1F) < 1e-6F && std::abs(st_r[2] + 0.3F) < 1e-6F, "stereo R mismatch");
+        const float* st_l = bank.asset_channel_data(1U, 0U);
+        const float* st_r = bank.asset_channel_data(1U, 1U);
+        require(st_l != nullptr && st_r != nullptr, "stereo channel pointers must be non-null");
+        require(std::abs(st_l[0] - 0.1F) < 1e-6F && std::abs(st_l[2] - 0.3F) < 1e-6F, "stereo L mismatch");
+        require(std::abs(st_r[0] + 0.1F) < 1e-6F && std::abs(st_r[2] + 0.3F) < 1e-6F, "stereo R mismatch");
 
-    // Invalid indices return nullptr
-    require(bank.asset(2U) == nullptr && bank.asset_channel_data(2U, 0U) == nullptr &&
-                bank.zone_binding(2U) == nullptr,
-            "out-of-range accessors must return nullptr");
+        // Invalid indices return nullptr
+        require(bank.asset(2U) == nullptr && bank.asset_channel_data(2U, 0U) == nullptr &&
+                    bank.zone_binding(2U) == nullptr,
+                "out-of-range accessors must return nullptr");
+    }
+    require(budget.total_reserved_bytes() == 0U, "budget must be zero after SampleBank destruction");
 }
 
 void test_deduplication_and_independent_bounds() {
@@ -299,7 +312,8 @@ void test_deduplication_and_independent_bounds() {
     m.zones.push_back(z1);
     m.zones.push_back(z2);
 
-    const auto res = load_sample_bank(m, tmp.path);
+    GlobalAudioMemoryBudget budget;
+    const auto res = load_sample_bank(m, tmp.path, budget);
     require(res.ok(), "dedup load must succeed");
     const SampleBank& bank = *res.bank;
     require(bank.asset_count() == 2U && bank.zone_count() == 3U, "shared path must deduplicate");
@@ -318,55 +332,57 @@ void test_limits_and_config() {
     InstrumentManifest m = make_basic_manifest("limits");
     m.zones.push_back(make_zone("z0", "a.wav"));
 
+    GlobalAudioMemoryBudget budget;
+
     // Invalid configs
     SampleBankConfig bad;
     bad.max_groups = kMaxSampleBankGroups + 1U;
-    require(load_sample_bank(m, tmp.path, bad).error.code == SampleBankErrorCode::InvalidConfig, "max_groups");
+    require(load_sample_bank(m, tmp.path, budget, bad).error.code == SampleBankErrorCode::InvalidConfig, "max_groups");
     bad = {};
     bad.max_zones = kMaxSampleBankZones + 1U;
-    require(load_sample_bank(m, tmp.path, bad).error.code == SampleBankErrorCode::InvalidConfig, "max_zones");
+    require(load_sample_bank(m, tmp.path, budget, bad).error.code == SampleBankErrorCode::InvalidConfig, "max_zones");
     bad = {};
     bad.max_assets = kMaxSampleBankAssets + 1U;
-    require(load_sample_bank(m, tmp.path, bad).error.code == SampleBankErrorCode::InvalidConfig, "max_assets");
+    require(load_sample_bank(m, tmp.path, budget, bad).error.code == SampleBankErrorCode::InvalidConfig, "max_assets");
     bad = {};
     bad.max_wav_file_bytes = 0U;
-    require(load_sample_bank(m, tmp.path, bad).error.code == SampleBankErrorCode::InvalidConfig, "wav 0");
+    require(load_sample_bank(m, tmp.path, budget, bad).error.code == SampleBankErrorCode::InvalidConfig, "wav 0");
     bad = {};
     bad.max_decoded_bytes = kMaxAllowedDecodedBytes + 1U;
-    require(load_sample_bank(m, tmp.path, bad).error.code == SampleBankErrorCode::InvalidConfig, "decoded > max");
+    require(load_sample_bank(m, tmp.path, budget, bad).error.code == SampleBankErrorCode::InvalidConfig, "decoded > max");
     bad = {};
     bad.max_metadata_bytes = 0U;
-    require(load_sample_bank(m, tmp.path, bad).error.code == SampleBankErrorCode::InvalidConfig, "meta 0");
+    require(load_sample_bank(m, tmp.path, budget, bad).error.code == SampleBankErrorCode::InvalidConfig, "meta 0");
 
     // Exact metadata budget succeeds; 1-byte-under fails
-    const auto full = load_sample_bank(m, tmp.path);
+    const auto full = load_sample_bank(m, tmp.path, budget);
     require(full.ok(), "baseline load");
     const std::size_t exact_meta = full.bank->total_metadata_bytes();
     SampleBankConfig meta_ok;
     meta_ok.max_metadata_bytes = exact_meta;
-    require(load_sample_bank(m, tmp.path, meta_ok).ok(), "exact metadata budget must succeed");
+    require(load_sample_bank(m, tmp.path, budget, meta_ok).ok(), "exact metadata budget must succeed");
     SampleBankConfig meta_short;
     meta_short.max_metadata_bytes = exact_meta - 1U;
-    require(load_sample_bank(m, tmp.path, meta_short).error.code == SampleBankErrorCode::MetadataLimitExceeded,
+    require(load_sample_bank(m, tmp.path, budget, meta_short).error.code == SampleBankErrorCode::MetadataLimitExceeded,
             "1-byte-under metadata budget must fail");
 
     // Exact decoded budget succeeds; 1-byte-under fails
     SampleBankConfig dec_ok;
     dec_ok.max_decoded_bytes = 16U;
-    require(load_sample_bank(m, tmp.path, dec_ok).ok(), "exact decoded budget must succeed");
+    require(load_sample_bank(m, tmp.path, budget, dec_ok).ok(), "exact decoded budget must succeed");
     SampleBankConfig dec_short;
     dec_short.max_decoded_bytes = 15U;
-    require(load_sample_bank(m, tmp.path, dec_short).error.code == SampleBankErrorCode::MemoryBudgetExceeded,
+    require(load_sample_bank(m, tmp.path, budget, dec_short).error.code == SampleBankErrorCode::MemoryBudgetExceeded,
             "1-byte-under decoded budget must fail");
 
     // String length ceiling check
     InstrumentManifest long_id = m;
     long_id.instrument.id.assign(kMaxInstrumentIdBytes + 1U, 'x');
-    require(load_sample_bank(long_id, tmp.path).error.code == SampleBankErrorCode::MetadataLimitExceeded,
+    require(load_sample_bank(long_id, tmp.path, budget).error.code == SampleBankErrorCode::MetadataLimitExceeded,
             "oversized instrument.id must fail");
     InstrumentManifest long_sha = m;
     long_sha.zones[0].sha256.assign(kMaxZoneSha256Bytes + 1U, 'a');
-    require(load_sample_bank(long_sha, tmp.path).error.code == SampleBankErrorCode::MetadataLimitExceeded,
+    require(load_sample_bank(long_sha, tmp.path, budget).error.code == SampleBankErrorCode::MetadataLimitExceeded,
             "oversized zone.sha256 must fail");
 }
 
@@ -379,10 +395,12 @@ void test_filesystem_safety() {
     InstrumentManifest m = make_basic_manifest("fs");
     m.zones.push_back(make_zone("z0", "ok.wav"));
 
+    GlobalAudioMemoryBudget budget;
+
     // Invalid roots
-    require(load_sample_bank(m, tmp.path / "missing_dir").error.code == SampleBankErrorCode::InvalidAssetRoot,
+    require(load_sample_bank(m, tmp.path / "missing_dir", budget).error.code == SampleBankErrorCode::InvalidAssetRoot,
             "missing root must fail");
-    require(load_sample_bank(m, tmp.path / "ok.wav").error.code == SampleBankErrorCode::InvalidAssetRoot,
+    require(load_sample_bank(m, tmp.path / "ok.wav", budget).error.code == SampleBankErrorCode::InvalidAssetRoot,
             "file root must fail");
 
     // Unsafe paths
@@ -400,7 +418,7 @@ void test_filesystem_safety() {
     for (const char* p : bad_paths) {
         InstrumentManifest bad = make_basic_manifest("fs_bad");
         bad.zones.push_back(make_zone("z0", p));
-        const auto res = load_sample_bank(bad, tmp.path);
+        const auto res = load_sample_bank(bad, tmp.path, budget);
         require(!res.ok() && res.error.code == SampleBankErrorCode::UnsafeAssetPath,
                 "unsafe path must be rejected with UnsafeAssetPath");
     }
@@ -412,7 +430,7 @@ void test_filesystem_safety() {
     if (!ec) {
         InstrumentManifest sym = make_basic_manifest("fs_sym");
         sym.zones.push_back(make_zone("z0", "link.wav"));
-        const auto res = load_sample_bank(sym, tmp.path);
+        const auto res = load_sample_bank(sym, tmp.path, budget);
         require(!res.ok() && res.error.code == SampleBankErrorCode::UnsafeAssetPath,
                 "symlink escape must be rejected with UnsafeAssetPath");
     } else {
@@ -428,12 +446,15 @@ void test_wav_failures_and_bounds_and_identity() {
     write_bytes(tmp.path / "nan.wav", make_float32_wav(48000U, 1U, {std::bit_cast<float>(0x7FC00000U)}));
     write_bytes(tmp.path / "bad.wav", {0x01, 0x02, 0x03});
 
+    GlobalAudioMemoryBudget budget;
+
     // Missing / corrupt / zero / >2ch / non-finite
     auto check_err = [&](const std::string& p, const SampleBankErrorCode expected, const char* msg) {
         InstrumentManifest m = make_basic_manifest("wav_err");
         m.zones.push_back(make_zone("z0", p));
-        const auto res = load_sample_bank(m, tmp.path);
+        const auto res = load_sample_bank(m, tmp.path, budget);
         require(!res.ok() && res.error.code == expected, msg);
+        require(budget.total_reserved_bytes() == 0U, "failed load must leave zero budget reserved");
     };
     check_err("missing.wav", SampleBankErrorCode::WavLoadFailed, "missing WAV");
     check_err("bad.wav", SampleBankErrorCode::WavLoadFailed, "corrupt WAV");
@@ -447,7 +468,7 @@ void test_wav_failures_and_bounds_and_identity() {
         ZoneDefinition z = make_zone("z0", "valid.wav");
         z.sample_rate = 44100U;
         m.zones.push_back(z);
-        require(load_sample_bank(m, tmp.path).error.code == SampleBankErrorCode::MetadataMismatch, "sr mismatch");
+        require(load_sample_bank(m, tmp.path, budget).error.code == SampleBankErrorCode::MetadataMismatch, "sr mismatch");
     }
     // Invalid sample & loop bounds
     {
@@ -455,7 +476,7 @@ void test_wav_failures_and_bounds_and_identity() {
         ZoneDefinition z = make_zone("z0", "valid.wav");
         z.sample_start = 4U;
         m.zones.push_back(z);
-        require(load_sample_bank(m, tmp.path).error.code == SampleBankErrorCode::InvalidSampleBounds, "start == frames");
+        require(load_sample_bank(m, tmp.path, budget).error.code == SampleBankErrorCode::InvalidSampleBounds, "start == frames");
     }
     {
         InstrumentManifest m = make_basic_manifest("b");
@@ -464,13 +485,13 @@ void test_wav_failures_and_bounds_and_identity() {
         z.sample_end = 3U;
         z.loop = LoopDefinition{true, 0U, 2U};
         m.zones.push_back(z);
-        require(load_sample_bank(m, tmp.path).error.code == SampleBankErrorCode::InvalidSampleBounds, "loop < start");
+        require(load_sample_bank(m, tmp.path, budget).error.code == SampleBankErrorCode::InvalidSampleBounds, "loop < start");
     }
 
     // matches_manifest()
     InstrumentManifest base = make_basic_manifest("id_check");
     base.zones.push_back(make_zone("z0", "valid.wav"));
-    const auto loaded = load_sample_bank(base, tmp.path);
+    const auto loaded = load_sample_bank(base, tmp.path, budget);
     require(loaded.ok(), "identity load");
     require(loaded.bank->matches_manifest(base), "same manifest must match");
 
@@ -500,35 +521,42 @@ void test_moves_and_failure_injection() {
     m.zones.push_back(make_zone("z0", "a.wav"));
     m.zones.push_back(make_zone("z1", "b.wav"));
 
+    GlobalAudioMemoryBudget budget;
+
     // Genuine aligned nothrow failure injection at successive allocation indices
-    for (std::size_t fail_idx = 0U; fail_idx < 6U; ++fail_idx) {
+    for (std::size_t fail_idx = 0U; fail_idx < 5U; ++fail_idx) {
         reset_trace();
         g_trace_enabled = true;
         g_inject_fail_enabled = true;
         g_inject_fail_at_alloc_index = fail_idx;
         {
-            const auto res = load_sample_bank(m, tmp.path);
+            const auto res = load_sample_bank(m, tmp.path, budget);
             require(!res.ok(), "injected allocation failure must fail load_sample_bank");
             require(g_injected_failure_triggered, "injected failure must actually trigger");
         }
         g_trace_enabled = false;
         require(g_aligned_alloc_count == g_aligned_free_count,
                 "exact 1:1 aligned allocation/deallocation required after injected failure");
+        require(budget.total_reserved_bytes() == 0U,
+                "injected allocation failure must roll back all budget reservations");
     }
 
     // Move construction, self-move, move assign into populated, move assign from empty, pointer stability
     reset_trace();
     g_trace_enabled = true;
     {
-        auto b1_res = load_sample_bank(m, tmp.path);
+        auto b1_res = load_sample_bank(m, tmp.path, budget);
         require(b1_res.ok(), "load b1");
         SampleBank b1 = std::move(*b1_res.bank);
         const float* a_ptr = b1.asset_channel_data(0U, 0U);
         const float* b_ptr = b1.asset_channel_data(1U, 0U);
+        const std::uint64_t b1_reserved = budget.total_reserved_bytes();
 
         SampleBank b2(std::move(b1));
         require(b1.asset_count() == 0U && b1.zone_count() == 0U && b1.total_decoded_bytes() == 0U,
                 "moved-from b1 must be empty");
+        require(budget.total_reserved_bytes() == b1_reserved,
+                "move construction must preserve budget reservation");
         require(b2.asset_channel_data(0U, 0U) == a_ptr && b2.asset_channel_data(1U, 0U) == b_ptr &&
                     a_ptr[0] == 1.0F && b_ptr[1] == 4.0F,
                 "decoded sample pointers must stay stable after move construction");
@@ -537,10 +565,11 @@ void test_moves_and_failure_injection() {
         SampleBank& self = b2;
         b2 = std::move(self);
         require(b2.asset_channel_data(0U, 0U) == a_ptr, "self-move must preserve state");
+        require(budget.total_reserved_bytes() == b1_reserved, "self-move must preserve budget");
 
         // Move assign into populated destination — verify exact reverse handle free order + metadata last
         const std::size_t event_before_b3 = g_event_count;
-        auto b3_res = load_sample_bank(m, tmp.path);
+        auto b3_res = load_sample_bank(m, tmp.path, budget);
         require(b3_res.ok(), "load b3");
         const std::size_t event_after_b3 = g_event_count;
         SampleBank b3 = std::move(*b3_res.bank);
@@ -602,9 +631,171 @@ void test_moves_and_failure_injection() {
         b3 = std::move(b2);
         require(g_aligned_free_count == frees_before_empty + 3U && b3.asset_count() == 0U,
                 "move assign from empty clears destination");
+        require(budget.total_reserved_bytes() == 0U, "move assign from empty must release all budget");
     }
     g_trace_enabled = false;
     require(g_aligned_alloc_count == g_aligned_free_count, "all allocations freed after move tests");
+    require(budget.total_reserved_bytes() == 0U, "budget must be zero after move tests");
+}
+
+void test_budget_accounting_and_pool_limits() {
+    static_assert(kMaxAllowedDecodedBytes == kSingleInstrumentPreloadMaxBytes);
+    static_assert(kSingleInstrumentPreloadMaxBytes == 256ULL * 1024ULL * 1024ULL);
+
+    TempDirGuard tmp("kestrel_sb_budget");
+    write_bytes(tmp.path / "a.wav", make_float32_wav(48000U, 1U, {0.1F, 0.2F, 0.3F, 0.4F}));
+    write_bytes(tmp.path / "b.wav", make_float32_wav(48000U, 1U, {0.5F, 0.6F, 0.7F, 0.8F}));
+
+    InstrumentManifest m1 = make_basic_manifest("inst1");
+    m1.zones.push_back(make_zone("z0", "a.wav"));
+    InstrumentManifest m2 = make_basic_manifest("inst2");
+    m2.zones.push_back(make_zone("z0", "b.wav"));
+
+    GlobalAudioMemoryBudget budget;
+    {
+        auto r1 = load_sample_bank(m1, tmp.path, budget);
+        require(r1.ok(), "inst1 load");
+        const std::size_t dec1 = r1.bank->total_decoded_bytes();
+        const std::size_t meta1 = r1.bank->total_metadata_bytes();
+        require(dec1 == 16U, "inst1 decoded bytes");
+        require(budget.reserved_bytes(AudioMemoryPool::SampleRamAndPreload) == dec1, "dec1 reserved");
+        require(budget.reserved_bytes(AudioMemoryPool::MetadataAndSelector) == meta1, "meta1 reserved");
+        require(budget.reserved_bytes(AudioMemoryPool::DecoderScratch) == 0U, "scratch 0 after inst1");
+
+        {
+            auto r2 = load_sample_bank(m2, tmp.path, budget);
+            require(r2.ok(), "inst2 load");
+            const std::size_t dec2 = r2.bank->total_decoded_bytes();
+            const std::size_t meta2 = r2.bank->total_metadata_bytes();
+            require(budget.reserved_bytes(AudioMemoryPool::SampleRamAndPreload) == dec1 + dec2,
+                    "two simultaneous banks decoded sum");
+            require(budget.reserved_bytes(AudioMemoryPool::MetadataAndSelector) == meta1 + meta2,
+                    "two simultaneous banks metadata sum");
+        }
+        require(budget.reserved_bytes(AudioMemoryPool::SampleRamAndPreload) == dec1,
+                "destroying inst2 must release inst2 decoded bytes");
+        require(budget.reserved_bytes(AudioMemoryPool::MetadataAndSelector) == meta1,
+                "destroying inst2 must release inst2 metadata bytes");
+    }
+    require(budget.total_reserved_bytes() == 0U, "destroying both banks must release all budget");
+
+    // 384 MiB shared SampleRamAndPreload pool cap
+    {
+        BudgetReservationGuard preload_filler(budget);
+        require(preload_filler.try_reserve(AudioMemoryPool::SampleRamAndPreload,
+                                           kSampleRamAndPreloadCapBytes - 16U),
+                "pre-reserve SampleRamAndPreload");
+        auto ok_res = load_sample_bank(m1, tmp.path, budget);
+        require(ok_res.ok(), "16B bank should fit in remaining 16B of SampleRamAndPreload");
+        auto fail_res = load_sample_bank(m2, tmp.path, budget);
+        require(!fail_res.ok() && fail_res.error.code == SampleBankErrorCode::MemoryBudgetExceeded,
+                "exceeding 384 MiB shared pool must fail with MemoryBudgetExceeded");
+        require(budget.reserved_bytes(AudioMemoryPool::SampleRamAndPreload) == kSampleRamAndPreloadCapBytes,
+                "failed load must not alter SampleRamAndPreload");
+        require(budget.reserved_bytes(AudioMemoryPool::DecoderScratch) == 0U,
+                "failed load must release DecoderScratch");
+    }
+    require(budget.total_reserved_bytes() == 0U, "budget zero after preload cap test");
+
+    // 24 MiB MetadataAndSelector pool cap
+    {
+        BudgetReservationGuard meta_filler(budget);
+        require(meta_filler.try_reserve(AudioMemoryPool::MetadataAndSelector,
+                                        kMetadataAndSelectorCapBytes - 16U),
+                "pre-reserve MetadataAndSelector");
+        auto fail_res = load_sample_bank(m1, tmp.path, budget);
+        require(!fail_res.ok() && fail_res.error.code == SampleBankErrorCode::MemoryBudgetExceeded,
+                "exceeding 24 MiB MetadataAndSelector pool must fail with MemoryBudgetExceeded");
+        require(budget.reserved_bytes(AudioMemoryPool::MetadataAndSelector) ==
+                    kMetadataAndSelectorCapBytes - 16U,
+                "failed load must not alter MetadataAndSelector");
+        require(budget.reserved_bytes(AudioMemoryPool::SampleRamAndPreload) == 0U,
+                "failed metadata reservation must leave SampleRamAndPreload at 0");
+    }
+    require(budget.total_reserved_bytes() == 0U, "budget zero after metadata cap test");
+}
+
+void test_partial_load_rollback() {
+    TempDirGuard tmp("kestrel_sb_rollback");
+    write_bytes(tmp.path / "good.wav", make_float32_wav(48000U, 1U, {0.1F, 0.2F, 0.3F, 0.4F}));
+    write_bytes(tmp.path / "bad.wav", {0x01, 0x02, 0x03});
+
+    InstrumentManifest m = make_basic_manifest("rollback");
+    m.zones.push_back(make_zone("z0", "good.wav"));
+    m.zones.push_back(make_zone("z1", "bad.wav"));
+
+    GlobalAudioMemoryBudget budget;
+    const auto res = load_sample_bank(m, tmp.path, budget);
+    require(!res.ok() && res.error.code == SampleBankErrorCode::WavLoadFailed,
+            "partial load with corrupt second asset must fail");
+    require(budget.total_reserved_bytes() == 0U,
+            "partial load failure must roll back 100% of budget reservations");
+}
+
+void test_large_wav_bounded_decoder_scratch() {
+    TempDirGuard tmp("kestrel_sb_large_wav");
+    constexpr std::size_t kFrameCount = 1'100'000U; // 4,400,000 bytes > 4 MiB DecoderScratch cap
+    std::vector<float> samples(kFrameCount, 0.0F);
+    for (std::size_t i = 0U; i < kFrameCount; ++i) {
+        samples[i] = static_cast<float>(i % 1000U) * 0.0005F;
+    }
+    write_bytes(tmp.path / "large.wav", make_float32_wav(48000U, 1U, samples));
+
+    InstrumentManifest m = make_basic_manifest("large_wav");
+    m.zones.push_back(make_zone("z0", "large.wav"));
+
+    GlobalAudioMemoryBudget budget;
+    {
+        static_assert(kSampleBankDecoderScratchBytes <= kDecoderScratchCapBytes);
+        BudgetReservationGuard scratch_filler(budget);
+        require(scratch_filler.try_reserve(AudioMemoryPool::DecoderScratch,
+                                           kDecoderScratchCapBytes - kSampleBankDecoderScratchBytes),
+                "pre-reserve DecoderScratch leaving exactly kSampleBankDecoderScratchBytes");
+        const auto res = load_sample_bank(m, tmp.path, budget);
+        require(res.ok(), "> 4 MiB WAV file must load within bounded DecoderScratch");
+        require(budget.reserved_bytes(AudioMemoryPool::DecoderScratch) ==
+                    kDecoderScratchCapBytes - kSampleBankDecoderScratchBytes,
+                "DecoderScratch must be released back to pre-reserved baseline after load");
+        require(budget.reserved_bytes(AudioMemoryPool::SampleRamAndPreload) == kFrameCount * sizeof(float),
+                "SampleRamAndPreload must equal decoded size");
+        const float* ch0 = res.bank->asset_channel_data(0U, 0U);
+        require(ch0 != nullptr, "large.wav channel data non-null");
+        require(std::abs(ch0[0] - 0.0F) < 1e-6F &&
+                    std::abs(ch0[524288U] - static_cast<float>(524288U % 1000U) * 0.0005F) < 1e-6F &&
+                    std::abs(ch0[kFrameCount - 1U] - static_cast<float>((kFrameCount - 1U) % 1000U) * 0.0005F) < 1e-6F,
+                "large.wav decoded samples mismatch");
+    }
+    require(budget.total_reserved_bytes() == 0U, "large.wav budget must be zero after destruction");
+}
+
+void test_concurrent_budget_loading() {
+    TempDirGuard tmp("kestrel_sb_concurrent");
+    write_bytes(tmp.path / "tone.wav", make_float32_wav(48000U, 2U, {0.1F, -0.1F, 0.2F, -0.2F, 0.3F, -0.3F}));
+
+    InstrumentManifest m = make_basic_manifest("concurrent");
+    m.zones.push_back(make_zone("z0", "tone.wav"));
+
+    GlobalAudioMemoryBudget budget;
+    constexpr std::size_t kThreadCount = 4U;
+    constexpr std::size_t kIterations = 5U;
+    std::atomic<std::size_t> failures{0U};
+    std::vector<std::thread> threads;
+    threads.reserve(kThreadCount);
+    for (std::size_t t = 0U; t < kThreadCount; ++t) {
+        threads.emplace_back([&]() {
+            for (std::size_t i = 0U; i < kIterations; ++i) {
+                auto res = load_sample_bank(m, tmp.path, budget);
+                if (!res.ok() || res.bank->total_decoded_bytes() != 24U) {
+                    failures.fetch_add(1U, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (auto& th : threads) {
+        th.join();
+    }
+    require(failures.load(std::memory_order_relaxed) == 0U, "concurrent load_sample_bank must succeed");
+    require(budget.total_reserved_bytes() == 0U, "budget must be zero after concurrent loads finish");
 }
 
 } // namespace
@@ -617,6 +808,10 @@ int main() {
         test_filesystem_safety();
         test_wav_failures_and_bounds_and_identity();
         test_moves_and_failure_injection();
+        test_budget_accounting_and_pool_limits();
+        test_partial_load_rollback();
+        test_large_wav_bounded_decoder_scratch();
+        test_concurrent_budget_loading();
         std::cout << "kestrel_sample_bank_tests: ALL PASSED\n";
         return 0;
     } catch (const std::exception& ex) {

@@ -5,7 +5,9 @@
 #include "kestrel/midi_file.hpp"
 #include "kestrel/midi_scheduler.hpp"
 #include "kestrel/offline_renderer.hpp"
+#include "kestrel/global_audio_memory_budget.hpp"
 #include "kestrel/sample_bank.hpp"
+static kestrel::GlobalAudioMemoryBudget& kse_test_budget() { static kestrel::GlobalAudioMemoryBudget b; return b; }
 #include "kestrel/sample_cursor.hpp"
 #include "kestrel/spsc_ring_buffer.hpp"
 
@@ -257,7 +259,7 @@ TestInstrument make_test_instrument(const char* temp_name) {
     zone.sample_end = 48000U;
     manifest.zones.push_back(zone);
 
-    kestrel::SampleBankLoadResult bank_res = kestrel::load_sample_bank(manifest, dir.path);
+    kestrel::SampleBankLoadResult bank_res = kestrel::load_sample_bank(manifest, dir.path, kse_test_budget());
     require(bank_res.ok(), "load_sample_bank must succeed for test instrument");
     auto shared_bank = std::make_shared<kestrel::SampleBank>(std::move(*bank_res.bank));
     return TestInstrument{std::move(dir), std::move(manifest), std::move(shared_bank)};
@@ -1031,7 +1033,7 @@ void test_base_phase_increment_ownership() {
     z_b.tuning_cents = -10.0F;
     manifest.zones.push_back(z_b);
 
-    auto bank_res = kestrel::load_sample_bank(manifest, dir.path);
+    auto bank_res = kestrel::load_sample_bank(manifest, dir.path, kse_test_budget());
     require(bank_res.ok(), "load_sample_bank must succeed");
     auto bank = std::make_shared<kestrel::SampleBank>(std::move(*bank_res.bank));
 
@@ -1616,7 +1618,7 @@ TestInstrument make_release_test_instrument(const char* temp_name) {
     rz.tuning_cents = 50.0F; // Distinct +50 cents baseline for release articulation
     manifest.zones.push_back(rz);
 
-    auto bank_res = kestrel::load_sample_bank(manifest, dir.path);
+    auto bank_res = kestrel::load_sample_bank(manifest, dir.path, kse_test_budget());
     require(bank_res.ok(), "load_sample_bank must succeed for release instrument");
     auto shared_bank = std::make_shared<kestrel::SampleBank>(std::move(*bank_res.bank));
     return TestInstrument{std::move(dir), std::move(manifest), std::move(shared_bank)};

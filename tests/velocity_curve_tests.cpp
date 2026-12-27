@@ -4,7 +4,9 @@
 #include "kestrel/instrument_manifest.hpp"
 #include "kestrel/midi_file.hpp"
 #include "kestrel/resampler_table.hpp"
+#include "kestrel/global_audio_memory_budget.hpp"
 #include "kestrel/sample_bank.hpp"
+static kestrel::GlobalAudioMemoryBudget& kse_test_budget() { static kestrel::GlobalAudioMemoryBudget b; return b; }
 #include "kestrel/voice_engine.hpp"
 #include "kestrel/zone_selector.hpp"
 
@@ -328,7 +330,7 @@ void test_vc05_vc16_g05_layers_and_boundaries(const std::filesystem::path& dir) 
     z0.loop.end_frame = z1.loop.end_frame = z2.loop.end_frame = 16U;
 
     const auto m = make_manifest("vc_g05", {make_group("g")}, {z0, z1, z2});
-    const auto bank = kestrel::load_sample_bank(m, dir);
+    const auto bank = kestrel::load_sample_bank(m, dir, kse_test_budget());
     require(bank.ok(), "VC-05/VC-16 bank failed");
     const auto sel = kestrel::ZoneSelector::create_bounded(m);
     require(sel.ok(), "VC-05/VC-16 selector failed");
@@ -421,7 +423,7 @@ void test_vc06_vc07_vc08_vc15_gain_lifetime_and_bypass_bits(const std::filesyste
         {make_group("g0", 3.0F, 0.0F, kestrel::ArticulationType::Normal),
          make_group("gr", 0.0F, 0.0F, kestrel::ArticulationType::Release)},
         {z, zr});
-    const auto bank = kestrel::load_sample_bank(m, dir);
+    const auto bank = kestrel::load_sample_bank(m, dir, kse_test_budget());
     require(bank.ok(), "VC-06 bank failed");
     const auto sel = kestrel::ZoneSelector::create_bounded(m);
     require(sel.ok(), "VC-06 selector failed");
@@ -582,7 +584,7 @@ void test_vc06_vc07_vc08_vc15_gain_lifetime_and_bypass_bits(const std::filesyste
                 vz.loop.start_frame = 0U;
                 vz.loop.end_frame = kCmpFrames;
                 const auto vm = make_manifest("vc15", {make_group("gv", gp.group_db, 0.0F)}, {vz});
-                const auto vbank = kestrel::load_sample_bank(vm, dir);
+                const auto vbank = kestrel::load_sample_bank(vm, dir, kse_test_budget());
                 require(vbank.ok(), "VC-15 bank load failed");
                 const auto vsel = kestrel::ZoneSelector::create_bounded(vm);
                 require(vsel.ok(), "VC-15 selector build failed");
@@ -642,7 +644,7 @@ void test_vc06_vc07_vc08_vc15_gain_lifetime_and_bypass_bits(const std::filesyste
 void test_vc09_vc10_vc12_vc13_vc14_validation_rt_and_compat(const std::filesystem::path& dir) {
     write_float32_wav(dir / "val.wav", 48000U, 1U, std::vector<float>(64U, 0.25F));
     const auto m = make_manifest("vc_val", {make_group("g")}, {make_zone("z", "g", "val.wav")});
-    const auto bank = kestrel::load_sample_bank(m, dir);
+    const auto bank = kestrel::load_sample_bank(m, dir, kse_test_budget());
     require(bank.ok(), "VC-09 bank failed");
     const auto sel = kestrel::ZoneSelector::create_bounded(m);
     require(sel.ok(), "VC-09 selector failed");

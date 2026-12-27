@@ -4,7 +4,9 @@
 #include "kestrel/midi_file.hpp"
 #include "kestrel/midi_scheduler.hpp"
 #include "kestrel/offline_renderer.hpp"
+#include "kestrel/global_audio_memory_budget.hpp"
 #include "kestrel/sample_bank.hpp"
+static kestrel::GlobalAudioMemoryBudget& kse_test_budget() { static kestrel::GlobalAudioMemoryBudget b; return b; }
 #include "kestrel/wav_reader.hpp"
 #include "kestrel/wav_writer.hpp"
 
@@ -584,7 +586,7 @@ int main() {
                 {make_looped_zone("z0", "g", "s400_02.wav", 60U, 120U, 1U, 42U),
                  make_looped_zone("z1", "g", "s400_05.wav", 60U, 120U, 43U, 84U),
                  make_looped_zone("z2", "g", "s400_09.wav", 60U, 120U, 85U, 127U)});
-            const auto b = kestrel::load_sample_bank(m, fix);
+            const auto b = kestrel::load_sample_bank(m, fix, kse_test_budget());
             require(b.ok(), "G05 extended bank failed");
             const auto midi = make_midi_1fpt(
                 259200U,
@@ -616,7 +618,7 @@ int main() {
                 "g06_g07_ext",
                 {make_group("g")},
                 {make_looped_zone("z", "g", "s400_08.wav", 60U, 120U)});
-            const auto b = kestrel::load_sample_bank(m, fix);
+            const auto b = kestrel::load_sample_bank(m, fix, kse_test_budget());
             require(b.ok(), "G06/G07 extended bank failed");
             auto cfg = base_cfg;
             cfg.voice_config.default_envelope.release_ms = 1500.0F; // 72,000 frames = 1.5 s
@@ -664,7 +666,7 @@ int main() {
                  make_looped_zone("zn1", "gn", "s400_04.wav", 62U, 120U),
                  make_looped_zone("zr0", "gr", "s600_m06.wav", 60U, 80U),
                  make_looped_zone("zr1", "gr", "s600_m06.wav", 62U, 80U)});
-            const auto b = kestrel::load_sample_bank(m, fix);
+            const auto b = kestrel::load_sample_bank(m, fix, kse_test_budget());
             require(b.ok(), "G09 extended bank failed");
             auto cfg = base_cfg;
             cfg.voice_config.default_envelope = {.attack_ms = 0.0F, .decay_ms = 0.0F, .sustain_level = 1.0F, .release_ms = 0.0F};
@@ -708,7 +710,7 @@ int main() {
                 {make_looped_zone("z0", "g", "s300_04.wav", 60U, 160U),
                  make_looped_zone("z1", "g", "s400_04.wav", 61U, 120U),
                  make_looped_zone("z2", "g", "s500_04.wav", 62U, 96U)});
-            const auto b = kestrel::load_sample_bank(m, fix);
+            const auto b = kestrel::load_sample_bank(m, fix, kse_test_budget());
             require(b.ok(), "G08 extended bank failed");
             auto cfg = base_cfg;
             cfg.voice_config.default_envelope.release_ms = 100.0F;
@@ -756,7 +758,7 @@ int main() {
                 {make_group("g")},
                 {make_looped_zone("z1", "g", "s400_08.wav", 60U, 120U),
                  make_looped_zone("z2", "g", "s600_m05.wav", 62U, 80U)});
-            const auto b = kestrel::load_sample_bank(m, fix);
+            const auto b = kestrel::load_sample_bank(m, fix, kse_test_budget());
             require(b.ok(), "G10 extended bank failed");
             auto cfg = base_cfg;
             cfg.voice_config.max_voices = 2U;
@@ -790,7 +792,7 @@ int main() {
                 {make_group("g")},
                 {make_looped_zone("z1", "g", "s400_08.wav", 60U, 120U),
                  make_looped_zone("z2", "g", "s600_m05.wav", 62U, 80U)});
-            const auto b = kestrel::load_sample_bank(m, fix);
+            const auto b = kestrel::load_sample_bank(m, fix, kse_test_budget());
             require(b.ok(), "G10 mono extended bank failed");
             auto cfg = base_cfg;
             cfg.voice_config.max_voices = 1U;

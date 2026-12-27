@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <iosfwd>
 #include <optional>
 #include <span>
 #include <string>
@@ -105,5 +106,20 @@ struct WavDecodeSpanResult final {
 [[nodiscard]] WavDecodeResult decode_wav_file(
     const std::filesystem::path& path,
     std::size_t max_file_bytes = 256ULL * 1024ULL * 1024ULL);
+
+/// Non-real-time bounded stream-based WAV metadata parser using caller-provided
+/// `scratch` (no full-file allocation). `file_size` must be the exact stream size.
+[[nodiscard]] WavMetadataResult parse_wav_metadata_stream(
+    std::istream& stream,
+    std::uint64_t file_size,
+    std::span<std::uint8_t> scratch) noexcept;
+
+/// Non-real-time bounded stream-based WAV decoder writing planar float samples
+/// into `out_planar_samples` using caller-provided `scratch` (zero heap allocations).
+[[nodiscard]] WavDecodeSpanResult decode_wav_stream_into(
+    std::istream& stream,
+    const WavMetadata& meta,
+    std::span<std::uint8_t> scratch,
+    std::span<float> out_planar_samples) noexcept;
 
 } // namespace kestrel

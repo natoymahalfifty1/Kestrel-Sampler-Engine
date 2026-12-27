@@ -1,7 +1,9 @@
 #include "kestrel/sample_cursor.hpp"
 
 #include "kestrel/instrument_manifest.hpp"
+#include "kestrel/global_audio_memory_budget.hpp"
 #include "kestrel/sample_bank.hpp"
+static kestrel::GlobalAudioMemoryBudget& kse_test_budget() { static kestrel::GlobalAudioMemoryBudget b; return b; }
 #include "kestrel/voice_engine.hpp"
 #include "kestrel/zone_selector.hpp"
 
@@ -242,7 +244,7 @@ void test_init_and_pitch_ratios(const std::filesystem::path& root) {
         {make_group("g0", 6.0F, 0.5F), make_group("g1", 0.0F, -2.0F)},
         {z0, z1});
 
-    const auto bank_res = kestrel::load_sample_bank(manifest, root);
+    const auto bank_res = kestrel::load_sample_bank(manifest, root, kse_test_budget());
     require(bank_res.ok(), "load_sample_bank failed in test_init_and_pitch_ratios");
     const auto sel_res = kestrel::ZoneSelector::create_bounded(manifest);
     require(sel_res.ok(), "create_bounded failed in test_init_and_pitch_ratios");
@@ -282,7 +284,7 @@ void test_init_and_pitch_ratios(const std::filesystem::path& root) {
     // +12 semitones on 48kHz asset = exact 2x phase_increment
     auto z2 = make_zone("z2", "g1", "sr48k.wav", 60U, 72U, 60U);
     const auto m2 = make_manifest("inst-oct", {make_group("g1")}, {z2});
-    const auto b2 = kestrel::load_sample_bank(m2, root);
+    const auto b2 = kestrel::load_sample_bank(m2, root, kse_test_budget());
     const auto s2 = kestrel::ZoneSelector::create_bounded(m2);
     auto e2 = kestrel::VoiceEngine::create({.sample_rate = 48000.0, .max_voices = 4U});
     require(b2.ok() && s2.ok() && e2.ok(), "octave fixture failed");
@@ -305,7 +307,7 @@ void test_linear_interp_and_sample_end(const std::filesystem::path& root) {
     write_float32_wav(root / "ramp24.wav", 24000U, 1U, {0.0F, 1.0F, 2.0F, 3.0F});
     auto z24 = make_zone("z", "g", "ramp24.wav", 60U, 60U, 60U);
     const auto m24 = make_manifest("inst-ramp24", {make_group("g")}, {z24});
-    const auto bank_res = kestrel::load_sample_bank(m24, root);
+    const auto bank_res = kestrel::load_sample_bank(m24, root, kse_test_budget());
     const auto sel_res = kestrel::ZoneSelector::create_bounded(m24);
     kestrel::VoiceEngineConfig cfg{};
     cfg.sample_rate = 48000.0;
@@ -345,7 +347,7 @@ void test_loop_boundary_and_release_continuation(const std::filesystem::path& ro
     z.loop.start_frame = 1U;
     z.loop.end_frame = 3U;
     const auto m = make_manifest("inst-loop", {make_group("g")}, {z});
-    const auto bank_res = kestrel::load_sample_bank(m, root);
+    const auto bank_res = kestrel::load_sample_bank(m, root, kse_test_budget());
     const auto sel_res = kestrel::ZoneSelector::create_bounded(m);
     kestrel::VoiceEngineConfig cfg{};
     cfg.sample_rate = 48000.0;
@@ -394,7 +396,7 @@ void test_short_loop_high_transposition(const std::filesystem::path& root) {
     z.loop.start_frame = 0U;
     z.loop.end_frame = 2U;
     const auto m = make_manifest("inst-short", {make_group("g")}, {z});
-    const auto bank_res = kestrel::load_sample_bank(m, root);
+    const auto bank_res = kestrel::load_sample_bank(m, root, kse_test_budget());
     const auto sel_res = kestrel::ZoneSelector::create_bounded(m);
     kestrel::VoiceEngineConfig cfg{};
     cfg.sample_rate = 48000.0;
@@ -437,7 +439,7 @@ void test_mono_and_stereo_pan_laws(const std::filesystem::path& root) {
         "inst-pan",
         {make_group("gl", 0.0F, -1.0F), make_group("gc", 0.0F, 0.0F), make_group("gr", 0.0F, 1.0F)},
         {zm_l, zm_c, zm_r, zs_l, zs_c, zs_r});
-    const auto bank_res = kestrel::load_sample_bank(m, root);
+    const auto bank_res = kestrel::load_sample_bank(m, root, kse_test_budget());
     const auto sel_res = kestrel::ZoneSelector::create_bounded(m);
     kestrel::VoiceEngineConfig cfg{};
     cfg.sample_rate = 48000.0;
@@ -480,7 +482,7 @@ void test_voice_steal_accumulation_and_zero_alloc(const std::filesystem::path& r
     z1.gain_db = 6.0206F; // ~2.0x linear -> |out| > 1.0F preserved (no limiter)
 
     const auto m = make_manifest("inst-steal", {make_group("g")}, {z1, z2});
-    const auto bank_res = kestrel::load_sample_bank(m, root);
+    const auto bank_res = kestrel::load_sample_bank(m, root, kse_test_budget());
     const auto sel_res = kestrel::ZoneSelector::create_bounded(m);
     kestrel::VoiceEngineConfig cfg{};
     cfg.sample_rate = 48000.0;
@@ -531,7 +533,7 @@ void test_errors_and_non_finite_output(const std::filesystem::path& root) {
     auto z = make_zone("z", "g", "one.wav", 60U, 60U, 60U);
     z.gain_db = 760.0F;
     const auto m = make_manifest("inst-ovf", {make_group("g")}, {z});
-    const auto bank_res = kestrel::load_sample_bank(m, root);
+    const auto bank_res = kestrel::load_sample_bank(m, root, kse_test_budget());
     const auto sel_res = kestrel::ZoneSelector::create_bounded(m);
     kestrel::VoiceEngineConfig cfg{};
     cfg.sample_rate = 48000.0;
@@ -574,7 +576,7 @@ void test_engine_sample_rate_contract(const std::filesystem::path& root) {
     write_float32_wav(root / "sr_contract.wav", 48000U, 1U, {0.25F, 0.5F, 0.75F, 1.0F});
     const auto z = make_zone("z", "g", "sr_contract.wav", 60U, 60U, 60U);
     const auto m = make_manifest("inst-sr", {make_group("g")}, {z});
-    const auto bank_res = kestrel::load_sample_bank(m, root);
+    const auto bank_res = kestrel::load_sample_bank(m, root, kse_test_budget());
     const auto sel_res = kestrel::ZoneSelector::create_bounded(m);
     require(bank_res.ok() && sel_res.ok(), "sample-rate contract fixture failed");
 
@@ -650,7 +652,7 @@ void test_cubic_hermite_dc_ramp_impulse_and_errors(const std::filesystem::path& 
 
     auto run_at = [&](const std::string& file, const double pos0, const double inc, const std::size_t n) {
         const auto m = make_single_zone("h_" + file, file);
-        const auto bank = kestrel::load_sample_bank(m, root);
+        const auto bank = kestrel::load_sample_bank(m, root, kse_test_budget());
         require(bank.ok(), "hermite bank failed");
         const auto sel = kestrel::ZoneSelector::create_bounded(m);
         require(sel.ok(), "hermite selector failed");
@@ -703,7 +705,7 @@ void test_cubic_hermite_dc_ramp_impulse_and_errors(const std::filesystem::path& 
     // Invalid InterpolationMode returns PlaybackErrorCode::InvalidInterpolationMode
     {
         const auto m = make_single_zone("h_inv", "h_dc.wav");
-        const auto bank = kestrel::load_sample_bank(m, root);
+        const auto bank = kestrel::load_sample_bank(m, root, kse_test_budget());
         require(bank.ok(), "inv bank failed");
         kestrel::VoiceEngineConfig cfg{};
         cfg.sample_rate = 48000.0;
@@ -756,7 +758,7 @@ void test_cubic_hermite_sine_reconstruction_protocol(const std::filesystem::path
         z.loop.start_frame = 0U;
         z.loop.end_frame = kNSrc;
         const auto m = make_manifest("sp_" + std::to_string(ci), {make_group("g")}, {z});
-        const auto bank = kestrel::load_sample_bank(m, root);
+        const auto bank = kestrel::load_sample_bank(m, root, kse_test_budget());
         require(bank.ok(), "sine proto bank failed");
         const auto sel = kestrel::ZoneSelector::create_bounded(m);
         require(sel.ok(), "sine proto selector failed");
@@ -829,7 +831,7 @@ void test_cubic_hermite_boundaries_and_zero_alloc(const std::filesystem::path& r
         z.loop.start_frame = 0U;
         z.loop.end_frame = llen;
         const auto m = make_manifest("hl_" + std::to_string(llen), {make_group("g")}, {z});
-        const auto bank = kestrel::load_sample_bank(m, root);
+        const auto bank = kestrel::load_sample_bank(m, root, kse_test_budget());
         require(bank.ok(), "short loop bank failed");
         const auto sel = kestrel::ZoneSelector::create_bounded(m);
         require(sel.ok(), "short loop sel failed");
@@ -886,7 +888,7 @@ void test_cubic_hermite_boundaries_and_zero_alloc(const std::filesystem::path& r
         z.loop.start_frame = 4U;
         z.loop.end_frame = 8U;
         const auto m = make_manifest("h_ca", {make_group("g")}, {z});
-        const auto bank = kestrel::load_sample_bank(m, root);
+        const auto bank = kestrel::load_sample_bank(m, root, kse_test_budget());
         const auto sel = kestrel::ZoneSelector::create_bounded(m);
         kestrel::VoiceEngineConfig cfg{};
         cfg.sample_rate = 48000.0;
@@ -921,7 +923,7 @@ void test_cubic_hermite_boundaries_and_zero_alloc(const std::filesystem::path& r
         z_bad.loop.start_frame = 2U;
         z_bad.loop.end_frame = 6U;
         const auto m_bad = make_manifest("h_cb_bad", {make_group("g")}, {z_bad});
-        const auto bank_bad = kestrel::load_sample_bank(m_bad, root);
+        const auto bank_bad = kestrel::load_sample_bank(m_bad, root, kse_test_budget());
         require(!bank_bad.ok(), "SampleBank must reject sample_start > loop_start_frame");
 
         auto z = make_zone("z", "g", "h_case_b.wav", 60U, 60U, 60U);
@@ -930,7 +932,7 @@ void test_cubic_hermite_boundaries_and_zero_alloc(const std::filesystem::path& r
         z.loop.start_frame = 2U;
         z.loop.end_frame = 6U;
         const auto m = make_manifest("h_cb", {make_group("g")}, {z});
-        const auto bank = kestrel::load_sample_bank(m, root);
+        const auto bank = kestrel::load_sample_bank(m, root, kse_test_budget());
         require(bank.ok(), "case B valid bank failed");
         const auto sel = kestrel::ZoneSelector::create_bounded(m);
         require(sel.ok(), "case B selector failed");
@@ -970,7 +972,7 @@ void test_cubic_hermite_boundaries_and_zero_alloc(const std::filesystem::path& r
         write_float32_wav(root / fname, 48000U, 1U, data);
         const auto m = make_manifest("h_nl_fc_" + std::to_string(fc), {make_group("g")},
                                      {make_zone("z", "g", fname, 60U, 60U, 60U)});
-        const auto bank = kestrel::load_sample_bank(m, root);
+        const auto bank = kestrel::load_sample_bank(m, root, kse_test_budget());
         require(bank.ok(), "nonloop short-frame bank failed");
         const auto sel = kestrel::ZoneSelector::create_bounded(m);
         require(sel.ok(), "nonloop short-frame selector failed");
@@ -1035,7 +1037,7 @@ void test_cubic_hermite_boundaries_and_zero_alloc(const std::filesystem::path& r
         auto z = make_zone("z", "g", "h_nonloop.wav", 60U, 60U, 60U);
         z.sample_start = 1U;
         const auto m = make_manifest("h_nl", {make_group("g")}, {z});
-        const auto bank = kestrel::load_sample_bank(m, root);
+        const auto bank = kestrel::load_sample_bank(m, root, kse_test_budget());
         const auto sel = kestrel::ZoneSelector::create_bounded(m);
         kestrel::VoiceEngineConfig cfg{};
         cfg.sample_rate = 48000.0;
@@ -1077,7 +1079,7 @@ void test_cubic_hermite_non_finite_and_pitch_ratios(const std::filesystem::path&
         write_float32_wav(root / "h_nf.wav", 48000U, 1U, {0.1F, 0.2F, 0.3F, 0.4F, 0.5F});
         const auto m = make_manifest("h_nf", {make_group("g")},
                                      {make_zone("z", "g", "h_nf.wav", 60U, 60U, 60U)});
-        const auto bank = kestrel::load_sample_bank(m, root);
+        const auto bank = kestrel::load_sample_bank(m, root, kse_test_budget());
         require(bank.ok(), "non-finite hermite bank failed");
         float* raw = const_cast<float*>(bank.bank->asset_channel_data(0U, 0U));
         require(raw != nullptr, "non-finite hermite channel_data null");
@@ -1131,7 +1133,7 @@ void test_cubic_hermite_non_finite_and_pitch_ratios(const std::filesystem::path&
         z.loop.start_frame = 0U;
         z.loop.end_frame = 96U;
         const auto m = make_manifest(id, {make_group("g")}, {z});
-        const auto bank = kestrel::load_sample_bank(m, root);
+        const auto bank = kestrel::load_sample_bank(m, root, kse_test_budget());
         require(bank.ok(), "ratio case bank failed");
         const auto sel = kestrel::ZoneSelector::create_bounded(m);
         require(sel.ok(), "ratio case selector failed");
@@ -1178,7 +1180,7 @@ void test_windowed_sinc_missing_table_error(const std::filesystem::path& dir) {
         {make_group("g0", 0.0F, 0.0F)},
         {make_zone("z0", "g0", "ws_null_table.wav", 0U, 127U, 60U)});
 
-    const auto bank_res = kestrel::load_sample_bank(manifest, dir);
+    const auto bank_res = kestrel::load_sample_bank(manifest, dir, kse_test_budget());
     require(bank_res.ok(), "ws_null load_sample_bank failed");
     const auto sel_res = kestrel::ZoneSelector::create_bounded(manifest);
     require(sel_res.ok(), "ws_null create_bounded failed");

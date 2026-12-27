@@ -4,7 +4,9 @@
 #include "kestrel/convolution_ir.hpp"
 #include "kestrel/instrument_manifest.hpp"
 #include "kestrel/midi_file.hpp"
+#include "kestrel/global_audio_memory_budget.hpp"
 #include "kestrel/sample_bank.hpp"
+static kestrel::GlobalAudioMemoryBudget& kse_test_budget() { static kestrel::GlobalAudioMemoryBudget b; return b; }
 #include "kestrel/wav_reader.hpp"
 
 #include <atomic>
@@ -254,7 +256,7 @@ kestrel::MidiEvent cc64(
 void test_config_and_mismatch(const std::filesystem::path& root) {
     write_float32_wav(root / "c.wav", 48000U, 1U, {0.5F, 0.5F});
     const auto m = make_manifest("inst-cfg", {make_group("g")}, {make_zone("z", "g", "c.wav", 60U, 60U, 60U)});
-    const auto bank = kestrel::load_sample_bank(m, root);
+    const auto bank = kestrel::load_sample_bank(m, root, kse_test_budget());
     require(bank.ok(), "load_sample_bank failed");
     const auto midi = make_midi(480U, 10U, {});
 
@@ -325,7 +327,7 @@ void test_scheduling_velocity_pan_pitch_and_loop(const std::filesystem::path& ro
 
     const auto m = make_manifest(
         "inst-core", {make_group("gn")}, {z_soft, z_loud, z_st, z_ramp});
-    const auto bank = kestrel::load_sample_bank(m, root);
+    const auto bank = kestrel::load_sample_bank(m, root, kse_test_budget());
     require(bank.ok(), "core fixture bank failed");
 
     // PPQN=480, tempo=480,000 us => 1 tick = 48 frames exactly!
@@ -419,7 +421,7 @@ void test_sustain_eot_release_articulation_and_stealing(const std::filesystem::p
         {make_group("gm", kestrel::ArticulationType::Normal),
          make_group("gr", kestrel::ArticulationType::Release)},
         {zm, zr});
-    const auto bank = kestrel::load_sample_bank(m, root);
+    const auto bank = kestrel::load_sample_bank(m, root, kse_test_budget());
     require(bank.ok(), "EOT fixture bank failed");
 
     // Hold CC64 down at tick 0, note_on at tick 0, note_off at tick 1 (deferred by sustain!).
@@ -478,7 +480,7 @@ void test_limits_nonfinite_and_cleanup(const std::filesystem::path& root) {
     auto z = make_zone("z", "g", "one.wav", 60U, 60U, 60U);
     z.gain_db = 760.0F; // 6 voices overflow float32 -> NonFiniteOutput
     const auto m = make_manifest("inst-lim", {make_group("g")}, {z});
-    const auto bank = kestrel::load_sample_bank(m, root);
+    const auto bank = kestrel::load_sample_bank(m, root, kse_test_budget());
     require(bank.ok(), "limits fixture bank failed");
 
     // DurationLimitExceeded
@@ -533,7 +535,7 @@ void test_zero_frame_and_single_allocation_output(const std::filesystem::path& r
     z.loop.start_frame = 0U;
     z.loop.end_frame = 4U;
     const auto m = make_manifest("inst-r1", {make_group("g")}, {z});
-    const auto bank = kestrel::load_sample_bank(m, root);
+    const auto bank = kestrel::load_sample_bank(m, root, kse_test_budget());
     require(bank.ok(), "R1 fixture bank failed");
 
     // R1-02: Zero-duration MIDI sequence must not throw on either API.
@@ -592,7 +594,7 @@ void test_interpolation_mode_config_forwarding_and_validation(const std::filesys
     z.loop.start_frame = 0U;
     z.loop.end_frame = 8U;
     const auto m = make_manifest("im_test", {make_group("g")}, {z});
-    const auto bank = kestrel::load_sample_bank(m, root);
+    const auto bank = kestrel::load_sample_bank(m, root, kse_test_budget());
     require(bank.ok(), "im_test bank failed");
     const auto midi = make_midi(480U, 16U, {note_on(0U, 0U, 60U, 100U, 0U)}, 320000U); // 32 fpt
 
@@ -626,7 +628,7 @@ void test_velocity_curve_config_forwarding_and_validation(const std::filesystem:
     z.loop.start_frame = 0U;
     z.loop.end_frame = 16U;
     const auto m = make_manifest("vc_test", {make_group("g")}, {z});
-    const auto bank = kestrel::load_sample_bank(m, root);
+    const auto bank = kestrel::load_sample_bank(m, root, kse_test_budget());
     require(bank.ok(), "vc_test bank failed");
     const auto midi = make_midi(480U, 16U, {note_on(0U, 0U, 60U, 64U, 0U)}, 320000U);
 
@@ -680,7 +682,7 @@ void test_dsp007d_offline_renderer_convolution_tail_and_budget(const std::filesy
     z.loop.enabled = false;
     kestrel::InstrumentManifest m = make_manifest("dsp007d_render", {make_group("g")}, {z});
     m.buses.push_back(kestrel::BusDefinition{"bus_1", 0.0F, 0.0F, false, {}});
-    const auto bank = kestrel::load_sample_bank(m, root);
+    const auto bank = kestrel::load_sample_bank(m, root, kse_test_budget());
     require(bank.ok(), "DSP-007d render bank failed");
 
     // Note on at tick 0, EOT at tick 1 (480 tpqn, 120 bpm -> ~500 frames before EOT, so voice finishes at frame 1)
@@ -852,7 +854,7 @@ void test_dsp007d_tail_budget_boundaries(const std::filesystem::path& root) {
     z.loop.enabled = false;
     kestrel::InstrumentManifest m = make_manifest("dsp007d_budget", {make_group("g")}, {z});
     m.buses.push_back(kestrel::BusDefinition{"bus_1", 0.0F, 0.0F, false, {}});
-    const auto bank = kestrel::load_sample_bank(m, root);
+    const auto bank = kestrel::load_sample_bank(m, root, kse_test_budget());
     require(bank.ok(), "budget test bank failed");
 
     const auto midi = make_midi(
@@ -890,7 +892,7 @@ void test_dsp007d_tail_budget_boundaries(const std::filesystem::path& root) {
         zl.loop.start_frame = 0U;
         zl.loop.end_frame = 64U;
         kestrel::InstrumentManifest ml = make_manifest("dsp007d_budget_v", {make_group("g")}, {zl});
-        const auto bank_l = kestrel::load_sample_bank(ml, root);
+        const auto bank_l = kestrel::load_sample_bank(ml, root, kse_test_budget());
         require(bank_l.ok(), "loop bank failed");
 
         kestrel::OfflineRenderConfig cfg{};
