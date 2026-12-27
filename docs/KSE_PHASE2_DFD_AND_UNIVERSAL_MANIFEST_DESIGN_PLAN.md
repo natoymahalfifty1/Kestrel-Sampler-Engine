@@ -1,12 +1,12 @@
-# KSE Phase 2 — DFD Streaming & Universal Multi-Instrument Manifest Architecture (DESIGN ONLY — Revision R3)
+# KSE Phase 2 — DFD Streaming & Universal Multi-Instrument Manifest Architecture (DESIGN ONLY — Revision R4)
 
-**Revision:** R3 (resolves global memory pool math, lock-free per-slot retirement handshake, and exact ring/loop frame indexing)  
+**Revision:** R4 (synchronizes project status, closes Open-request cancellation ordering, and adds exact frame-index contract tests)  
 **Status:** Proposed Design (No Implementation Authorized)  
 **Date:** 2026-12-27  
 **Baseline:** `origin/main` @ `ae89e9deae8907733e7b32528713cd68bde7fc6f`  
 **Input Evidence:** `docs/KSE_PHASE1_SAMPLE_LIBRARY_INVENTORY.md`, `tools/phase1_audit/phase1_aggregate_summary.json`
 
-> **Scope Notice:** This is a **DESIGN-ONLY** specification. No C++ headers, source files, DSP code, or DFD streaming implementations are authorized until the user reviews and formally accepts Revision R3 and resolves the open decisions in Section 11. Unknown Kontakt/KSP parameters remain explicitly marked `UNKNOWN`.
+> **Scope Notice:** This is a **DESIGN-ONLY** specification. No C++ headers, source files, DSP code, or DFD streaming implementations are authorized until the user reviews and formally accepts Revision R4 and resolves the open decisions in Section 11. Unknown Kontakt/KSP parameters remain explicitly marked `UNKNOWN`.
 
 ---
 
@@ -110,6 +110,21 @@ Each of the `64` `DfdStreamSlot`s owns:
 4. **Stale generation cannot write into reassigned slot:** Because RT never increments `active_generation` or transitions `Cancelling -> Free` until `retired_generation == G`, no worker operation for `G` can still be alive when `G + 1` begins.
 5. **Worker shutdown:** Control thread stops and joins the RT audio thread first (confirming RT quiescence), sets `worker_stop_requested = true`, wakes worker, worker finishes/aborts any in-flight read and stores `retired_generation` for any active slot, control thread joins worker, and then drains `request_queue_` / `status_queue_` off-RT.
 
+
+### 6.3 Open-Request Cancellation Before the First Ring Write
+
+An Open request may be queued, dequeued, opening the asset, or preparing its first decode chunk when RT cancels the voice. Cancellation is governed by the per-slot atomics, not by the position of a Cancel message in request_queue_.
+
+1. **Still queued:** RT sets cancel_requested = true and detaches the voice before the worker dequeues Open. When the worker later dequeues {slot, G}, it checks active_generation == G and cancel_requested == false before opening the file. If cancelled, it performs no file open and no ring write, then publishes retired_generation = G.
+2. **Dequeued but not opened:** The worker captures {slot, G} as an immutable request token and checks generation/cancellation immediately before opening. A cancellation already visible at that check prevents the open.
+3. **Opened, but before first write:** After opening the asset and preparing bounded worker scratch, the worker checks generation/cancellation again before reading and immediately before its first ring write. If cancellation is visible, it closes the asset, discards scratch, performs zero ring writes, then publishes retirement.
+4. **Cancellation races the final pre-write check:** A single already-admitted, bounded ring-write operation may complete if RT sets cancellation after the worker's final check but before that write finishes. RT has already detached the voice and must not read the ring again for G. The worker checks cancellation immediately after the bounded write, performs no subsequent write, closes the asset, discards scratch, and only then publishes retired_generation = G.
+5. **Retirement meaning:** retired_generation = G is a release-store made only after the worker has closed any slot-specific asset handle, discarded/retired its scratch operation, completed any already-admitted bounded write, and irrevocably stopped touching the slot ring for G. No worker code may read or write that ring for G after publishing retirement.
+6. **Cancel queue ordering:** The atomic cancellation flag is authoritative even when Cancel is queued behind Open or the request queue is full. A full queue leaves the slot in Cancelling; RT retries enqueueing Cancel, while the worker observes the flag at the next Open/read/write checkpoint. A later duplicate Cancel for an already-retired generation is idempotently discarded.
+7. **No RT wait:** RT performs only bounded atomic stores/polls and queue operations. It never waits for file close, worker completion, or retirement. Slot reuse still requires retired_generation == G.
+
+The worker's file I/O and decode operations remain off-RT. The synthetic contract tests model cancellation while Open is queued, after dequeue/open but before the first write, and after one bounded write has been admitted. These are specification-level tests; they do not claim to execute a production C++ DFD implementation.
+
 ---
 
 ## 7. Testable Prefetch, Ring Memory & Loop/Interpolation Contracts
@@ -139,6 +154,22 @@ Suppose `sample_start = 100`, `sample_end = 100,100`, `loop_start = 20,100`, `lo
 1. **Preload:** Stores source frames `[100, 16,500)` (`16,384 + 16 = 16,400` frames). Last preload-consumed frame is `F = 16,483`, whose `WindowedSinc32` `[k - 15, k + 16]` reads `[16,468, 16,499]` — all inside preload!
 2. **Stream Origin:** Worker starts reading at `stream_origin = 100 + 16,384 - 15 = 16,469`. Logical ring offsets `0..14` hold source frames `16,469..16,483` (`15`-frame history). Logical offset `15` holds source frame `16,484` (first streamed frame consumed by RT), with `[16,469, 16,500]` contiguous in the ring.
 3. **Musical Loop Wrap (`m = 50,099`):** Next frame after `50,099` is `20,100` (`loop_start`). Worker writes `50,085..50,099`, then `20,100..20,115` sequentially into the ring, so `WindowedSinc32` at `m = 50,099` reads `15` history frames (`50,084..50,098`), `50,099`, and `16` wrapped lookahead frames (`20,100..20,115`) contiguously.
+
+
+### 7.4 Exact Frame-Index Continuity Oracle
+
+Use a synthetic source whose decoded sample value encodes its absolute source-frame index (for example, sample[n] = float(n)). This makes an off-by-one, duplicated, or skipped frame observable without relying on listening.
+
+For sample_start = 100, preload_frames = 16,384, F = sample_start + preload_frames = 16,484, and stream_origin = F - 15 = 16,469:
+
+- The preload contains [100, 16,500) because it includes the 16-frame lookahead.
+- The final output cursor served wholly from preload is k = F - 1 = 16,483; its WindowedSinc32 tap indices must be exactly 16,468..16,499.
+- The first output cursor served from the stream is k = F = 16,484; its tap indices must be exactly 16,469..16,500.
+- At that first streamed cursor, logical ring offsets 0..31 must contain those 32 absolute source-frame indices in order, and logical offset 15 must identify source frame 16,484.
+- For a ring-wrap cursor at logical index 32,735, the physical mirrored-tail locations 32,736..32,751 must equal logical locations 0..15, preserving the same absolute-frame tags.
+- For the musical loop example in §7.3 at cursor loop_end - 1 = 50,099, the 32 tap tags must be exactly 50,084..50,099 followed by 20,100..20,115.
+
+The test compares the complete ordered tap-index vectors against a full-RAM source-index oracle at each boundary. At the preload handoff it must verify both the final preload-served cursor and the first stream-served cursor; at ring wrap and musical loop wrap it must verify the exact expected 32-frame sequence. A future implementation must additionally compare rendered output against the full-RAM SampleBank reference for each supported interpolator.
 
 ---
 
@@ -171,6 +202,8 @@ All automated tests remain strictly separate from physical hardware verification
 8. **Variable-rate prefetch test** (`max_phase_increment = 8.0` pitch-bend sweeps)
 9. **Loop boundary & preload transition test** (exact sample continuity vs full-RAM `SampleBank` across `Linear`, `CubicHermite4`, `WindowedSinc32`, preload handoff, `loop_len < 32`, `loop_len >= 32`)
 10. **v1 oversized manifest rejection test** (`MemoryBudgetExceeded` before `SampleBank` allocation)
+11. **Open-request cancellation tests** (`tools/phase2_design/test_dfd_design_contracts.ps1`): cancel while Open is still queued and after dequeue/file-open but before first ring write; assert zero ring writes and retirement only after the worker closes the handle. Also model cancellation after one bounded write has been admitted and assert no further writes after retirement.
+12. **Exact frame-index continuity oracle** (`tools/phase2_design/test_dfd_design_contracts.ps1`): compare ordered source-frame tags for the final preload-served cursor, first stream-served cursor, mirrored ring wrap, and musical loop wrap against the exact vectors in §7.4. This is a specification-level synthetic test, not a production runtime test.
 
 ---
 
