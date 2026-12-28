@@ -137,6 +137,8 @@ public:
         std::size_t asset_index,
         std::size_t channel) const noexcept;
 
+    /// Returns the representative original relative path (preserving the first
+    /// referencing zone's user-visible spelling) for `asset_index`.
     [[nodiscard]] std::string_view asset_path(
         std::size_t asset_index) const noexcept;
 
@@ -144,6 +146,10 @@ public:
         std::size_t zone_index) const noexcept;
 
     [[nodiscard]] std::string_view zone_id(
+        std::size_t zone_index) const noexcept;
+
+    /// Returns the original manifest sample_path alias preserved for `zone_index`.
+    [[nodiscard]] std::string_view zone_sample_path(
         std::size_t zone_index) const noexcept;
 
     [[nodiscard]] bool matches_manifest(
@@ -184,6 +190,7 @@ private:
     StringSlice instrument_id_{0U, 0U};
 
     std::span<StringSlice> zone_id_slices_;
+    std::span<StringSlice> zone_sample_path_slices_;
     std::span<StringSlice> asset_path_slices_;
 
     std::span<BoundedSampleAsset> assets_;

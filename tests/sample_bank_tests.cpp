@@ -1157,6 +1157,134 @@ void test_reservation_failures_and_concurrency_caps() {
     require(budget.total_reserved_bytes() == 0U, "budget zero after concurrent cap test");
 }
 
+void test_physical_asset_key_deduplication_and_aliases() {
+    TempDirGuard tmp("kestrel_sb_physkey");
+    std::filesystem::create_directories(tmp.path / "Samples");
+    const auto wav_bytes = make_float32_wav(48000U, 1U, {0.1F, 0.2F, 0.3F, 0.4F});
+    write_bytes(tmp.path / "Samples" / "Piano.wav", wav_bytes);
+    write_bytes(tmp.path / "Samples" / "PianoCopy.wav", wav_bytes);
+
+    GlobalAudioMemoryBudget budget;
+
+    // 1. Equivalent separator spellings normalize to the same PhysicalAssetKey on all platforms
+    {
+        InstrumentManifest m = make_basic_manifest("sep_norm");
+        m.zones.push_back(make_zone("z0", "Samples\\Piano.wav"));
+        m.zones.push_back(make_zone("z1", "Samples/Piano.wav"));
+        m.zones.push_back(make_zone("z2", "Samples//Piano.wav"));
+
+        const auto res = load_sample_bank(m, tmp.path, budget);
+        require(res.ok(), "equivalent separator aliases must load");
+        const SampleBank& bank = *res.bank;
+        require(bank.asset_count() == 1U && bank.zone_count() == 3U,
+                "equivalent separator aliases must deduplicate to 1 asset");
+        require(bank.total_decoded_bytes() == 16U, "only 1 decoded allocation reserved");
+        require(budget.reserved_bytes(AudioMemoryPool::SampleRamAndPreload) == 16U,
+                "budget must charge only 16B for aliased asset");
+        require(bank.zone_binding(0U)->asset_index == 0U &&
+                    bank.zone_binding(1U)->asset_index == 0U &&
+                    bank.zone_binding(2U)->asset_index == 0U,
+                "all aliased zones must share asset_index 0");
+        require(bank.asset_path(0U) == "Samples\\Piano.wav",
+                "representative asset_path must preserve first zone original spelling");
+        require(bank.zone_sample_path(0U) == "Samples\\Piano.wav" &&
+                    bank.zone_sample_path(1U) == "Samples/Piano.wav" &&
+                    bank.zone_sample_path(2U) == "Samples//Piano.wav",
+                "per-zone original sample_path provenance must be preserved");
+
+        // matches_manifest succeeds for valid aliases and rejects genuinely different key
+        InstrumentManifest alias_m = m;
+        alias_m.zones[0].sample_path = "Samples//Piano.wav";
+        alias_m.zones[1].sample_path = "Samples\\Piano.wav";
+        require(bank.matches_manifest(alias_m), "matches_manifest must succeed for valid separator aliases");
+
+        InstrumentManifest diff_m = m;
+        diff_m.zones[1].sample_path = "Samples/PianoCopy.wav";
+        require(!bank.matches_manifest(diff_m),
+                "matches_manifest must reject genuinely different PhysicalAssetKey");
+    }
+    require(budget.total_reserved_bytes() == 0U, "budget zero after separator alias test");
+
+    // 2. Two different physical paths with identical bytes must remain distinct (no content-hash dedup)
+    {
+        InstrumentManifest m = make_basic_manifest("no_hash_dedup");
+        m.zones.push_back(make_zone("z0", "Samples/Piano.wav"));
+        m.zones.push_back(make_zone("z1", "Samples/PianoCopy.wav"));
+        const auto res = load_sample_bank(m, tmp.path, budget);
+        require(res.ok(), "identical-byte distinct paths must load");
+        require(res.bank->asset_count() == 2U && res.bank->total_decoded_bytes() == 32U,
+                "different physical paths with identical bytes must remain 2 distinct assets");
+        require(res.bank->zone_binding(0U)->asset_index != res.bank->zone_binding(1U)->asset_index,
+                "distinct physical paths must not share asset_index");
+    }
+    require(budget.total_reserved_bytes() == 0U, "budget zero after no-hash-dedup test");
+
+    // 3. Platform-specific case sensitivity
+#if defined(_WIN32)
+    {
+        InstrumentManifest m = make_basic_manifest("win_case");
+        m.zones.push_back(make_zone("z0", "Samples/Piano.wav"));
+        m.zones.push_back(make_zone("z1", "samples/PIANO.WAV"));
+
+        const auto res = load_sample_bank(m, tmp.path, budget);
+        require(res.ok(), "Windows case variants resolving to same file must load");
+        const SampleBank& bank = *res.bank;
+        require(bank.asset_count() == 1U && bank.total_decoded_bytes() == 16U,
+                "Windows case variants must deduplicate to 1 asset");
+        require(bank.zone_binding(0U)->asset_index == bank.zone_binding(1U)->asset_index,
+                "Windows case variants must share asset_index");
+        require(bank.zone_sample_path(0U) == "Samples/Piano.wav" &&
+                    bank.zone_sample_path(1U) == "samples/PIANO.WAV",
+                "Windows case variant aliases must be preserved");
+
+        InstrumentManifest alias_m = m;
+        alias_m.zones[0].sample_path = "samples\\piano.wav";
+        require(bank.matches_manifest(alias_m),
+                "matches_manifest on Windows must accept case-folded alias");
+    }
+    require(budget.total_reserved_bytes() == 0U, "budget zero after Windows case test");
+#else
+    {
+        std::filesystem::create_directories(tmp.path / "samples");
+        write_bytes(tmp.path / "samples" / "PIANO.WAV", wav_bytes);
+
+        InstrumentManifest m = make_basic_manifest("posix_case");
+        m.zones.push_back(make_zone("z0", "Samples/Piano.wav"));
+        m.zones.push_back(make_zone("z1", "samples/PIANO.WAV"));
+
+        const auto res = load_sample_bank(m, tmp.path, budget);
+        require(res.ok(), "POSIX distinct case files must load");
+        require(res.bank->asset_count() == 2U && res.bank->total_decoded_bytes() == 32U,
+                "POSIX distinct case-sensitive physical paths must remain distinct");
+        require(res.bank->zone_binding(0U)->asset_index != res.bank->zone_binding(1U)->asset_index,
+                "POSIX distinct case paths must have distinct asset_index");
+
+        InstrumentManifest wrong_case = m;
+        wrong_case.zones[0].sample_path = "samples/PIANO.WAV";
+        require(!res.bank->matches_manifest(wrong_case),
+                "matches_manifest on POSIX must reject mismatched case");
+    }
+    require(budget.total_reserved_bytes() == 0U, "budget zero after POSIX case test");
+#endif
+
+    // 4. Unsafe paths rejected BEFORE retained allocations and with full rollback
+    const char* bad_paths[] = {"/abs.wav", "C:\\abs.wav", "../escape.wav", "Samples/../Piano.wav"};
+    for (const char* bad_p : bad_paths) {
+        InstrumentManifest m = make_basic_manifest("unsafe_before_retained");
+        m.zones.push_back(make_zone("z0", bad_p));
+        reset_trace();
+        g_trace_enabled = true;
+        const auto res = load_sample_bank(m, tmp.path, budget);
+        g_trace_enabled = false;
+        require(!res.ok() && res.error.code == SampleBankErrorCode::UnsafeAssetPath,
+                "unsafe path must fail with UnsafeAssetPath");
+        require(g_aligned_alloc_count <= 2U && g_aligned_alloc_count == g_aligned_free_count,
+                "unsafe path must be rejected before retained allocations and leak zero arenas");
+        require(budget.total_reserved_bytes() == 0U,
+                "unsafe path failure must release all reservations");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1175,6 +1303,7 @@ int main() {
         test_file_mutation_detection();
         test_256mib_single_instrument_rejection_before_retained_alloc();
         test_reservation_failures_and_concurrency_caps();
+        test_physical_asset_key_deduplication_and_aliases();
         std::cout << "kestrel_sample_bank_tests: ALL PASSED\n";
         return 0;
     } catch (const std::exception& ex) {

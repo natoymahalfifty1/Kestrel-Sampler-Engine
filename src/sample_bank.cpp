@@ -3,6 +3,7 @@
 #include "kestrel/wav_reader.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -52,7 +53,8 @@ void set_sample_bank_post_decode_hook_for_test(void (*hook)(void*), void* ctx) n
 namespace {
 
 struct ZonePathRef final {
-    kestrel::StringRef path;
+    kestrel::StringRef canonical_key;
+    kestrel::StringRef original_path;
     std::size_t zone_index;
 };
 
@@ -308,12 +310,67 @@ static_assert(alignof(UniqueAssetPreflight) <= kestrel::BoundedArena::kMaxAlignm
     return true;
 }
 
+[[nodiscard]] bool normalize_physical_asset_key(
+    const std::string_view raw_path,
+    const std::span<char> out_buf,
+    std::size_t& out_len) noexcept {
+    out_len = 0U;
+    if (!is_safe_relative_asset_path(raw_path) || raw_path.size() > out_buf.size()) {
+        return false;
+    }
+
+    bool prev_sep = false;
+    std::size_t write_idx = 0U;
+    for (const char raw_ch : raw_path) {
+        if (raw_ch == '/' || raw_ch == '\\') {
+            if (!prev_sep) {
+                out_buf[write_idx++] = '/';
+                prev_sep = true;
+            }
+            continue;
+        }
+        prev_sep = false;
+#if defined(_WIN32)
+        // Deterministic locale-independent ASCII case folding for Windows filesystem identity.
+        const char folded =
+            (raw_ch >= 'A' && raw_ch <= 'Z')
+                ? static_cast<char>(raw_ch + ('a' - 'A'))
+                : raw_ch;
+        out_buf[write_idx++] = folded;
+#else
+        out_buf[write_idx++] = raw_ch;
+#endif
+    }
+
+    if (write_idx == 0U) {
+        return false;
+    }
+    out_len = write_idx;
+    return true;
+}
+
+[[nodiscard]] bool canonical_asset_paths_equal(
+    const std::string_view lhs,
+    const std::string_view rhs) noexcept {
+    std::array<char, kMaxSamplePathBytes> lhs_buf{};
+    std::array<char, kMaxSamplePathBytes> rhs_buf{};
+    std::size_t lhs_len = 0U;
+    std::size_t rhs_len = 0U;
+    if (!normalize_physical_asset_key(lhs, lhs_buf, lhs_len) ||
+        !normalize_physical_asset_key(rhs, rhs_buf, rhs_len)) {
+        return false;
+    }
+    return std::string_view{lhs_buf.data(), lhs_len} ==
+           std::string_view{rhs_buf.data(), rhs_len};
+}
+
 [[nodiscard]] bool resolve_and_verify_asset_path(
     const std::filesystem::path& canonical_root,
     const std::string_view relative_path,
     std::filesystem::path& out_candidate,
     SampleBankError& error) {
-    if (!is_safe_relative_asset_path(relative_path)) {
+    if (!is_safe_relative_asset_path(relative_path) ||
+        relative_path.size() > kMaxSamplePathBytes) {
         error = SampleBankError{
             SampleBankErrorCode::UnsafeAssetPath,
             "sample path failed relative path safety validation"
@@ -321,7 +378,24 @@ static_assert(alignof(UniqueAssetPreflight) <= kestrel::BoundedArena::kMaxAlignm
         return false;
     }
 
-    const std::filesystem::path rel_fs(relative_path);
+    // Normalize separators to '/' (preserving original case) so POSIX std::filesystem::path
+    // handles both '/' and '\' relative paths consistently.
+    std::array<char, kMaxSamplePathBytes> slash_buf{};
+    std::size_t slash_len = 0U;
+    bool prev_sep = false;
+    for (const char ch : relative_path) {
+        if (ch == '/' || ch == '\\') {
+            if (!prev_sep) {
+                slash_buf[slash_len++] = '/';
+                prev_sep = true;
+            }
+        } else {
+            slash_buf[slash_len++] = ch;
+            prev_sep = false;
+        }
+    }
+
+    const std::filesystem::path rel_fs(std::string_view{slash_buf.data(), slash_len});
     if (rel_fs.is_absolute() || rel_fs.has_root_name() || rel_fs.has_root_directory()) {
         error = SampleBankError{
             SampleBankErrorCode::UnsafeAssetPath,
@@ -440,6 +514,7 @@ SampleBank::SampleBank(SampleBank&& other) noexcept
       metadata_arena_(std::move(other.metadata_arena_)),
       instrument_id_(other.instrument_id_),
       zone_id_slices_(other.zone_id_slices_),
+      zone_sample_path_slices_(other.zone_sample_path_slices_),
       asset_path_slices_(other.asset_path_slices_),
       assets_(other.assets_),
       zone_bindings_(other.zone_bindings_),
@@ -464,6 +539,7 @@ SampleBank& SampleBank::operator=(SampleBank&& other) noexcept {
     metadata_arena_ = std::move(other.metadata_arena_);
     instrument_id_ = other.instrument_id_;
     zone_id_slices_ = other.zone_id_slices_;
+    zone_sample_path_slices_ = other.zone_sample_path_slices_;
     asset_path_slices_ = other.asset_path_slices_;
     assets_ = other.assets_;
     zone_bindings_ = other.zone_bindings_;
@@ -510,6 +586,7 @@ void SampleBank::release_live_handles() noexcept {
 void SampleBank::clear_owning_view() noexcept {
     instrument_id_ = StringSlice{0U, 0U};
     zone_id_slices_ = {};
+    zone_sample_path_slices_ = {};
     asset_path_slices_ = {};
     assets_ = {};
     zone_bindings_ = {};
@@ -602,6 +679,20 @@ std::string_view SampleBank::zone_id(const std::size_t zone_index) const noexcep
     };
 }
 
+std::string_view SampleBank::zone_sample_path(const std::size_t zone_index) const noexcept {
+    if (metadata_arena_.data() == nullptr || zone_index >= zone_sample_path_slices_.size()) {
+        return {};
+    }
+    const StringSlice& slice = zone_sample_path_slices_[zone_index];
+    if (slice.length == 0U) {
+        return {};
+    }
+    return std::string_view{
+        reinterpret_cast<const char*>(metadata_arena_.data() + slice.offset),
+        slice.length
+    };
+}
+
 bool SampleBank::matches_manifest(const InstrumentManifest& manifest) const noexcept {
     if (instrument_id() != manifest.instrument.id) {
         return false;
@@ -622,7 +713,7 @@ bool SampleBank::matches_manifest(const InstrumentManifest& manifest) const noex
         if (info == nullptr) {
             return false;
         }
-        if (asset_path(binding->asset_index) != zone.sample_path) {
+        if (!canonical_asset_paths_equal(asset_path(binding->asset_index), zone.sample_path)) {
             return false;
         }
         const std::uint64_t expected_end = zone.sample_end.value_or(info->frame_count);
@@ -669,12 +760,23 @@ SampleBankLoadResult load_sample_bank(
     std::size_t unique_asset_count = 0U;
     std::size_t unique_path_bytes = 0U;
     std::size_t zone_id_bytes = 0U;
+    std::size_t zone_sample_path_bytes = 0U;
     std::size_t total_decoded_bytes = 0U;
 
     if (zone_count > 0U) {
+        for (std::size_t i = 0U; i < zone_count; ++i) {
+            if (!checked_add(zone_id_bytes, manifest.zones[i].id.size(), zone_id_bytes) ||
+                !checked_add(zone_sample_path_bytes, manifest.zones[i].sample_path.size(), zone_sample_path_bytes)) {
+                return make_error(
+                    SampleBankErrorCode::MetadataLimitExceeded,
+                    "zone string byte total overflows size_t");
+            }
+        }
+
         std::size_t temp_meta_bytes = 0U;
         if (!checked_align_add(temp_meta_bytes, alignof(ZonePathRef), zone_count, sizeof(ZonePathRef)) ||
-            !checked_align_add(temp_meta_bytes, alignof(UniqueAssetPreflight), zone_count, sizeof(UniqueAssetPreflight))) {
+            !checked_align_add(temp_meta_bytes, alignof(UniqueAssetPreflight), zone_count, sizeof(UniqueAssetPreflight)) ||
+            !checked_align_add(temp_meta_bytes, alignof(char), zone_sample_path_bytes, sizeof(char))) {
             return make_error(
                 SampleBankErrorCode::MetadataLimitExceeded,
                 "temporary preflight arena size overflows size_t");
@@ -707,6 +809,15 @@ SampleBankLoadResult load_sample_bank(
                 SampleBankErrorCode::MetadataLimitExceeded,
                 "failed to allocate UniqueAssetPreflight array");
         }
+        std::span<char> temp_key_buf;
+        if (zone_sample_path_bytes > 0U) {
+            temp_key_buf = dedup_arena.allocate_array<char>(zone_sample_path_bytes);
+            if (temp_key_buf.size() != zone_sample_path_bytes) {
+                return make_error(
+                    SampleBankErrorCode::MetadataLimitExceeded,
+                    "failed to allocate temporary canonical key storage");
+            }
+        }
 
         auto scratch_opt = BoundedArena::create(kSampleBankDecoderScratchBytes);
         if (!scratch_opt.has_value()) {
@@ -722,33 +833,43 @@ SampleBankLoadResult load_sample_bank(
                 "failed to reserve decoder scratch byte span");
         }
 
+        std::size_t key_cursor = 0U;
         for (std::size_t i = 0U; i < zone_count; ++i) {
             const std::string& path = manifest.zones[i].sample_path;
-            dedup_refs[i] = ZonePathRef{StringRef{path.data(), path.size()}, i};
-            if (!checked_add(zone_id_bytes, manifest.zones[i].id.size(), zone_id_bytes)) {
+            std::size_t norm_len = 0U;
+            if (!normalize_physical_asset_key(
+                    path,
+                    temp_key_buf.subspan(key_cursor, path.size()),
+                    norm_len)) {
                 return make_error(
-                    SampleBankErrorCode::MetadataLimitExceeded,
-                    "zone ID byte total overflows size_t");
+                    SampleBankErrorCode::UnsafeAssetPath,
+                    "sample path failed canonical PhysicalAssetKey normalization");
             }
+            dedup_refs[i] = ZonePathRef{
+                StringRef{temp_key_buf.data() + key_cursor, norm_len},
+                StringRef{path.data(), path.size()},
+                i
+            };
+            key_cursor += norm_len;
         }
 
         std::sort(
             dedup_refs.begin(),
             dedup_refs.end(),
             [](const ZonePathRef& a, const ZonePathRef& b) noexcept {
-                const std::string_view pa = as_string_view(a.path);
-                const std::string_view pb = as_string_view(b.path);
-                if (pa != pb) {
-                    return pa < pb;
+                const std::string_view ka = as_string_view(a.canonical_key);
+                const std::string_view kb = as_string_view(b.canonical_key);
+                if (ka != kb) {
+                    return ka < kb;
                 }
                 return a.zone_index < b.zone_index;
             });
 
         for (std::size_t i = 0U; i < zone_count; ++i) {
-            const std::string_view current = as_string_view(dedup_refs[i].path);
-            if (i == 0U || current != as_string_view(dedup_refs[i - 1U].path)) {
+            const std::string_view current_key = as_string_view(dedup_refs[i].canonical_key);
+            if (i == 0U || current_key != as_string_view(dedup_refs[i - 1U].canonical_key)) {
                 ++unique_asset_count;
-                if (!checked_add(unique_path_bytes, current.size(), unique_path_bytes)) {
+                if (!checked_add(unique_path_bytes, dedup_refs[i].original_path.size, unique_path_bytes)) {
                     return make_error(
                         SampleBankErrorCode::MetadataLimitExceeded,
                         "unique asset path byte total overflows size_t");
@@ -766,6 +887,7 @@ SampleBankLoadResult load_sample_bank(
     // Compute exact aligned metadata_arena_ size using checked arithmetic.
     std::size_t total_char_bytes = 0U;
     if (!checked_add(manifest.instrument.id.size(), zone_id_bytes, total_char_bytes) ||
+        !checked_add(total_char_bytes, zone_sample_path_bytes, total_char_bytes) ||
         !checked_add(total_char_bytes, unique_path_bytes, total_char_bytes)) {
         return make_error(
             SampleBankErrorCode::MetadataLimitExceeded,
@@ -774,6 +896,7 @@ SampleBankLoadResult load_sample_bank(
 
     std::size_t required_metadata_bytes = total_char_bytes;
     if (!checked_align_add(required_metadata_bytes, alignof(SampleBank::StringSlice), zone_count, sizeof(SampleBank::StringSlice)) ||
+        !checked_align_add(required_metadata_bytes, alignof(SampleBank::StringSlice), zone_count, sizeof(SampleBank::StringSlice)) ||
         !checked_align_add(required_metadata_bytes, alignof(SampleBank::StringSlice), unique_asset_count, sizeof(SampleBank::StringSlice)) ||
         !checked_align_add(required_metadata_bytes, alignof(ZoneAssetBinding), zone_count, sizeof(ZoneAssetBinding)) ||
         !checked_align_add(required_metadata_bytes, alignof(BoundedSampleAsset), unique_asset_count, sizeof(BoundedSampleAsset)) ||
@@ -795,9 +918,11 @@ SampleBankLoadResult load_sample_bank(
         std::size_t ref_cursor = 0U;
         std::size_t asset_index = 0U;
         while (ref_cursor < zone_count) {
-            const std::string_view rel_path = as_string_view(dedup_refs[ref_cursor].path);
+            const std::string_view canonical_key = as_string_view(dedup_refs[ref_cursor].canonical_key);
+            const std::string_view rel_path = as_string_view(dedup_refs[ref_cursor].original_path);
             std::size_t run_end = ref_cursor + 1U;
-            while (run_end < zone_count && as_string_view(dedup_refs[run_end].path) == rel_path) {
+            while (run_end < zone_count &&
+                   as_string_view(dedup_refs[run_end].canonical_key) == canonical_key) {
                 ++run_end;
             }
 
@@ -976,6 +1101,12 @@ SampleBankLoadResult load_sample_bank(
                 SampleBankErrorCode::MetadataLimitExceeded,
                 "failed to allocate zone ID slices");
         }
+        bank.zone_sample_path_slices_ = bank.metadata_arena_.allocate_array<SampleBank::StringSlice>(zone_count);
+        if (bank.zone_sample_path_slices_.empty()) {
+            return make_error(
+                SampleBankErrorCode::MetadataLimitExceeded,
+                "failed to allocate zone sample path slices");
+        }
         bank.asset_path_slices_ = bank.metadata_arena_.allocate_array<SampleBank::StringSlice>(unique_asset_count);
         if (bank.asset_path_slices_.empty()) {
             return make_error(
@@ -1012,13 +1143,14 @@ SampleBankLoadResult load_sample_bank(
 
         for (std::size_t i = 0U; i < zone_count; ++i) {
             bank.zone_id_slices_[i] = copy_string_slice(manifest.zones[i].id);
+            bank.zone_sample_path_slices_[i] = copy_string_slice(manifest.zones[i].sample_path);
         }
     }
 
     // Allocate and decode each unique asset using pre-reserved SampleRamAndPreload budget.
     for (std::size_t asset_index = 0U; asset_index < unique_asset_count; ++asset_index) {
         const UniqueAssetPreflight& pf = preflight_records[asset_index];
-        const std::string_view rel_path = as_string_view(dedup_refs[pf.run_start].path);
+        const std::string_view rel_path = as_string_view(dedup_refs[pf.run_start].original_path);
         bank.asset_path_slices_[asset_index] = copy_string_slice(rel_path);
 
         std::filesystem::path candidate;
