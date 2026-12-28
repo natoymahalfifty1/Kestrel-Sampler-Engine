@@ -310,12 +310,95 @@ static_assert(alignof(UniqueAssetPreflight) <= kestrel::BoundedArena::kMaxAlignm
     return true;
 }
 
+[[nodiscard]] bool is_valid_utf8(const std::string_view s) noexcept {
+    std::size_t i = 0U;
+    while (i < s.size()) {
+        const std::uint8_t b0 = static_cast<std::uint8_t>(s[i]);
+        if (b0 <= 0x7FU) {
+            ++i;
+        } else if (b0 >= 0xC2U && b0 <= 0xDFU) {
+            if (i + 1U >= s.size()) {
+                return false;
+            }
+            const std::uint8_t b1 = static_cast<std::uint8_t>(s[i + 1U]);
+            if ((b1 & 0xC0U) != 0x80U) {
+                return false;
+            }
+            i += 2U;
+        } else if (b0 >= 0xE0U && b0 <= 0xEFU) {
+            if (i + 2U >= s.size()) {
+                return false;
+            }
+            const std::uint8_t b1 = static_cast<std::uint8_t>(s[i + 1U]);
+            const std::uint8_t b2 = static_cast<std::uint8_t>(s[i + 2U]);
+            if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U) {
+                return false;
+            }
+            if (b0 == 0xE0U && b1 < 0xA0U) {
+                return false; // Overlong
+            }
+            if (b0 == 0xEDU && b1 >= 0xA0U) {
+                return false; // UTF-16 surrogate
+            }
+            i += 3U;
+        } else if (b0 >= 0xF0U && b0 <= 0xF4U) {
+            if (i + 3U >= s.size()) {
+                return false;
+            }
+            const std::uint8_t b1 = static_cast<std::uint8_t>(s[i + 1U]);
+            const std::uint8_t b2 = static_cast<std::uint8_t>(s[i + 2U]);
+            const std::uint8_t b3 = static_cast<std::uint8_t>(s[i + 3U]);
+            if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U || (b3 & 0xC0U) != 0x80U) {
+                return false;
+            }
+            if (b0 == 0xF0U && b1 < 0x90U) {
+                return false; // Overlong
+            }
+            if (b0 == 0xF4U && b1 > 0x8FU) {
+                return false; // > U+10FFFF
+            }
+            i += 4U;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+#if defined(_WIN32)
+[[nodiscard]] bool utf8_to_utf16_bounded(
+    const std::string_view utf8,
+    const std::span<wchar_t> out_wide,
+    int& out_len) noexcept {
+    out_len = 0;
+    if (utf8.empty() ||
+        utf8.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
+        out_wide.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        return false;
+    }
+    const int needed = MultiByteToWideChar(
+        CP_UTF8,
+        MB_ERR_INVALID_CHARS,
+        utf8.data(),
+        static_cast<int>(utf8.size()),
+        out_wide.data(),
+        static_cast<int>(out_wide.size()));
+    if (needed <= 0) {
+        return false;
+    }
+    out_len = needed;
+    return true;
+}
+#endif
+
 [[nodiscard]] bool normalize_physical_asset_key(
     const std::string_view raw_path,
     const std::span<char> out_buf,
     std::size_t& out_len) noexcept {
     out_len = 0U;
-    if (!is_safe_relative_asset_path(raw_path) || raw_path.size() > out_buf.size()) {
+    if (!is_safe_relative_asset_path(raw_path) ||
+        raw_path.size() > out_buf.size() ||
+        !is_valid_utf8(raw_path)) {
         return false;
     }
 
@@ -330,16 +413,7 @@ static_assert(alignof(UniqueAssetPreflight) <= kestrel::BoundedArena::kMaxAlignm
             continue;
         }
         prev_sep = false;
-#if defined(_WIN32)
-        // Deterministic locale-independent ASCII case folding for Windows filesystem identity.
-        const char folded =
-            (raw_ch >= 'A' && raw_ch <= 'Z')
-                ? static_cast<char>(raw_ch + ('a' - 'A'))
-                : raw_ch;
-        out_buf[write_idx++] = folded;
-#else
         out_buf[write_idx++] = raw_ch;
-#endif
     }
 
     if (write_idx == 0U) {
@@ -347,6 +421,42 @@ static_assert(alignof(UniqueAssetPreflight) <= kestrel::BoundedArena::kMaxAlignm
     }
     out_len = write_idx;
     return true;
+}
+
+[[nodiscard]] int compare_normalized_physical_keys(
+    const std::string_view lhs_norm,
+    const std::string_view rhs_norm) noexcept {
+#if defined(_WIN32)
+    std::array<wchar_t, kMaxSamplePathBytes> w_lhs{};
+    std::array<wchar_t, kMaxSamplePathBytes> w_rhs{};
+    int len_lhs = 0;
+    int len_rhs = 0;
+    if (!utf8_to_utf16_bounded(lhs_norm, w_lhs, len_lhs) ||
+        !utf8_to_utf16_bounded(rhs_norm, w_rhs, len_rhs)) {
+        return (lhs_norm < rhs_norm) ? -1 : ((lhs_norm > rhs_norm) ? 1 : 0);
+    }
+    const int cmp = CompareStringOrdinal(
+        w_lhs.data(),
+        len_lhs,
+        w_rhs.data(),
+        len_rhs,
+        TRUE);
+    if (cmp == CSTR_LESS_THAN) {
+        return -1;
+    }
+    if (cmp == CSTR_GREATER_THAN) {
+        return 1;
+    }
+    return 0;
+#else
+    if (lhs_norm < rhs_norm) {
+        return -1;
+    }
+    if (lhs_norm > rhs_norm) {
+        return 1;
+    }
+    return 0;
+#endif
 }
 
 [[nodiscard]] bool canonical_asset_paths_equal(
@@ -360,8 +470,9 @@ static_assert(alignof(UniqueAssetPreflight) <= kestrel::BoundedArena::kMaxAlignm
         !normalize_physical_asset_key(rhs, rhs_buf, rhs_len)) {
         return false;
     }
-    return std::string_view{lhs_buf.data(), lhs_len} ==
-           std::string_view{rhs_buf.data(), rhs_len};
+    return compare_normalized_physical_keys(
+               std::string_view{lhs_buf.data(), lhs_len},
+               std::string_view{rhs_buf.data(), rhs_len}) == 0;
 }
 
 [[nodiscard]] bool resolve_and_verify_asset_path(
@@ -369,33 +480,34 @@ static_assert(alignof(UniqueAssetPreflight) <= kestrel::BoundedArena::kMaxAlignm
     const std::string_view relative_path,
     std::filesystem::path& out_candidate,
     SampleBankError& error) {
-    if (!is_safe_relative_asset_path(relative_path) ||
-        relative_path.size() > kMaxSamplePathBytes) {
+    std::array<char, kMaxSamplePathBytes> slash_buf{};
+    std::size_t slash_len = 0U;
+    if (!normalize_physical_asset_key(relative_path, slash_buf, slash_len)) {
         error = SampleBankError{
             SampleBankErrorCode::UnsafeAssetPath,
-            "sample path failed relative path safety validation"
+            "sample path failed relative path safety or UTF-8 validation"
         };
         return false;
     }
 
-    // Normalize separators to '/' (preserving original case) so POSIX std::filesystem::path
-    // handles both '/' and '\' relative paths consistently.
-    std::array<char, kMaxSamplePathBytes> slash_buf{};
-    std::size_t slash_len = 0U;
-    bool prev_sep = false;
-    for (const char ch : relative_path) {
-        if (ch == '/' || ch == '\\') {
-            if (!prev_sep) {
-                slash_buf[slash_len++] = '/';
-                prev_sep = true;
-            }
-        } else {
-            slash_buf[slash_len++] = ch;
-            prev_sep = false;
-        }
+#if defined(_WIN32)
+    std::array<wchar_t, kMaxSamplePathBytes> wide_buf{};
+    int wide_len = 0;
+    if (!utf8_to_utf16_bounded(
+            std::string_view{slash_buf.data(), slash_len},
+            wide_buf,
+            wide_len)) {
+        error = SampleBankError{
+            SampleBankErrorCode::UnsafeAssetPath,
+            "sample path failed UTF-8 to UTF-16 conversion"
+        };
+        return false;
     }
-
+    const std::filesystem::path rel_fs(
+        std::wstring_view{wide_buf.data(), static_cast<std::size_t>(wide_len)});
+#else
     const std::filesystem::path rel_fs(std::string_view{slash_buf.data(), slash_len});
+#endif
     if (rel_fs.is_absolute() || rel_fs.has_root_name() || rel_fs.has_root_directory()) {
         error = SampleBankError{
             SampleBankErrorCode::UnsafeAssetPath,
@@ -857,17 +969,21 @@ SampleBankLoadResult load_sample_bank(
             dedup_refs.begin(),
             dedup_refs.end(),
             [](const ZonePathRef& a, const ZonePathRef& b) noexcept {
-                const std::string_view ka = as_string_view(a.canonical_key);
-                const std::string_view kb = as_string_view(b.canonical_key);
-                if (ka != kb) {
-                    return ka < kb;
+                const int cmp = compare_normalized_physical_keys(
+                    as_string_view(a.canonical_key),
+                    as_string_view(b.canonical_key));
+                if (cmp != 0) {
+                    return cmp < 0;
                 }
                 return a.zone_index < b.zone_index;
             });
 
         for (std::size_t i = 0U; i < zone_count; ++i) {
             const std::string_view current_key = as_string_view(dedup_refs[i].canonical_key);
-            if (i == 0U || current_key != as_string_view(dedup_refs[i - 1U].canonical_key)) {
+            if (i == 0U ||
+                compare_normalized_physical_keys(
+                    current_key,
+                    as_string_view(dedup_refs[i - 1U].canonical_key)) != 0) {
                 ++unique_asset_count;
                 if (!checked_add(unique_path_bytes, dedup_refs[i].original_path.size, unique_path_bytes)) {
                     return make_error(
@@ -922,7 +1038,9 @@ SampleBankLoadResult load_sample_bank(
             const std::string_view rel_path = as_string_view(dedup_refs[ref_cursor].original_path);
             std::size_t run_end = ref_cursor + 1U;
             while (run_end < zone_count &&
-                   as_string_view(dedup_refs[run_end].canonical_key) == canonical_key) {
+                   compare_normalized_physical_keys(
+                       as_string_view(dedup_refs[run_end].canonical_key),
+                       canonical_key) == 0) {
                 ++run_end;
             }
 

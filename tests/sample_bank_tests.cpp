@@ -1267,8 +1267,53 @@ void test_physical_asset_key_deduplication_and_aliases() {
     require(budget.total_reserved_bytes() == 0U, "budget zero after POSIX case test");
 #endif
 
-    // 4. Unsafe paths rejected BEFORE retained allocations and with full rollback
-    const char* bad_paths[] = {"/abs.wav", "C:\\abs.wav", "../escape.wav", "Samples/../Piano.wav"};
+#if defined(_WIN32)
+    // 3b. Windows Unicode filename case-folding via CompareStringOrdinal (UTF-8 -> UTF-16)
+    {
+        const std::filesystem::path unicode_file =
+            tmp.path / "Samples" / std::filesystem::path(L"\u00C5ngstr\u00F6m.wav");
+        write_bytes(unicode_file, wav_bytes);
+
+        const std::string upper_utf8 = "Samples/\xC3\x85ngstr\xC3\xB6m.wav"; // Samples/Ångström.wav
+        const std::string lower_utf8 = "samples/\xC3\xA5ngstr\xC3\xB6m.wav"; // samples/ångström.wav
+
+        InstrumentManifest m = make_basic_manifest("win_unicode_case");
+        m.zones.push_back(make_zone("z0", upper_utf8));
+        m.zones.push_back(make_zone("z1", lower_utf8));
+
+        const auto res = load_sample_bank(m, tmp.path, budget);
+        require(res.ok(), "Windows Unicode case variants resolving to same file must load");
+        const SampleBank& bank = *res.bank;
+        require(bank.asset_count() == 1U, "Windows Unicode case variants must deduplicate to 1 asset");
+        require(bank.zone_binding(0U)->asset_index == 0U &&
+                    bank.zone_binding(1U)->asset_index == 0U,
+                "Windows Unicode case variants must share asset_index");
+        require(bank.total_decoded_bytes() == 16U &&
+                    budget.reserved_bytes(AudioMemoryPool::SampleRamAndPreload) == 16U,
+                "Windows Unicode alias must reserve decoded sample memory only once");
+        require(bank.zone_sample_path(0U) == upper_utf8 &&
+                    bank.zone_sample_path(1U) == lower_utf8,
+                "zone_sample_path must preserve both original UTF-8 spellings");
+
+        InstrumentManifest alias_m = m;
+        alias_m.zones[0].sample_path = "samples\\\xC3\xA5NGSTR\xC3\x96M.WAV";
+        require(bank.matches_manifest(alias_m),
+                "matches_manifest must succeed for Windows Unicode case alias");
+    }
+    require(budget.total_reserved_bytes() == 0U, "budget zero after Windows Unicode case test");
+#endif
+
+    // 4. Unsafe paths and malformed UTF-8 rejected BEFORE retained allocations and with full rollback
+    const char* bad_paths[] = {
+        "/abs.wav",
+        "C:\\abs.wav",
+        "../escape.wav",
+        "Samples/../Piano.wav",
+        "\xFF\xFE.wav",
+        "Samples/\xC3.wav",
+        "Samples/\xC0\xAF.wav",
+        "Samples/\xED\xA0\x80.wav"
+    };
     for (const char* bad_p : bad_paths) {
         InstrumentManifest m = make_basic_manifest("unsafe_before_retained");
         m.zones.push_back(make_zone("z0", bad_p));
