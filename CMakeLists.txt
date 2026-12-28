@@ -156,7 +156,7 @@ if(KESTREL_BUILD_TESTS)
     add_executable(kestrel_sample_bank_tests
         tests/sample_bank_tests.cpp
     )
-    target_link_libraries(kestrel_sample_bank_tests PRIVATE kestrel_core)
+    target_link_libraries(kestrel_sample_bank_tests PRIVATE kestrel_core Threads::Threads)
     target_compile_features(kestrel_sample_bank_tests PRIVATE cxx_std_20)
     if(MSVC)
         target_compile_options(kestrel_sample_bank_tests PRIVATE /W4 /WX /permissive-)

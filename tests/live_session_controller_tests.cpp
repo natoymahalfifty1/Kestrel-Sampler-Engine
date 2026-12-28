@@ -1,5 +1,6 @@
 #include "kestrel/live_session_controller.hpp"
 
+#include "kestrel/global_audio_memory_budget.hpp"
 #include "kestrel/instrument_manifest.hpp"
 #include "kestrel/sample_bank.hpp"
 
@@ -215,7 +216,8 @@ std::unique_ptr<kestrel::SamplerSession> make_test_session(TempDir& dir) {
     z.sample_end = 4800U;
     m.zones.push_back(z);
 
-    auto bank_res = kestrel::load_sample_bank(m, dir.path);
+    static kestrel::GlobalAudioMemoryBudget budget;
+    auto bank_res = kestrel::load_sample_bank(m, dir.path, budget);
     require(bank_res.ok(), "load_sample_bank");
     auto bank = std::make_shared<kestrel::SampleBank>(std::move(*bank_res.bank));
     auto ses_res = kestrel::SamplerSession::create(m, bank);

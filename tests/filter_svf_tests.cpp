@@ -1,4 +1,5 @@
 #include "kestrel/filter_svf.hpp"
+#include "kestrel/global_audio_memory_budget.hpp"
 #include "kestrel/offline_renderer.hpp"
 #include "kestrel/sample_cursor.hpp"
 
@@ -307,7 +308,8 @@ TestRig make_rig(
     }
     write_float32_wav(rig.dir.path / "synth.wav", 48000U, static_cast<std::uint16_t>(channels), interleaved);
 
-    auto bank_res = kestrel::load_sample_bank(rig.manifest, rig.dir.path);
+    static kestrel::GlobalAudioMemoryBudget budget;
+    auto bank_res = kestrel::load_sample_bank(rig.manifest, rig.dir.path, budget);
     require(bank_res.ok(), "load_sample_bank failed");
     rig.bank = std::move(bank_res.bank);
 

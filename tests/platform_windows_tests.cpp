@@ -1,6 +1,7 @@
 #include "kestrel/platform_windows/wasapi_audio_device.hpp"
 #include "kestrel/platform_windows/winmm_midi_device.hpp"
 
+#include "kestrel/global_audio_memory_budget.hpp"
 #include "kestrel/instrument_manifest.hpp"
 #include "kestrel/sample_bank.hpp"
 #include "kestrel/sampler_session.hpp"
@@ -166,7 +167,8 @@ std::unique_ptr<kestrel::SamplerSession> make_test_session(
     z.sample_end = 48000U;
     m.zones.push_back(z);
 
-    auto bank_res = kestrel::load_sample_bank(m, dir.path);
+    static kestrel::GlobalAudioMemoryBudget budget;
+    auto bank_res = kestrel::load_sample_bank(m, dir.path, budget);
     require(bank_res.ok(), "load_sample_bank");
     auto bank = std::make_shared<kestrel::SampleBank>(std::move(*bank_res.bank));
     kestrel::SamplerSessionConfig scfg;

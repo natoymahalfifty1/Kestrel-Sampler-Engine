@@ -1,5 +1,6 @@
 #include "kestrel/audio_buffer.hpp"
 #include "kestrel/convolution_ir.hpp"
+#include "kestrel/global_audio_memory_budget.hpp"
 #include "kestrel/instrument_manifest.hpp"
 #include "kestrel/midi_file.hpp"
 #include "kestrel/offline_renderer.hpp"
@@ -257,7 +258,8 @@ void run() {
     z.velocity_low = 1U; z.velocity_high = 127U;
     manifest.zones.push_back(z);
 
-    const auto bank_res = kestrel::load_sample_bank(manifest, temp);
+    kestrel::GlobalAudioMemoryBudget budget;
+    const auto bank_res = kestrel::load_sample_bank(manifest, temp, budget);
     require(bank_res.ok(), "load_sample_bank failed");
 
     auto make_midi = [](const std::vector<kestrel::MidiEvent>& notes, const std::uint64_t eot_tick) {

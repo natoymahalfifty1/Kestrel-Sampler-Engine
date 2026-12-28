@@ -1,6 +1,7 @@
 #include "kestrel/resampler_table.hpp"
 #include "kestrel/sample_cursor.hpp"
 
+#include "kestrel/global_audio_memory_budget.hpp"
 #include "kestrel/instrument_manifest.hpp"
 #include "kestrel/sample_bank.hpp"
 #include "kestrel/voice_engine.hpp"
@@ -247,7 +248,8 @@ Rig build_rig(
     const auto manifest = make_single_zone_manifest(
         "sinc_test", wav_name, sample_start, sample_end, loop_enabled, loop_start, loop_end);
 
-    auto bank_res = kestrel::load_sample_bank(manifest, dir);
+    static kestrel::GlobalAudioMemoryBudget budget;
+    auto bank_res = kestrel::load_sample_bank(manifest, dir, budget);
     if (!bank_res.ok()) {
         throw std::runtime_error("load_sample_bank failed (" + wav_name + "): " + bank_res.error.message);
     }

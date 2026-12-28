@@ -1,4 +1,5 @@
 #include "kestrel/audio_buffer.hpp"
+#include "kestrel/global_audio_memory_budget.hpp"
 #include "kestrel/instrument_manifest.hpp"
 #include "kestrel/midi_file.hpp"
 #include "kestrel/offline_renderer.hpp"
@@ -265,7 +266,8 @@ void run() {
     std::filesystem::create_directories(out);
     const auto temp=std::filesystem::temp_directory_path()/("kse_lst001_"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::filesystem::create_directories(temp); write_sources(temp);
-    auto manifest=make_manifest();auto bank_result=kestrel::load_sample_bank(manifest,temp);require(bank_result.ok(),"cannot load deterministic source bank");
+    kestrel::GlobalAudioMemoryBudget budget;
+    auto manifest=make_manifest();auto bank_result=kestrel::load_sample_bank(manifest,temp,budget);require(bank_result.ok(),"cannot load deterministic source bank");
     const auto& bank=*bank_result.bank;const auto seq=make_sequence();std::vector<Entry> es;es.reserve(22U);
     auto base=base_config();auto pre=base;pre.buses[0].gain_db=-10.0F;pre.buses[0].pan=0.72F;
     auto post=pre;post.aux_sends[0].tap_point=kestrel::SendTapPoint::PostFader;
@@ -302,7 +304,7 @@ void run() {
     append_pair(es,"LST-001-G","G-pan","G_return_center_panned","Aux return center vs panned",off,on,manifest,bank,seq,"Return center pan","Return pan +0.78; no added widening");
     off=base;on=base;off.aux_buses[0].processing.filter={};on.aux_buses[0].processing.filter={true,kestrel::FilterMode::BandPass,55.0F,10.0F};
     auto tail_manifest=manifest;for(auto& z:tail_manifest.zones)z.sample_end=48000U;
-    auto tail_bank_result=kestrel::load_sample_bank(tail_manifest,temp);require(tail_bank_result.ok(),"cannot load shortened tail source bank");
+    auto tail_bank_result=kestrel::load_sample_bank(tail_manifest,temp,budget);require(tail_bank_result.ok(),"cannot load shortened tail source bank");
     const auto tail_seq=make_sequence(true);append_pair(es,"LST-001-H","H-tail","H_resonant_tail","Resonant auxiliary tail vs bypass",off,on,tail_manifest,*tail_bank_result.bank,tail_seq,"SVF bypass; max tail 2.0 s","Band-pass 55 Hz Q 10; 55 Hz source; max_tail_frames 96000",false,true);
     require(es.size()==22U,"wrong recording count");
     for(auto& e:es){require(e.audio.channel_count()==2U&&e.audio.frame_count()>=480000U,"clip shorter than ten seconds or not stereo");require(e.metrics.over==0U,"native or matched output contains over-range samples");

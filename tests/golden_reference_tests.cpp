@@ -4,7 +4,9 @@
 #include "kestrel/midi_file.hpp"
 #include "kestrel/midi_scheduler.hpp"
 #include "kestrel/offline_renderer.hpp"
+#include "kestrel/global_audio_memory_budget.hpp"
 #include "kestrel/sample_bank.hpp"
+static kestrel::GlobalAudioMemoryBudget& kse_test_budget() { static kestrel::GlobalAudioMemoryBudget b; return b; }
 #include "kestrel/wav_reader.hpp"
 #include "kestrel/wav_writer.hpp"
 
@@ -618,7 +620,7 @@ int main() {
         // G01 — Impulse / ramp (128 frames)
         {
             const auto m = make_manifest("g01", {make_group("g")}, {make_zone("z", "g", "imp.wav", 60U, 60U, 60U)});
-            const auto b = kestrel::load_sample_bank(m, fix);
+            const auto b = kestrel::load_sample_bank(m, fix, kse_test_budget());
             require(b.ok(), "G01 bank failed");
             const auto midi = make_midi_32fpt(4U, {ev_note_on(0U, 0U, 0U, 0U, 60U, 100U)});
             const auto c = render_and_verify_case(out_dir, "G01_impulse_ramp.wav", "G01", "", m, *b.bank, midi, base_cfg, 128U);
@@ -639,7 +641,7 @@ int main() {
                 {make_zone("zl", "g", "sine100.wav", 60U, 60U, 60U, 1U, 127U, -1.0F),
                  make_zone("zc", "g", "sine100.wav", 61U, 61U, 61U, 1U, 127U, 0.0F),
                  make_zone("zr", "g", "sine100.wav", 62U, 62U, 62U, 1U, 127U, 1.0F)});
-            const auto b = kestrel::load_sample_bank(m, fix);
+            const auto b = kestrel::load_sample_bank(m, fix, kse_test_budget());
             require(b.ok(), "G02 bank failed");
             const auto midi = make_midi_32fpt(
                 384U,
@@ -667,7 +669,7 @@ int main() {
         // G03 — Stereo unity (4,096 frames)
         {
             const auto m = make_manifest("g03", {make_group("g")}, {make_zone("z", "g", "stereo_g03.wav", 60U, 60U, 60U)});
-            const auto b = kestrel::load_sample_bank(m, fix);
+            const auto b = kestrel::load_sample_bank(m, fix, kse_test_budget());
             require(b.ok(), "G03 bank failed");
             const auto midi = make_midi_32fpt(128U, {ev_note_on(0U, 0U, 0U, 0U, 60U, 100U)});
             const auto c = render_and_verify_case(out_dir, "G03_stereo_unity.wav", "G03", "", m, *b.bank, midi, base_cfg, 4096U);
@@ -686,7 +688,7 @@ int main() {
             auto z = make_zone("z", "g", "sine64.wav", 60U, 72U, 60U);
             z.loop.enabled = true; z.loop.start_frame = 0U; z.loop.end_frame = 4096U;
             const auto m = make_manifest("g04", {make_group("g")}, {z});
-            const auto b = kestrel::load_sample_bank(m, fix);
+            const auto b = kestrel::load_sample_bank(m, fix, kse_test_budget());
             require(b.ok(), "G04 bank failed");
             g04_root = render_and_verify_case(out_dir, "G04_pitch_root.wav", "G04", "Pair 1", m, *b.bank,
                 make_midi_32fpt(128U, {ev_note_on(0U, 0U, 0U, 0U, 60U, 100U)}), base_cfg, 4096U);
@@ -710,7 +712,7 @@ int main() {
             z0.loop.enabled = z1.loop.enabled = z2.loop.enabled = true;
             z0.loop.end_frame = z1.loop.end_frame = z2.loop.end_frame = 16U;
             const auto m = make_manifest("g05", {make_group("g")}, {z0, z1, z2});
-            const auto b = kestrel::load_sample_bank(m, fix);
+            const auto b = kestrel::load_sample_bank(m, fix, kse_test_budget());
             require(b.ok(), "G05 bank failed");
             const std::uint8_t vels[6] = {1U, 42U, 43U, 84U, 85U, 127U};
             const float amps[6] = {0.20F, 0.20F, 0.50F, 0.50F, 0.90F, 0.90F};
@@ -734,7 +736,7 @@ int main() {
             auto z = make_zone("z", "g", "c10.wav", 60U, 60U, 60U);
             z.loop.enabled = true; z.loop.end_frame = 16U;
             const auto m = make_manifest("g06", {make_group("g")}, {z});
-            const auto b = kestrel::load_sample_bank(m, fix);
+            const auto b = kestrel::load_sample_bank(m, fix, kse_test_budget());
             require(b.ok(), "G06 bank failed");
             auto cfg = base_cfg;
             cfg.voice_config.default_envelope.release_ms = 10.0F; // 480 frames
@@ -756,7 +758,7 @@ int main() {
             auto z = make_zone("z", "g", "c10.wav", 60U, 60U, 60U);
             z.loop.enabled = true; z.loop.end_frame = 16U;
             const auto m = make_manifest("g07", {make_group("g")}, {z});
-            const auto b = kestrel::load_sample_bank(m, fix);
+            const auto b = kestrel::load_sample_bank(m, fix, kse_test_budget());
             require(b.ok(), "G07 bank failed");
             auto cfg = base_cfg;
             cfg.voice_config.default_envelope.release_ms = 10.0F; // 480 frames
@@ -805,7 +807,7 @@ int main() {
             auto z1 = make_zone("z1", "g", "s100_04.wav", 61U, 61U, 61U);
             auto z2 = make_zone("z2", "g", "s150_04.wav", 62U, 62U, 62U);
             const auto m = make_manifest("g08", {make_group("g")}, {z0, z1, z2});
-            const auto b = kestrel::load_sample_bank(m, fix);
+            const auto b = kestrel::load_sample_bank(m, fix, kse_test_budget());
             require(b.ok(), "G08 bank failed");
             g08_single = render_and_verify_case(out_dir, "G08_single_ref.wav", "G08", "Pair 6B", m, *b.bank,
                 make_midi_32fpt(128U, {ev_note_on(0U, 0U, 0U, 0U, 61U, 100U)}), base_cfg, 4096U);
@@ -842,7 +844,7 @@ int main() {
                 {make_group("gn", kestrel::ArticulationType::Normal),
                  make_group("gr", kestrel::ArticulationType::Release)},
                 {zn0, zn1, zr0, zr1});
-            const auto b = kestrel::load_sample_bank(m, fix);
+            const auto b = kestrel::load_sample_bank(m, fix, kse_test_budget());
             require(b.ok(), "G09 bank failed");
             auto cfg = base_cfg;
             cfg.max_tail_frames = 48U;
@@ -890,7 +892,7 @@ int main() {
             z1.loop.enabled = z2.loop.enabled = true;
             z1.loop.end_frame = z2.loop.end_frame = 16U;
             const auto m = make_manifest("g10", {make_group("g")}, {z1, z2});
-            const auto b = kestrel::load_sample_bank(m, fix);
+            const auto b = kestrel::load_sample_bank(m, fix, kse_test_budget());
             require(b.ok(), "G10 bank failed");
             auto cfg = base_cfg;
             cfg.voice_config.max_voices = 2U;
@@ -931,7 +933,7 @@ int main() {
             auto z = make_zone("z", "g", "loop2.wav", 0U, 127U, 12U);
             z.loop.enabled = true; z.loop.start_frame = 0U; z.loop.end_frame = 2U;
             const auto m = make_manifest("g11", {make_group("g")}, {z});
-            const auto b = kestrel::load_sample_bank(m, fix);
+            const auto b = kestrel::load_sample_bank(m, fix, kse_test_budget());
             require(b.ok(), "G11 bank failed");
             const auto c48 = render_and_verify_case(out_dir, "G11_short_loop_48st.wav", "G11", "", m, *b.bank,
                 make_midi_32fpt(128U, {ev_note_on(0U, 0U, 0U, 0U, 60U, 100U)}), base_cfg, 4096U);
@@ -964,7 +966,7 @@ int main() {
             z0.loop.enabled = z1.loop.enabled = z2.loop.enabled = true;
             z0.loop.end_frame = z1.loop.end_frame = z2.loop.end_frame = 16U;
             const auto m = make_manifest("g12", {make_group("g")}, {z0, z1, z2});
-            const auto b = kestrel::load_sample_bank(m, fix);
+            const auto b = kestrel::load_sample_bank(m, fix, kse_test_budget());
             require(b.ok(), "G12 bank failed");
             kestrel::MidiSequence midi;
             midi.ppqn = 480U;
@@ -992,7 +994,7 @@ int main() {
             auto z = make_zone("z", "g", "c04.wav", 60U, 60U, 60U);
             z.loop.enabled = true; z.loop.end_frame = 16U;
             const auto m = make_manifest("g13", {make_group("g")}, {z});
-            const auto b = kestrel::load_sample_bank(m, fix);
+            const auto b = kestrel::load_sample_bank(m, fix, kse_test_budget());
             require(b.ok(), "G13 bank failed");
 
             auto append_u32_be = [](std::vector<std::uint8_t>& out, const std::uint32_t v) {
