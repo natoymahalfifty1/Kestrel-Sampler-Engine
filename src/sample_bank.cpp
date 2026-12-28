@@ -37,6 +37,10 @@ void (*g_post_preflight_hook)(void*) = nullptr;
 void* g_post_preflight_hook_ctx = nullptr;
 void (*g_post_decode_hook)(void*) = nullptr;
 void* g_post_decode_hook_ctx = nullptr;
+#if defined(_WIN32)
+using CompareStringOrdinalFn = int(WINAPI*)(LPCWCH, int, LPCWCH, int, BOOL);
+CompareStringOrdinalFn g_compare_string_ordinal_fn = ::CompareStringOrdinal;
+#endif
 } // namespace
 
 void set_sample_bank_post_preflight_hook_for_test(void (*hook)(void*), void* ctx) noexcept {
@@ -48,6 +52,12 @@ void set_sample_bank_post_decode_hook_for_test(void (*hook)(void*), void* ctx) n
     g_post_decode_hook = hook;
     g_post_decode_hook_ctx = ctx;
 }
+
+#if defined(_WIN32)
+void set_compare_string_ordinal_hook_for_test(int(WINAPI* fn)(LPCWCH, int, LPCWCH, int, BOOL)) noexcept {
+    g_compare_string_ordinal_fn = (fn != nullptr) ? fn : ::CompareStringOrdinal;
+}
+#endif
 } // namespace detail
 
 namespace {
@@ -423,7 +433,14 @@ static_assert(alignof(UniqueAssetPreflight) <= kestrel::BoundedArena::kMaxAlignm
     return true;
 }
 
-[[nodiscard]] int compare_normalized_physical_keys(
+enum class PhysicalKeyCompareResult : std::uint8_t {
+    Less,
+    Equal,
+    Greater,
+    Error,
+};
+
+[[nodiscard]] PhysicalKeyCompareResult compare_normalized_physical_keys(
     const std::string_view lhs_norm,
     const std::string_view rhs_norm) noexcept {
 #if defined(_WIN32)
@@ -433,30 +450,113 @@ static_assert(alignof(UniqueAssetPreflight) <= kestrel::BoundedArena::kMaxAlignm
     int len_rhs = 0;
     if (!utf8_to_utf16_bounded(lhs_norm, w_lhs, len_lhs) ||
         !utf8_to_utf16_bounded(rhs_norm, w_rhs, len_rhs)) {
-        return (lhs_norm < rhs_norm) ? -1 : ((lhs_norm > rhs_norm) ? 1 : 0);
+        return PhysicalKeyCompareResult::Error;
     }
-    const int cmp = CompareStringOrdinal(
+    const int cmp = detail::g_compare_string_ordinal_fn(
         w_lhs.data(),
         len_lhs,
         w_rhs.data(),
         len_rhs,
         TRUE);
-    if (cmp == CSTR_LESS_THAN) {
-        return -1;
+    switch (cmp) {
+    case CSTR_LESS_THAN:
+        return PhysicalKeyCompareResult::Less;
+    case CSTR_EQUAL:
+        return PhysicalKeyCompareResult::Equal;
+    case CSTR_GREATER_THAN:
+        return PhysicalKeyCompareResult::Greater;
+    default:
+        return PhysicalKeyCompareResult::Error;
     }
-    if (cmp == CSTR_GREATER_THAN) {
-        return 1;
-    }
-    return 0;
 #else
     if (lhs_norm < rhs_norm) {
-        return -1;
+        return PhysicalKeyCompareResult::Less;
     }
     if (lhs_norm > rhs_norm) {
-        return 1;
+        return PhysicalKeyCompareResult::Greater;
     }
-    return 0;
+    return PhysicalKeyCompareResult::Equal;
 #endif
+}
+
+[[nodiscard]] bool compare_zone_refs_less(
+    const ZonePathRef& a,
+    const ZonePathRef& b,
+    bool& out_less) noexcept {
+    const PhysicalKeyCompareResult cmp = compare_normalized_physical_keys(
+        as_string_view(a.canonical_key),
+        as_string_view(b.canonical_key));
+    if (cmp == PhysicalKeyCompareResult::Error) {
+        return false;
+    }
+    if (cmp == PhysicalKeyCompareResult::Less) {
+        out_less = true;
+        return true;
+    }
+    if (cmp == PhysicalKeyCompareResult::Greater) {
+        out_less = false;
+        return true;
+    }
+    out_less = (a.zone_index < b.zone_index);
+    return true;
+}
+
+[[nodiscard]] bool sort_zone_refs_checked(const std::span<ZonePathRef> refs) noexcept {
+    const std::size_t n = refs.size();
+    if (n <= 1U) {
+        if (n == 1U) {
+            const std::string_view key0 = as_string_view(refs[0U].canonical_key);
+            return compare_normalized_physical_keys(key0, key0) == PhysicalKeyCompareResult::Equal;
+        }
+        return true;
+    }
+
+    auto sift_down = [&](std::size_t start, const std::size_t end) noexcept -> bool {
+        std::size_t root = start;
+        while ((root * 2U) + 1U < end) {
+            const std::size_t left = (root * 2U) + 1U;
+            std::size_t swap_idx = root;
+
+            bool root_less_left = false;
+            if (!compare_zone_refs_less(refs[swap_idx], refs[left], root_less_left)) {
+                return false;
+            }
+            if (root_less_left) {
+                swap_idx = left;
+            }
+            if (left + 1U < end) {
+                bool swap_less_right = false;
+                if (!compare_zone_refs_less(refs[swap_idx], refs[left + 1U], swap_less_right)) {
+                    return false;
+                }
+                if (swap_less_right) {
+                    swap_idx = left + 1U;
+                }
+            }
+            if (swap_idx == root) {
+                return true;
+            }
+            std::swap(refs[root], refs[swap_idx]);
+            root = swap_idx;
+        }
+        return true;
+    };
+
+    for (std::size_t start = (n - 2U) / 2U;; --start) {
+        if (!sift_down(start, n)) {
+            return false;
+        }
+        if (start == 0U) {
+            break;
+        }
+    }
+    for (std::size_t end = n - 1U; end > 0U; --end) {
+        std::swap(refs[0U], refs[end]);
+        if (!sift_down(0U, end)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 [[nodiscard]] bool canonical_asset_paths_equal(
@@ -472,7 +572,7 @@ static_assert(alignof(UniqueAssetPreflight) <= kestrel::BoundedArena::kMaxAlignm
     }
     return compare_normalized_physical_keys(
                std::string_view{lhs_buf.data(), lhs_len},
-               std::string_view{rhs_buf.data(), rhs_len}) == 0;
+               std::string_view{rhs_buf.data(), rhs_len}) == PhysicalKeyCompareResult::Equal;
 }
 
 [[nodiscard]] bool resolve_and_verify_asset_path(
@@ -965,25 +1065,26 @@ SampleBankLoadResult load_sample_bank(
             key_cursor += norm_len;
         }
 
-        std::sort(
-            dedup_refs.begin(),
-            dedup_refs.end(),
-            [](const ZonePathRef& a, const ZonePathRef& b) noexcept {
-                const int cmp = compare_normalized_physical_keys(
-                    as_string_view(a.canonical_key),
-                    as_string_view(b.canonical_key));
-                if (cmp != 0) {
-                    return cmp < 0;
-                }
-                return a.zone_index < b.zone_index;
-            });
+        if (!sort_zone_refs_checked(dedup_refs)) {
+            return make_error(
+                SampleBankErrorCode::UnsafeAssetPath,
+                "physical asset key ordinal comparison failed");
+        }
 
         for (std::size_t i = 0U; i < zone_count; ++i) {
-            const std::string_view current_key = as_string_view(dedup_refs[i].canonical_key);
-            if (i == 0U ||
-                compare_normalized_physical_keys(
-                    current_key,
-                    as_string_view(dedup_refs[i - 1U].canonical_key)) != 0) {
+            bool is_new_asset = (i == 0U);
+            if (!is_new_asset) {
+                const PhysicalKeyCompareResult cmp = compare_normalized_physical_keys(
+                    as_string_view(dedup_refs[i].canonical_key),
+                    as_string_view(dedup_refs[i - 1U].canonical_key));
+                if (cmp == PhysicalKeyCompareResult::Error) {
+                    return make_error(
+                        SampleBankErrorCode::UnsafeAssetPath,
+                        "physical asset key ordinal comparison failed during grouping");
+                }
+                is_new_asset = (cmp != PhysicalKeyCompareResult::Equal);
+            }
+            if (is_new_asset) {
                 ++unique_asset_count;
                 if (!checked_add(unique_path_bytes, dedup_refs[i].original_path.size, unique_path_bytes)) {
                     return make_error(
@@ -1037,10 +1138,18 @@ SampleBankLoadResult load_sample_bank(
             const std::string_view canonical_key = as_string_view(dedup_refs[ref_cursor].canonical_key);
             const std::string_view rel_path = as_string_view(dedup_refs[ref_cursor].original_path);
             std::size_t run_end = ref_cursor + 1U;
-            while (run_end < zone_count &&
-                   compare_normalized_physical_keys(
-                       as_string_view(dedup_refs[run_end].canonical_key),
-                       canonical_key) == 0) {
+            while (run_end < zone_count) {
+                const PhysicalKeyCompareResult cmp = compare_normalized_physical_keys(
+                    as_string_view(dedup_refs[run_end].canonical_key),
+                    canonical_key);
+                if (cmp == PhysicalKeyCompareResult::Error) {
+                    return make_error(
+                        SampleBankErrorCode::UnsafeAssetPath,
+                        "physical asset key ordinal comparison failed during preflight");
+                }
+                if (cmp != PhysicalKeyCompareResult::Equal) {
+                    break;
+                }
                 ++run_end;
             }
 

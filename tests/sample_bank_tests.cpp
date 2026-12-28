@@ -23,9 +23,22 @@
 #include <malloc.h>
 #endif
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 namespace kestrel::detail {
 void set_sample_bank_post_preflight_hook_for_test(void (*hook)(void*), void* ctx) noexcept;
 void set_sample_bank_post_decode_hook_for_test(void (*hook)(void*), void* ctx) noexcept;
+#if defined(_WIN32)
+void set_compare_string_ordinal_hook_for_test(int(WINAPI* fn)(LPCWCH, int, LPCWCH, int, BOOL)) noexcept;
+#endif
 } // namespace kestrel::detail
 
 // Zero-allocation instrumentation for aligned operator new / operator delete
@@ -1301,6 +1314,46 @@ void test_physical_asset_key_deduplication_and_aliases() {
                 "matches_manifest must succeed for Windows Unicode case alias");
     }
     require(budget.total_reserved_bytes() == 0U, "budget zero after Windows Unicode case test");
+
+    // 3c. CompareStringOrdinal API failure (return 0) must never equate paths or leak
+    {
+        struct CompareHookGuard final {
+            ~CompareHookGuard() {
+                detail::set_compare_string_ordinal_hook_for_test(nullptr);
+            }
+        } compare_guard;
+
+        InstrumentManifest m = make_basic_manifest("win_cmp_fail");
+        m.zones.push_back(make_zone("z0", "Samples/Piano.wav"));
+        m.zones.push_back(make_zone("z1", "Samples/PianoCopy.wav"));
+
+        auto valid_res = load_sample_bank(m, tmp.path, budget);
+        require(valid_res.ok(), "baseline load before CompareStringOrdinal failure");
+        require(valid_res.bank->matches_manifest(m), "baseline matches_manifest");
+
+        struct FailCmp final {
+            static int WINAPI call(LPCWCH, int, LPCWCH, int, BOOL) noexcept {
+                return 0; // Simulate CompareStringOrdinal API failure
+            }
+        };
+        detail::set_compare_string_ordinal_hook_for_test(&FailCmp::call);
+
+        require(!valid_res.bank->matches_manifest(m),
+                "CompareStringOrdinal failure (0) must never be treated as CSTR_EQUAL in matches_manifest");
+        valid_res.bank.reset();
+        require(budget.total_reserved_bytes() == 0U, "baseline budget released");
+
+        reset_trace();
+        g_trace_enabled = true;
+        const auto fail_res = load_sample_bank(m, tmp.path, budget);
+        g_trace_enabled = false;
+        require(!fail_res.ok() && fail_res.error.code == SampleBankErrorCode::UnsafeAssetPath,
+                "CompareStringOrdinal failure (0) must fail load_sample_bank before deduplication");
+        require(g_aligned_alloc_count <= 2U && g_aligned_alloc_count == g_aligned_free_count,
+                "CompareStringOrdinal failure must abort before retained allocations and leak zero arenas");
+        require(budget.total_reserved_bytes() == 0U,
+                "CompareStringOrdinal failure must release all reservations");
+    }
 #endif
 
     // 4. Unsafe paths and malformed UTF-8 rejected BEFORE retained allocations and with full rollback
